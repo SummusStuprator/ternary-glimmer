@@ -1,0 +1,12 @@
+torch>=2.6
+torchvision>=0.21
+transformers>=5.15
+datasets>=3.0
+safetensors>=0.4
+pyyaml>=6.0
+hf_transfer
+sentencepiece
+requests
+protobuf
+modal>=1.6.1
+pytest>=8.0

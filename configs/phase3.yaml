@@ -1,0 +1,20 @@
+# Phase 3: continue the phase 2 run to ~10B tokens (~1,400 more GPU-hours).
+# Same run_name, so training resumes from runs/phase2/ckpt; the GPU-hour
+# budget is cumulative across both phases.
+inherit: phase2.yaml
+run_name: phase2
+
+generate:
+  tokens: 4.5e9            # extends the phase 2 shards; phase 3 reads each sample less than twice
+
+train:
+  tokens: 10.0e9
+
+eval:
+  every: 2000
+  gate:
+    kl_max: 0.06
+    top1_min: 0.93
+
+budget:
+  max_gpu_hours: 1760

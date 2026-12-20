@@ -1,0 +1,70 @@
+# Shared defaults. Phase configs inherit from this file.
+seed: 1234
+
+model:
+  # Safetensors mirror of the original weights (text + vision).
+  teacher: unsloth/Muse-Glimmer-1.5-30B
+  student: null            # null = same as teacher
+  trust_remote_code: false
+
+quant:
+  mode: absmean            # absmean (BitNet b1.58) | lsq (learned per-row scale)
+  act_bits: null           # null keeps bf16 activations; llama.cpp uses 8-bit blocks anyway
+  sub_norm: false          # BitDistill SubLN; not representable in GGUF, keep off for release runs
+  rotate_vo: false         # Muse gates attention channels before o_proj
+  preflight: true          # abort if rotation alone changes outputs
+  preflight_kl_max: 0.005
+  include: null            # null = every nn.Linear inside the decoder layers
+  exclude: []
+
+data:
+  # Sampling weights are per document. Actual token shares vary by length.
+  sources:
+    - {type: jsonl, path: /runs/data/selfgen/selfgen-*.jsonl, weight: 0.85, holdout_mod: 200}
+    - {type: hf, path: HuggingFaceFW/fineweb-edu, name: sample-10BT, text_field: text,
+       weight: 0.15, holdout_mod: 1000}
+    - {type: hf, path: Salesforce/wikitext, name: wikitext-103-raw-v1, split: test,
+       text_field: text, eval_only: true}
+
+generate:                  # scripts/generate_selfdata.py via modal_app.py --stage generate
+  prompts: mlabonne/open-perfectblend
+  out_dir: /runs/data/selfgen
+  tokens: 1.8e9            # generated tokens over all shards, about one pass for phase 2
+  passes: 4                # the 1.42M prompts may be answered up to four times
+  free_ratio: 0.15
+  max_new: 4096
+  strength_key: reasoning_effort
+  strengths: low:0.25,medium:0.25,high:0.25,xhigh:0.25
+
+train:
+  seq_len: 2048
+  micro_batch: 1
+  grad_accum: 8
+  lr: 2.0e-5
+  min_lr_ratio: 0.1
+  warmup_steps: 50
+  weight_decay: 0.0
+  betas: [0.9, 0.95]
+  max_grad_norm: 1.0
+  train_norms: true
+  gradient_checkpointing: true
+  log_every: 10
+
+loss:
+  temperature: 1.0
+  kl_weight: 1.0
+  ce_weight: 0.0
+  hidden_weight: 0.0
+  hidden_layers: []
+
+eval:
+  every: 200
+  batches: 32              # per rank, seq_len tokens each
+
+save:
+  root: /runs
+  every: 1000
+
+hardware:
+  gpu: H100
+  gpus: 8

@@ -1,0 +1,68 @@
+"""End to end on CPU: train a tiny model for a few steps, then export it."""
+
+import json
+import os
+
+import pytest
+import torch
+
+transformers = pytest.importorskip("transformers")
+
+HERE = os.path.dirname(__file__)
+SMOKE = os.path.join(HERE, "..", "configs", "smoke.yaml")
+
+
+@pytest.fixture()
+def tiny_model(tmp_path):
+    torch.manual_seed(0)
+    cfg = transformers.LlamaConfig(vocab_size=256, hidden_size=64, intermediate_size=128,
+                                   num_hidden_layers=2, num_attention_heads=4,
+                                   num_key_value_heads=2, head_dim=16, eos_token_id=0)
+    path = tmp_path / "tiny"
+    transformers.LlamaForCausalLM(cfg).save_pretrained(path)
+    return str(path)
+
+
+def test_train_and_export(tiny_model, tmp_path):
+    from tg import export, train
+
+    runs = tmp_path / "runs"
+    train.main(["--config", SMOKE, "--override", f"model.teacher={tiny_model}",
+                "--override", f"save.root={runs}"])
+    run = runs / "smoke"
+    pre = json.loads((run / "eval_preflight.json").read_text())
+    assert pre["kl"] < 1e-3 and pre["top1"] > 0.95
+    evals = sorted(run.glob("eval_step*.json"))
+    assert len(evals) >= 2 and evals[0].name == "eval_step000000.json"
+    assert (run / "ckpt" / "meta.json").exists()
+    index = json.loads((run / "final" / "trained_index.json").read_text())
+    assert len(index["ternary"]) == 2 * 7  # q k v o gate up down per layer
+
+    out = tmp_path / "export"
+    export.main(["--base", tiny_model, "--run", str(run), "--out", str(out)])
+    model = transformers.AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32)
+    w = model.model.layers[0].mlp.down_proj.weight
+    for row in w:
+        vals = row.unique()
+        nz = vals[vals != 0].abs()
+        assert len(vals) <= 3 and torch.allclose(nz, nz[0].expand_as(nz), rtol=1e-2)
+    assert torch.equal(model.model.embed_tokens.weight,
+                       transformers.AutoModelForCausalLM.from_pretrained(tiny_model, dtype=torch.bfloat16)
+                       .model.embed_tokens.weight.float())
+
+
+def test_resume_continues(tiny_model, tmp_path):
+    from tg import train
+
+    runs = tmp_path / "runs"
+    args = ["--config", SMOKE, "--override", f"model.teacher={tiny_model}", "--override", f"save.root={runs}"]
+    train.main(args + ["--override", "train.tokens=512"])
+    meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
+    assert meta["step"] == 4
+    train.main(args)
+    meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
+    assert meta["step"] == 8
+    train.main(args + ["--override", "train.tokens=2048", "--override", "budget.max_gpu_hours=1.0e-12"])
+    assert json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text()) == meta
+    with pytest.raises(ValueError, match="quant changed"):
+        train.main(args + ["--override", "quant.mode=lsq"])

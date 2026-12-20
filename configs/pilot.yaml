@@ -1,0 +1,26 @@
+# Phase 1: short pilot on one 8xH100 node, ~12 GPU-hours.
+# Gate thresholds are targets. Compare GGUF variants separately against
+# the same reference model on the fixed Phase 0 text.
+inherit: base.yaml
+run_name: pilot
+
+generate:
+  tokens: 4.5e7            # ~3 H100-hours; the shards grow later for phase 2
+
+train:
+  tokens: 50.0e6
+  warmup_steps: 20
+
+eval:
+  every: 100
+  gate:
+    # AtomicChat's IQ2_XXS build of Muse Glimmer 30B (1.0) on their neutral
+    # corpus. Replace with the Phase 0 measurement of the 1.5 IQ2_XXS build.
+    kl_max: 0.27
+    top1_min: 0.797
+
+save:
+  every: 200
+
+budget:
+  max_gpu_hours: 12
