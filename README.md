@@ -212,7 +212,7 @@ tokens included. External datasets remain subject to their own terms.
 
 All checkpoints, GGUFs (TQ1_0, TQ2_0 and Q2_0), training logs and eval results go to Hugging Face
 under the base model's license (Apache-2.0) and its usage policy. The main
-release is the faithful ternary conversion, with an abliterated version planned.
+release is the faithful ternary conversion.
 
 ## License
 
