@@ -20,11 +20,11 @@ quant:
 data:
   # Sampling weights are per document. Actual token shares vary by length.
   sources:
-    - {type: jsonl, path: /runs/data/selfgen/selfgen-*.jsonl, weight: 0.85, holdout_mod: 200}
+    - {type: jsonl, path: /runs/data/selfgen/selfgen-*.jsonl, weight: 0.85, eval_weight: 0.45, holdout_mod: 200}
     - {type: hf, path: HuggingFaceFW/fineweb-edu, name: sample-10BT, text_field: text,
-       weight: 0.15, holdout_mod: 1000}
+       weight: 0.15, eval_weight: 0.15, holdout_mod: 1000}
     - {type: hf, path: Salesforce/wikitext, name: wikitext-103-raw-v1, split: test,
-       text_field: text, eval_only: true}
+       text_field: text, eval_only: true, eval_weight: 0.40}
 
 generate:                  # scripts/generate_selfdata.py via modal_app.py --stage generate
   prompts: mlabonne/open-perfectblend
@@ -35,6 +35,22 @@ generate:                  # scripts/generate_selfdata.py via modal_app.py --sta
   max_new: 4096
   strength_key: reasoning_effort
   strengths: low:0.25,medium:0.25,high:0.25,xhigh:0.25
+
+generate_agentic:          # --stage generate-agentic; phase 2 and 3 train on it
+  source: agent
+  prompts: >-
+    SWE-Gym/OpenHands-Sampled-Trajectories||train.raw,SWE-bench/SWE-smith-trajectories||tool,nebius/SWE-agent-trajectories||train,NousResearch/hermes-function-calling-v1|func_calling|train
+  name: agentic
+  out_dir: /runs/data/agentic
+  tokens: 2.0e7            # generated tokens; each document also holds the run so far
+  passes: 4
+  free_ratio: 0
+  max_new: 4096
+  max_model_len: 32768
+  min_room: 1024
+  strength_key: reasoning_effort
+  strengths: low:0.25,medium:0.25,high:0.25,xhigh:0.25
+  decontaminate: princeton-nlp/SWE-bench||test|problem_statement
 
 train:
   seq_len: 2048
@@ -56,10 +72,11 @@ loss:
   ce_weight: 0.0
   hidden_weight: 0.0
   hidden_layers: []
+  chunk_size: 512
 
 eval:
   every: 200
-  batches: 32              # per rank, seq_len tokens each
+  batches: 16              # per rank, seq_len tokens each (cached once per run)
 
 save:
   root: /runs

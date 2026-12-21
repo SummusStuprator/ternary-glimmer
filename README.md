@@ -63,12 +63,16 @@ half of each context against a quantized reference. The numbers can differ.
 
 The timer is a soft limit checked between operations. An in-progress step,
 evaluation, checkpoint or export can overrun it. Generation, provisioning
-and downtime are outside the training budget. On Modal, training pauses
-after about 22 hours to leave time for a checkpoint before the
-[24-hour timeout](https://modal.com/docs/guide/timeouts). Reinvoke the same
-stage and config to resume. Model and optimizer state resume, while the
-stream restarts with a new seed. Phase 3 shares Phase 2's run directory
-and raises its cumulative training budget to 1,760 GPU-hours.
+and downtime are outside the training budget. On Modal, generation and training
+both pause after about 22 hours to leave time for a checkpoint and volume commit
+before the [24-hour timeout](https://modal.com/docs/guide/timeouts). Reinvoke
+the same stage and config to resume. Model and optimizer state resume, while the
+stream restarts with a new seed. Phase 3 shares Phase 2's run directory, raises
+its cumulative training budget to 1,760 GPU-hours and smoothly re-warms the
+learning rate over its warmup window when extending the schedule. It also
+trains on 8,192-token sequences with half the accumulation steps, so each
+step sees the same number of tokens. A resumed run may change sequence
+length, micro-batch and accumulation only in that way.
 
 The 52 decoder blocks contain 25,163,726,848 linear weights, counting
 the attention gates. Estimated text weight sizes in decimal GB exclude
@@ -86,10 +90,10 @@ buffers and vision inference require additional memory. At 32K context
 the KV cache takes about 0.5 GB: only the 13 global layers keep every
 position, and each has two KV heads.
 
-In llama.cpp b13548, TQ1_0 runs on the CUDA, Vulkan and CPU backends,
-TQ2_0 also on Metal, and Q2_0 on all four. CUDA kernels for TQ1_0 and
-TQ2_0 landed on 18 December 2026, so older CUDA builds need Q2_0. TQ1_0
-is the file for 8 GB GPUs.
+In llama.cpp b13548, TQ1_0, TQ2_0 and Q2_0 all run on the CUDA, Vulkan, Metal
+and CPU backends. CUDA kernels for TQ1_0 and TQ2_0 landed on 18 December 2026
+and Metal TQ1_0 on 20 December 2026, so older builds need Q2_0. TQ1_0 is the
+file for 8 GB GPUs.
 
 ## Quick start
 
@@ -133,6 +137,13 @@ python scripts/kld_gate.py --llama-perplexity path/to/llama-perplexity --text ev
     --base Muse-Glimmer-1.5-Q8_0.gguf --candidate Muse-Glimmer-1.5-IQ2_XXS.gguf -- -ngl 20
 ```
 
+Phases 2 and 3 also read agent data. Generate it before training them:
+
+```bash
+modal run --detach modal_app.py --stage generate --config configs/phase2.yaml
+modal run --detach modal_app.py --stage generate-agentic --config configs/phase2.yaml
+```
+
 Any config value can be overridden from the command line, e.g.
 `--override quant.mode=lsq --override train.lr=1e-5`.
 
@@ -154,9 +165,11 @@ modal_app.py     cloud launcher
 
 ## Data
 
-The sampler selects documents with weights of 85% for the teacher's own
-generations and 15% for FineWeb-Edu. Token shares vary with document
-length. The generator answers [Open Perfect Blend](https://huggingface.co/datasets/mlabonne/open-perfectblend)
+The pilot samples documents with weights of 85% for the teacher's own
+generations and 15% for FineWeb-Edu. Phases 2 and 3 move 2% of documents
+from chat samples to agent steps (below), which are about ten times longer,
+so they make up roughly 15% of training tokens. Token shares vary with
+document length. The generator answers [Open Perfect Blend](https://huggingface.co/datasets/mlabonne/open-perfectblend)
 prompts through the 1.5 chat template, with the reasoning effort drawn
 evenly from its four levels and the sampling settings and stop tokens of
 `generation_config.json`. About 15% of samples start from a single random
@@ -167,6 +180,23 @@ The token target counts generated tokens only. The phase configs carry
 cumulative targets, so running the generate stage again with
 `configs/phase2.yaml` or `configs/phase3.yaml` extends the same shards.
 Keep the GPU count the same between runs.
+
+Agent steps keep the student accurate where ternary models lose the
+most: long runs of tool calls, file contents and test output. The
+`generate-agentic` stage takes recorded agent runs from
+[SWE-Gym](https://huggingface.co/datasets/SWE-Gym/OpenHands-Sampled-Trajectories),
+[SWE-smith](https://huggingface.co/datasets/SWE-bench/SWE-smith-trajectories),
+[Nebius SWE-agent](https://huggingface.co/datasets/nebius/SWE-agent-trajectories) and
+[Hermes function calling](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1),
+converts their tool calls to Muse's native format, cuts each run before a
+random assistant turn and has the teacher write that turn, with its
+reasoning and tool call, at a random reasoning effort. Earlier steps and
+the real tool outputs stay as recorded, so no sandbox is needed, and every
+pass cuts each run at a new point. Prompts run up to 31K tokens. Runs on
+the twelve SWE-bench repositories are left out, and so is any task that
+shares a 13-word sequence with a SWE-bench test problem, so the model can
+be evaluated on SWE-bench without contamination. All steps of all runs of
+one task share an id and stay on one side of the held-out split.
 
 Public Muse samples such as [DaoCloud's OPB-100K](https://huggingface.co/datasets/DaoCloud/Muse-Glimmer-OPB-100K)
 come from Muse Glimmer 1.0, whose chat template, system prompt and

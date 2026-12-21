@@ -5,17 +5,18 @@
 Writes a BF16 GGUF, then one file per ternary type. Backends that run each
 type in llama.cpp b13548:
 
-  TQ1_0  1.69 bpw, blocks of 256   CUDA, Vulkan, CPU
+  TQ1_0  1.69 bpw, blocks of 256   CUDA, Vulkan, Metal, CPU
   TQ2_0  2.06 bpw, blocks of 256   CUDA, Vulkan, Metal, CPU
   Q2_0   2.25 bpw, blocks of 64    CUDA, Vulkan, Metal, CPU
 
-CUDA kernels for TQ1_0 and TQ2_0 landed on 18 December 2026; older CUDA
-builds need Q2_0. All three store a code per weight and one fp16 scale per
-block. Every exported
+CUDA kernels for TQ1_0 and TQ2_0 landed on 18 December 2026 and Metal TQ1_0 on
+20 December 2026; older builds need Q2_0. All three store a code per weight and
+one fp16 scale per block. Every exported
 row is s x {-1, 0, 1} with a bf16 scale s, which fp16 represents exactly, so
 the files hold the trained weights bit for bit. The script checks this: it
 decodes every ternary tensor with llama.cpp's gguf-py and compares it with
-the BF16 file (skip with --no-verify). Token embeddings and the output layer
+the BF16 file (skip with --no-verify), then removes the intermediate BF16 file
+unless --keep-bf16 is set. Token embeddings and the output layer
 use Q6_K. If the model has a vision tower, an mmproj file is written too.
 """
 
@@ -86,6 +87,7 @@ def main():
     ap.add_argument("--output-type", default="q6_K")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--no-mmproj", action="store_true", help="text model only")
+    ap.add_argument("--keep-bf16", action="store_true", help="keep the intermediate BF16 GGUF")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -108,6 +110,9 @@ def main():
         outputs[t] = out
     if outputs and not args.no_verify:
         verify(args.llama_cpp, bf16, outputs)
+    if outputs and not args.keep_bf16 and os.path.exists(bf16):
+        os.remove(bf16)
+        print(f"removed intermediate {bf16}", flush=True)
 
 
 if __name__ == "__main__":

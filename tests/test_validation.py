@@ -99,3 +99,94 @@ def test_phase_config_and_local_override():
         assert not cfg["quant"]["rotate_vo"]
         assert float(cfg["train"]["tokens"]) > 0
         assert cfg["run_name"] == ("pilot" if phase == "pilot" else "phase2")
+        assert int(cfg["loss"]["chunk_size"]) <= 512
+        assert all("eval_weight" in s for s in cfg["data"]["sources"])
+
+
+def test_lr_rewarm_and_eval_weights_and_special_strip(tmp_path):
+    from tg.data import packed_batches, row_to_text
+
+    cfg = {"train": {"lr": 2e-5, "min_lr_ratio": 0.1, "warmup_steps": 200}}
+    end_p2 = train.lr_at(15257, 15258, cfg)
+    rewarm = (15258, 200, end_p2)
+    lrs = [train.lr_at(s, 76293, cfg, rewarm=rewarm) for s in range(15258, 15460)]
+    assert lrs[0] < 2.5e-6 and lrs[0] < lrs[100] < lrs[199] < lrs[200]
+    assert abs(lrs[200] - train.lr_at(15458, 76293, cfg)) < 1e-12
+
+    a = tmp_path / "a.jsonl"
+    b = tmp_path / "b.jsonl"
+    a.write_text("".join(json.dumps({"input_ids": [11] * 20, "primary_id": f"a{i}"}) + "\n" for i in range(40)))
+    b.write_text("".join(json.dumps({"input_ids": [22] * 20, "primary_id": f"b{i}"}) + "\n" for i in range(40)))
+    srcs = [
+        {"type": "jsonl", "path": str(a), "weight": 0.9, "eval_weight": 0.0, "holdout_mod": 2},
+        {"type": "jsonl", "path": str(b), "weight": 0.1, "eval_weight": 1.0, "holdout_mod": 2},
+    ]
+    held = list(packed_batches(srcs, None, seq_len=16, batch_size=1, holdout=True, max_batches=5))
+    assert held and all((x != 11).all() for x in held)
+
+    class Tok:
+        all_special_tokens = ["<|start|>", "<|eot|>"]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "hello" if skip_special_tokens else "<|start|>hello<|eot|>"
+
+        def apply_chat_template(self, msgs, tokenize=False):
+            return "<|start|>" + msgs[0]["content"] + "<|eot|>"
+
+    assert row_to_text({"input_ids": [1, 2]}, Tok(), {}, skip_special_tokens=True) == ("hello", True)
+    assert row_to_text({"messages": [{"role": "user", "content": "hi"}]}, Tok(), {},
+                       skip_special_tokens=True) == ("hi", True)
+
+
+def test_eval_batches_cached_across_steps(monkeypatch, tmp_path):
+    torch.manual_seed(0)
+    cfg = transformers.LlamaConfig(vocab_size=256, hidden_size=32, intermediate_size=64,
+                                   num_hidden_layers=1, num_attention_heads=2,
+                                   num_key_value_heads=2, head_dim=16, eos_token_id=0)
+    model_dir = tmp_path / "tiny"
+    transformers.LlamaForCausalLM(cfg).save_pretrained(model_dir)
+    calls = 0
+    orig = train.load_eval_batches
+
+    def counting(*a, **kw):
+        nonlocal calls
+        calls += 1
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(train, "load_eval_batches", counting)
+    train.main(["--config", str(CONFIGS / "smoke.yaml"), "--override", f"model.teacher={model_dir}",
+                "--override", f"save.root={tmp_path / 'runs'}", "--override", "eval.every=2",
+                "--override", "train.tokens=512"])
+    # Preflight + step 0 + step 2 + step 4 all reuse the single cached batch list.
+    assert calls == 1
+
+
+def test_utils_load_config_without_torch_and_modal_override_split():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; from tg.utils import load_config; "
+        "cfg = load_config('configs/pilot.yaml'); "
+        "assert 'torch' not in sys.modules and cfg['run_name'] == 'pilot'"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=CONFIGS.parent, check=True)
+
+    # Parse _split_overrides directly without requiring modal to be installed.
+    import ast
+    import re
+    src = (CONFIGS.parent / "modal_app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    ns = {"re": re}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "_KEY_EQ" for t in node.targets):
+            exec(compile(ast.Module([node], []), "modal_app.py", "exec"), ns)
+        elif isinstance(node, ast.FunctionDef) and node.name == "_split_overrides":
+            exec(compile(ast.Module([node], []), "modal_app.py", "exec"), ns)
+    split = ns["_split_overrides"]
+    assert split("train.seq_len=4096,train.grad_accum=4") == ["train.seq_len=4096", "train.grad_accum=4"]
+    assert split("loss.hidden_layers=[13,26,39,52],train.lr=1e-5") == [
+        "loss.hidden_layers=[13,26,39,52]", "train.lr=1e-5"
+    ]
+    assert split("strengths=low:0.5,high:0.5,tokens=3e7") == ["strengths=low:0.5,high:0.5", "tokens=3e7"]
+    assert split("prompts=a||train,b||train,tokens=1e6") == ["prompts=a||train,b||train", "tokens=1e6"]

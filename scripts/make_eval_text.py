@@ -40,7 +40,7 @@ def main():
         for src in sources:
             n = 0
             for row in _rows(src, 0, 1, int(get(cfg, "seed", 0)), holdout=True):
-                text, _ = row_to_text(row, tok, src)
+                text, _ = row_to_text(row, tok, src, skip_special_tokens=True)
                 if not text or not text.strip():
                     continue
                 f.write(text.strip() + "\n\n")

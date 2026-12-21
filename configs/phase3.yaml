@@ -7,11 +7,23 @@ run_name: phase2
 generate:
   tokens: 4.5e9            # extends the phase 2 shards; phase 3 reads each sample less than twice
 
+generate_agentic:
+  tokens: 6.0e7
+
 train:
   tokens: 10.0e9
+  # Twice the context, same tokens per step, so long agent runs stay whole.
+  # If 8K does not fit in memory, resume with
+  # --override train.seq_len=4096,train.grad_accum=4
+  seq_len: 8192
+  grad_accum: 2
+
+loss:
+  chunk_size: 256
 
 eval:
   every: 2000
+  batches: 8               # same 524K total eval tokens across 8 ranks as phase 2
   gate:
     kl_max: 0.06
     top1_min: 0.93

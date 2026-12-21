@@ -6,10 +6,12 @@ import copy
 import os
 import sys
 import time
+from typing import TYPE_CHECKING
 
-import torch
-import torch.distributed as dist
 import yaml
+
+if TYPE_CHECKING:
+    import torch
 
 # ---------------------------------------------------------------- config
 
@@ -62,6 +64,9 @@ def get(cfg: dict, dotted: str, default=None):
 
 class Dist:
     def __init__(self):
+        import torch
+        import torch.distributed as dist
+
         self.world = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
         self.local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -84,10 +89,12 @@ class Dist:
 
     def barrier(self):
         if self.enabled:
+            import torch.distributed as dist
             dist.barrier()
 
     def sum(self, t: torch.Tensor) -> torch.Tensor:
         if self.enabled:
+            import torch.distributed as dist
             dist.all_reduce(t, op=dist.ReduceOp.SUM)
         return t
 
@@ -96,13 +103,17 @@ class Dist:
         seconds = time.monotonic() - start
         if not self.enabled:
             return seconds
+        import torch
+        import torch.distributed as dist
         value = torch.tensor(seconds, dtype=torch.float64, device=self.device)
         dist.all_reduce(value, op=dist.ReduceOp.MAX)
         return value.item()
 
     def close(self):
-        if self.enabled and dist.is_initialized():
-            dist.destroy_process_group()
+        if self.enabled:
+            import torch.distributed as dist
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 # -------------------------------------------------------------- logging

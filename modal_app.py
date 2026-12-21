@@ -2,6 +2,7 @@
 
     modal run modal_app.py --stage download
     modal run --detach modal_app.py --stage generate --config configs/pilot.yaml
+    modal run --detach modal_app.py --stage generate-agentic --config configs/phase2.yaml
     modal run --detach modal_app.py --stage train --config configs/pilot.yaml
     modal run modal_app.py --stage export --run pilot
     modal run modal_app.py --stage gguf --run pilot
@@ -13,6 +14,7 @@ the Hugging Face cache live on two persistent volumes.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 
 import modal
@@ -50,6 +52,38 @@ app = modal.App(APP, image=image)
 vols = {RUNS: runs_vol, HF: hf_vol}
 
 
+_KEY_EQ = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=")
+
+
+def _split_overrides(spec: str) -> list[str]:
+    """Split comma-separated key=value overrides without breaking lists or comma values."""
+    items, start, depth, quote = [], 0, 0, ""
+    i = 0
+    while i < len(spec):
+        ch = spec[i]
+        if quote:
+            if ch == "\\" and i + 1 < len(spec):
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch in "[({":
+            depth += 1
+        elif ch in "])}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0 and _KEY_EQ.match(spec, i + 1):
+            part = spec[start:i].strip()
+            if part:
+                items.append(part)
+            start = i + 1
+        i += 1
+    tail = spec[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
 def _cfg(path: str) -> dict:
     from tg.utils import load_config
     return load_config(path)
@@ -63,9 +97,10 @@ def download(model_id: str):
     print(f"cached {model_id} at {path}")
 
 
-@app.function(image=gen_image, volumes=vols, secrets=secrets, timeout=24 * 3600, gpu="H100:8")
+@app.function(image=gen_image, volumes=vols, secrets=secrets, timeout=24 * 3600, gpu="H100:8", memory=393216)
 def generate(model_id: str, gen: dict, gpus: int):
     per_shard = float(gen.get("tokens", 1e8)) / gpus
+    max_hours = gen.get("max_hours", 22)
     procs = []
     for i in range(gpus):
         cmd = ["python", "/root/scripts/generate_selfdata.py", "--model", model_id,
@@ -73,7 +108,10 @@ def generate(model_id: str, gen: dict, gpus: int):
                "--out-dir", gen.get("out_dir", f"{RUNS}/data/selfgen"),
                "--shard", str(i), "--num-shards", str(gpus), "--tokens", str(per_shard),
                "--free-ratio", str(gen.get("free_ratio", 0.15)), "--max-new", str(gen.get("max_new", 4096))]
-        for key in ("passes", "strength_key", "strengths", "temperature", "top_p", "top_k", "max_model_len"):
+        if max_hours:
+            cmd += ["--max-hours", str(max_hours)]
+        for key in ("source", "name", "prompts_split", "passes", "strength_key", "strengths", "temperature",
+                    "top_p", "top_k", "max_model_len", "min_room", "exclude_repos", "decontaminate"):
             if gen.get(key) is not None:
                 cmd += [f"--{key.replace('_', '-')}", str(gen[key])]
         procs.append(subprocess.Popen(cmd, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(i)}))
@@ -115,7 +153,7 @@ def gguf(run: str, llama_ref: str = "b13548"):
     if not os.path.exists(src):
         subprocess.run(["git", "clone", "--depth", "1", "--branch", llama_ref,
                         "https://github.com/ggml-org/llama.cpp", src], check=True)
-        subprocess.run(["cmake", "-B", "build", "-DGGML_NATIVE=OFF", "-DLLAMA_CURL=OFF"], check=True, cwd=src)
+        subprocess.run(["cmake", "-B", "build", "-DGGML_NATIVE=OFF", "-DLLAMA_OPENSSL=OFF"], check=True, cwd=src)
         subprocess.run(["cmake", "--build", "build", "-j", "16", "--target", "llama-quantize"], check=True, cwd=src)
         # Use the checkout's bundled gguf-py. Its legacy requirements pin
         # Transformers 4.x, which cannot load the Muse tokenizer.
@@ -130,9 +168,11 @@ def main(stage: str = "train", config: str = "configs/pilot.yaml", run: str = ""
     teacher = cfg["model"]["teacher"]
     if stage == "download":
         download.remote(teacher)
-    elif stage == "generate":
-        gen = dict(cfg.get("generate", {}))
-        for o in [o for o in override.split(",") if o]:  # e.g. tokens=3e7
+    elif stage in ("generate", "generate-agentic"):
+        gen = dict(cfg.get(stage.replace("-", "_"), {}))
+        if not gen:
+            raise SystemExit(f"{config} has no {stage.replace('-', '_')} section")
+        for o in _split_overrides(override):  # e.g. tokens=3e7
             k, _, v = o.partition("=")
             gen[k.strip()] = v.strip()
         hw = cfg.get("hardware", {})
@@ -143,7 +183,7 @@ def main(stage: str = "train", config: str = "configs/pilot.yaml", run: str = ""
         hw = cfg.get("hardware", {})
         n = int(hw.get("gpus", 8))
         fn = train.with_options(gpu=f"{hw.get('gpu', 'H100')}:{n}")
-        overrides = [o for o in override.split(",") if o]
+        overrides = _split_overrides(override)
         fn.remote(config.replace("\\", "/"), overrides, n)
     elif stage == "export":
         export.remote(teacher, run or cfg.get("run_name"))

@@ -63,6 +63,58 @@ def find_decoder_layers(model: nn.Module) -> tuple[str, nn.ModuleList]:
     return candidates[0]
 
 
+def _strip_vision(model: nn.Module) -> int:
+    """Drop unused vision modules during text-only distillation.
+
+    Export reloads the untouched base checkpoint, so the vision weights are
+    restored there without taking GPU memory during training.
+    """
+    inner = getattr(model, "model", None)
+    if inner is None or getattr(model.config, "vision_config", None) is None:
+        return 0
+    dropped = 0
+    for attr in ("vision_tower", "vision_adapter", "vision_projection", "perception_emb_norm"):
+        mod = getattr(inner, attr, None)
+        if isinstance(mod, nn.Module):
+            dropped += sum(p.numel() for p in mod.parameters())
+            setattr(inner, attr, nn.Module())
+    return dropped
+
+
+def _fsdp_units(model: nn.Module, layers: nn.ModuleList) -> set[nn.Module]:
+    units: set[nn.Module] = set(layers)
+    if model.config.model_type == "muse_glimmer":
+        # Otherwise the root gathers both large vocab tables for every text forward.
+        vt = getattr(getattr(model, "model", None), "vision_tower", None)
+        if isinstance(vt, nn.Module) and any(vt.parameters()):
+            units.add(vt)
+        if model.get_input_embeddings().weight is not model.lm_head.weight:
+            units.update((model.get_input_embeddings(), model.lm_head))
+    return units
+
+
+def _cast_frozen_units_bf16(model: nn.Module, units: set[nn.Module]) -> None:
+    """Keep frozen FSDP units in bf16 instead of fp32 master weights.
+
+    Every parameter inside a single FSDP unit shares one flat-parameter dtype,
+    so only units whose parameters are all frozen are cast. Buffers (such as
+    RoPE inv_freq) are left untouched in their original precision.
+    """
+    unit_param_ids: set[int] = set()
+    for unit in units:
+        ps = list(unit.parameters())
+        unit_param_ids.update(id(p) for p in ps)
+        if ps and all(not p.requires_grad for p in ps):
+            for p in ps:
+                if p.is_floating_point():
+                    p.data = p.data.to(torch.bfloat16)
+    root_ps = [p for p in model.parameters() if id(p) not in unit_param_ids]
+    if root_ps and all(not p.requires_grad for p in root_ps):
+        for p in root_ps:
+            if p.is_floating_point():
+                p.data = p.data.to(torch.bfloat16)
+
+
 def build(path: str, cfg: dict, dist: Dist, *, student: bool) -> tuple[nn.Module, list[str]]:
     """On CUDA, rank 0 reads weights and FSDP fills the other ranks.
     CPU smoke runs load the same checkpoint locally on each rank."""
@@ -73,6 +125,9 @@ def build(path: str, cfg: dict, dist: Dist, *, student: bool) -> tuple[nn.Module
     else:
         model = load_pretrained(path, dtype, trust)
     model.config.use_cache = False
+    dropped = _strip_vision(model)
+    if dropped and student:
+        log(f"dropped {dropped / 1e9:.2f}B unused vision params for text-only training", rank=dist.rank)
     _, layers = find_decoder_layers(model)
     tc = text_config(model.config)
     tc.use_cache = False
@@ -141,15 +196,13 @@ def wrap_fsdp(model: nn.Module, layers: nn.ModuleList, dist: Dist, *, student: b
     from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
     from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 
-    units = set(layers)
-    if model.config.model_type == "muse_glimmer":
-        # Otherwise the root gathers the frozen tower and both large vocab
-        # tables for every text forward. The tower is never called here.
-        units.add(model.model.vision_tower)
-        if model.get_input_embeddings().weight is not model.lm_head.weight:
-            units.update((model.get_input_embeddings(), model.lm_head))
+    units = _fsdp_units(model, layers)
+    if student:
+        _cast_frozen_units_bf16(model, units)
+    # Keep float32 buffers (notably RoPE inv_freq) in full precision so the
+    # student matches the teacher and exported model at long sequences.
     mp = MixedPrecision(param_dtype=torch.bfloat16, reduce_dtype=torch.float32,
-                        buffer_dtype=torch.bfloat16) if student else None
+                        buffer_dtype=None) if student else None
     init_fn = None
     if not dist.main and dist.device.type == "cuda":
         def init_fn(m: nn.Module):

@@ -26,10 +26,17 @@ ROLE_MAP = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "a
             "model": "assistant", "system": "system", "tool": "tool"}
 
 
-def row_to_text(row: dict, tokenizer, src: dict) -> tuple[str | None, bool]:
+def row_to_text(row: dict, tokenizer, src: dict, *, skip_special_tokens: bool = False) -> tuple[str | None, bool]:
     """Return (text, already_templated)."""
+    def _strip(text: str) -> str:
+        if skip_special_tokens and tokenizer is not None:
+            for tok in getattr(tokenizer, "all_special_tokens", ()) or ():
+                if tok:
+                    text = text.replace(tok, "")
+        return text
+
     if "input_ids" in row:
-        return tokenizer.decode(row["input_ids"], skip_special_tokens=False), True
+        return tokenizer.decode(row["input_ids"], skip_special_tokens=skip_special_tokens), True
     field = src.get("text_field")
     if field:
         val = row.get(field)
@@ -43,15 +50,15 @@ def row_to_text(row: dict, tokenizer, src: dict) -> tuple[str | None, bool]:
             if role is None or not isinstance(content, str):
                 return None, False
             norm.append({"role": role, "content": content})
-        return tokenizer.apply_chat_template(norm, tokenize=False), True
+        return _strip(tokenizer.apply_chat_template(norm, tokenize=False)), True
     if isinstance(row.get("text"), str):
         return row["text"], False
     prompt = row.get("prompt") or row.get("instruction") or row.get("question")
     answer = row.get("response") or row.get("completion") or row.get("output") or row.get("answer")
     if isinstance(prompt, str) and isinstance(answer, str):
-        return tokenizer.apply_chat_template(
+        return _strip(tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}],
-            tokenize=False), True
+            tokenize=False)), True
     return None, False
 
 
@@ -130,18 +137,25 @@ def _token_docs(src: dict, tokenizer, rank, world, seed, holdout) -> Iterator[li
         seed += 1
 
 
+def _source_weight(src: dict, holdout: bool) -> float:
+    if holdout:
+        default = 1.0 if src.get("eval_only") else src.get("weight", 1.0)
+        return float(src.get("eval_weight", default))
+    return float(src.get("weight", 1.0))
+
+
 def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: int,
                    rank: int = 0, world: int = 1, seed: int = 0, holdout: bool = False,
                    max_batches: int | None = None) -> Iterator[torch.Tensor]:
     """Yield LongTensor[batch_size, seq_len]. Documents are concatenated with EOS."""
     if holdout:
-        srcs = [s for s in sources if s.get("eval_only") or s.get("holdout_mod")]
+        srcs = [s for s in sources if (s.get("eval_only") or s.get("holdout_mod")) and _source_weight(s, True) > 0]
     else:
-        srcs = [s for s in sources if not s.get("eval_only") and float(s.get("weight", 1)) > 0]
+        srcs = [s for s in sources if not s.get("eval_only") and _source_weight(s, False) > 0]
     if min(seq_len, batch_size, world) < 1 or (max_batches is not None and max_batches < 1):
         raise ValueError("batch counts, sequence length and world size must be positive")
     iters = [_token_docs(s, tokenizer, rank, world, seed + i, holdout) for i, s in enumerate(srcs)]
-    weights = [float(s.get("weight", 1)) for s in srcs]
+    weights = [_source_weight(s, holdout) for s in srcs]
     rng = random.Random(seed + 17 * rank)
     buf: list[int] = []
     rows: list[list[int]] = []

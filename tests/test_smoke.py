@@ -52,6 +52,7 @@ def test_train_and_export(tiny_model, tmp_path):
 
 
 def test_resume_continues(tiny_model, tmp_path):
+    import shutil
     from tg import train
 
     runs = tmp_path / "runs"
@@ -62,7 +63,16 @@ def test_resume_continues(tiny_model, tmp_path):
     train.main(args)
     meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
     assert meta["step"] == 8
+    metrics = [json.loads(line) for line in (runs / "smoke" / "metrics.jsonl").read_text().splitlines()]
+    # Extending tokens from 512 (4 steps) to 1024 (8 steps) re-warms smoothly from the phase-end lr.
+    assert metrics[3]["lr"] < metrics[4]["lr"] < metrics[5]["lr"]
+    # Budget exhausted with up-to-date final/ exits without rewriting ckpt.
     train.main(args + ["--override", "train.tokens=2048", "--override", "budget.max_gpu_hours=1.0e-12"])
+    assert json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text()) == meta
+    # Budget exhausted with missing final/ still writes final/ from the checkpoint.
+    shutil.rmtree(runs / "smoke" / "final")
+    train.main(args + ["--override", "train.tokens=2048", "--override", "budget.max_gpu_hours=1.0e-12"])
+    assert json.loads((runs / "smoke" / "final" / "trained_index.json").read_text())["step"] == 8
     assert json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text()) == meta
     with pytest.raises(ValueError, match="quant changed"):
         train.main(args + ["--override", "quant.mode=lsq"])

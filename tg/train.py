@@ -29,7 +29,7 @@ from .quant import quant_disabled
 from .utils import Dist, get, human, load_config, log
 
 
-def lr_at(step: int, total: int, cfg: dict) -> float:
+def _base_lr_at(step: int, total: int, cfg: dict) -> float:
     peak = float(get(cfg, "train.lr"))
     warm = int(get(cfg, "train.warmup_steps", 0))
     floor = peak * float(get(cfg, "train.min_lr_ratio", 0.1))
@@ -37,6 +37,16 @@ def lr_at(step: int, total: int, cfg: dict) -> float:
         return peak * (step + 1) / warm
     p = min(1.0, (step - warm) / max(1, total - warm))
     return floor + 0.5 * (peak - floor) * (1 + math.cos(math.pi * p))
+
+
+def lr_at(step: int, total: int, cfg: dict, *, rewarm: tuple[int, int, float] | None = None) -> float:
+    if rewarm is not None:
+        start_step, rewarm_steps, from_lr = rewarm
+        if rewarm_steps > 0 and start_step <= step < start_step + rewarm_steps:
+            target = _base_lr_at(start_step + rewarm_steps, total, cfg)
+            frac = (step - start_step + 1) / (rewarm_steps + 1)
+            return from_lr + (target - from_lr) * frac
+    return _base_lr_at(step, total, cfg)
 
 
 def load_tokenizer(cfg: dict):
@@ -47,9 +57,7 @@ def load_tokenizer(cfg: dict):
                                          trust_remote_code=bool(get(cfg, "model.trust_remote_code", False)))
 
 
-@torch.no_grad()
-def evaluate(student, teacher, cfg, tok, dist: Dist) -> dict:
-    sums = torch.zeros(5, dtype=torch.float64, device=dist.device)
+def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[torch.Tensor]:
     count = int(get(cfg, "eval.batches", 16))
     batches = list(packed_batches(get(cfg, "data.sources"), tok, seq_len=int(get(cfg, "train.seq_len")),
                                   batch_size=1, rank=dist.rank, world=dist.world,
@@ -58,11 +66,21 @@ def evaluate(student, teacher, cfg, tok, dist: Dist) -> dict:
     ready = torch.tensor(int(len(batches) == count), device=dist.device)
     if dist.sum(ready).item() != dist.world:
         raise ValueError(f"insufficient held-out data for {count} batches on every rank")
+    return batches
+
+
+@torch.no_grad()
+def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list[torch.Tensor] | None = None) -> dict:
+    sums = torch.zeros(5, dtype=torch.float64, device=dist.device)
+    if batches is None:
+        batches = load_eval_batches(cfg, tok, dist)
+    loss_chunk = int(get(cfg, "loss.chunk_size", 512))
     was_training = student.training
     student.eval()
     for ids in batches:
         ids = ids.to(dist.device)
-        st = losses.agreement_stats(student(input_ids=ids).logits, teacher(input_ids=ids).logits, ids)
+        st = losses.agreement_stats(student(input_ids=ids).logits, teacher(input_ids=ids).logits, ids,
+                                    chunk=loss_chunk)
         sums += torch.tensor([st["kl"], st["top1"], st["nll_s"], st["nll_t"], st["n"]],
                              dtype=torch.float64, device=dist.device)
     dist.sum(sums)
@@ -73,6 +91,15 @@ def evaluate(student, teacher, cfg, tok, dist: Dist) -> dict:
     return {"kl": sums[0].item() / n, "top1": sums[1].item() / n,
             "ppl_student": math.exp(sums[2].item() / n), "ppl_teacher": math.exp(sums[3].item() / n),
             "tokens": int(n)}
+
+
+def _forward(model, ids: torch.Tensor, hid_layers: list[int] | None):
+    if not hid_layers:
+        return model(input_ids=ids)
+    try:
+        return model(input_ids=ids, output_hidden_states=hid_layers)
+    except TypeError:
+        return model(input_ids=ids, output_hidden_states=True)
 
 
 def gate(result: dict, cfg: dict) -> bool | None:
@@ -221,13 +248,25 @@ def main(argv=None):
         with open(os.path.join(ckpt, "meta.json")) as f:
             prior = json.load(f)
         if prior["gpu_hours"] >= budget:
-            log("GPU-hour budget already exhausted, leaving checkpoint unchanged", rank=dist.rank)
-            dist.close()
-            return
+            final_index = os.path.join(run_dir, "final", "trained_index.json")
+            final_ok = prior["step"] == 0
+            if not final_ok and os.path.exists(final_index):
+                with open(final_index) as f:
+                    final_ok = json.load(f).get("step") == prior["step"]
+            if final_ok:
+                log("GPU-hour budget already exhausted, leaving checkpoint unchanged", rank=dist.rank)
+                dist.close()
+                return
+            log("GPU-hour budget already exhausted, writing final tensors from checkpoint", rank=dist.rank)
         old = load_config(os.path.join(run_dir, "config.yaml"))
-        for key in ("model", "quant", "train.train_norms", "train.seq_len", "train.grad_accum", "train.micro_batch"):
+        for key in ("model", "quant", "train.train_norms"):
             if get(old, key) != get(cfg, key):
                 raise ValueError(f"{key} changed since checkpoint. Choose a new run name")
+        # Longer sequences may replace accumulation steps, as long as each
+        # optimizer step still sees the same number of tokens per rank.
+        shape = ("train.seq_len", "train.micro_batch", "train.grad_accum")
+        if math.prod(int(get(old, k, 1)) for k in shape) != math.prod(int(get(cfg, k, 1)) for k in shape):
+            raise ValueError("tokens per step changed since checkpoint. Choose a new run name")
         dist.barrier()
     if dist.main:
         os.makedirs(run_dir, exist_ok=True)
@@ -252,6 +291,8 @@ def main(argv=None):
     accum = int(get(cfg, "train.grad_accum", 1))
     tokens_per_step = seq_len * micro * accum * dist.world
     total_steps = max(1, int(float(get(cfg, "train.tokens")) // tokens_per_step))
+    sched_tokens = get(cfg, "train.schedule_tokens")
+    schedule_steps = max(total_steps, int(float(sched_tokens) // tokens_per_step)) if sched_tokens else total_steps
     log(f"{human(tokens_per_step)} tokens/step, {total_steps} steps", rank=dist.rank)
 
     opt = torch.optim.AdamW(param_groups(student, float(get(cfg, "train.weight_decay", 0.0))),
@@ -260,9 +301,24 @@ def main(argv=None):
                             fused=dist.device.type == "cuda")
 
     step, gpu_hours_before = 0, 0.0
+    rewarm: tuple[int, int, float] | None = None
+    last_lr = lr_at(0, schedule_steps, cfg)
     if resume:
         meta = load_checkpoint(ckpt, student, opt)
         step, gpu_hours_before = meta["step"], meta["gpu_hours"]
+        prior_total = meta.get("total_steps")
+        prior_lr = meta.get("lr")
+        prior_rewarm = meta.get("rewarm")
+        if prior_total is not None and schedule_steps > int(prior_total) and step > 0:
+            rewarm_steps = int(get(cfg, "train.resume_warmup_steps", get(cfg, "train.warmup_steps", 0)))
+            from_lr = float(prior_lr) if prior_lr is not None else lr_at(max(0, step - 1), int(prior_total), cfg)
+            if rewarm_steps > 0:
+                rewarm = (step, rewarm_steps, from_lr)
+                log(f"re-warming lr from {from_lr:.3g} over {rewarm_steps} steps", rank=dist.rank)
+        elif prior_rewarm and step < int(prior_rewarm[0]) + int(prior_rewarm[1]):
+            rewarm = (int(prior_rewarm[0]), int(prior_rewarm[1]), float(prior_rewarm[2]))
+        if prior_lr is not None:
+            last_lr = float(prior_lr)
         log(f"resumed at step {step} ({gpu_hours_before:.1f} GPU-hours used)", rank=dist.rank)
 
     T = float(get(cfg, "loss.temperature", 1.0))
@@ -270,6 +326,11 @@ def main(argv=None):
     w_ce = float(get(cfg, "loss.ce_weight", 0.0))
     w_hid = float(get(cfg, "loss.hidden_weight", 0.0))
     hid_layers = list(get(cfg, "loss.hidden_layers", []) or [])
+    if w_hid > 0 and not hid_layers:
+        raise ValueError("loss.hidden_layers must be non-empty when loss.hidden_weight > 0")
+    loss_chunk = int(get(cfg, "loss.chunk_size", 512))
+    if loss_chunk < 1:
+        raise ValueError("loss.chunk_size must be positive")
     session_end = gpu_hours_before + session * dist.world
     limit = min(budget, session_end)
 
@@ -279,10 +340,17 @@ def main(argv=None):
     eval_every = int(get(cfg, "eval.every", 0) or 0)
     save_every = int(get(cfg, "save.every", 0) or 0)
     log_every = int(get(cfg, "train.log_every", 10))
+    eval_batches: list[torch.Tensor] | None = None
+
+    def run_eval() -> dict:
+        nonlocal eval_batches
+        if eval_batches is None:
+            eval_batches = load_eval_batches(cfg, tok, dist)
+        return evaluate(student, teacher, cfg, tok, dist, batches=eval_batches)
 
     if step == 0 and get(cfg, "quant.rotate_vo", False) and get(cfg, "quant.preflight", True) and gpu_hours() < limit:
         with quant_disabled(student):
-            pre = evaluate(student, teacher, cfg, tok, dist)
+            pre = run_eval()
         log(f"preflight (rotation only, no ternary): KL={pre['kl']:.2e} top1={pre['top1']:.4f}", rank=dist.rank)
         if pre["kl"] > float(get(cfg, "quant.preflight_kl_max", 5e-3)):
             raise SystemExit("rotation changed the model's outputs; set quant.rotate_vo=false")
@@ -291,7 +359,7 @@ def main(argv=None):
                 json.dump(pre, f, indent=2)
 
     if step == 0 and eval_every and gpu_hours() < limit:
-        res = evaluate(student, teacher, cfg, tok, dist)  # untrained ternary rounding: the starting point
+        res = run_eval()  # untrained ternary rounding: the starting point
         res.update(step=0, gpu_hours=gpu_hours(), gate_pass=gate(res, cfg))
         log(f"eval step 0 (untrained ternary): KL={res['kl']:.4f} top1={res['top1']:.4f}", rank=dist.rank)
         if dist.main:
@@ -305,28 +373,33 @@ def main(argv=None):
     student.train()
 
     while step < total_steps and hours < limit:
+        last_lr = lr_at(step, schedule_steps, cfg, rewarm=rewarm)
         for g in opt.param_groups:
-            g["lr"] = lr_at(step, total_steps, cfg)
+            g["lr"] = last_lr
         acc = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "hid": 0.0}
         for _ in range(accum):
             ids = next(data).to(dist.device)
             with torch.no_grad():
-                t_out = teacher(input_ids=ids, output_hidden_states=w_hid > 0)
-            s_out = student(input_ids=ids, output_hidden_states=w_hid > 0)
-            kl = losses.kd_kl(s_out.logits, t_out.logits, T)
+                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None)
+                t_logits = t_out.logits
+                t_hid = {i: t_out.hidden_states[i].detach() for i in hid_layers} if w_hid else None
+                del t_out
+            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None)
+            kl = losses.kd_kl(s_out.logits, t_logits, T, chunk=loss_chunk)
             loss = w_kl * kl
             acc["kl"] += kl.item() / accum
             if w_ce:
-                ce = losses.next_token_ce(s_out.logits, ids)
+                ce = losses.next_token_ce(s_out.logits, ids, chunk=loss_chunk)
                 loss = loss + w_ce * ce
                 acc["ce"] += ce.item() / accum
             if w_hid:
-                hid = losses.hidden_cosine(s_out.hidden_states, t_out.hidden_states, hid_layers)
+                hid = losses.hidden_cosine(s_out.hidden_states, t_hid, hid_layers)
                 loss = loss + w_hid * hid
                 acc["hid"] += hid.item() / accum
+            del t_logits, t_hid, s_out
             (loss / accum).backward()
             acc["loss"] += loss.item() / accum
-            del t_out, s_out, loss
+            del loss
         gnorm = clip_grad(student, float(get(cfg, "train.max_grad_norm", 1.0)))
         if not torch.isfinite(gnorm):
             raise FloatingPointError(f"non-finite gradient norm at step {step}")
@@ -348,7 +421,7 @@ def main(argv=None):
                     metrics_f.write(json.dumps(rec) + "\n")
 
         if hours < limit and eval_every and (step % eval_every == 0 or step == total_steps):
-            res = evaluate(student, teacher, cfg, tok, dist)
+            res = run_eval()
             hours = gpu_hours()
             res.update(step=step, gpu_hours=hours, gate_pass=gate(res, cfg))
             log(f"eval step {step}: KL={res['kl']:.4f} top1={res['top1']:.4f} "
@@ -358,7 +431,10 @@ def main(argv=None):
                 with open(os.path.join(run_dir, f"eval_step{step:06d}.json"), "w") as f:
                     json.dump(res, f, indent=2)
         if (save_every and step % save_every == 0) or hours >= limit or step == total_steps:
-            save_checkpoint(ckpt, student, opt, {"step": step}, dist, clock=gpu_hours)
+            active_rewarm = list(rewarm) if rewarm and step < rewarm[0] + rewarm[1] else None
+            save_checkpoint(ckpt, student, opt,
+                            {"step": step, "total_steps": schedule_steps, "lr": last_lr, "rewarm": active_rewarm},
+                            dist, clock=gpu_hours)
             hours = gpu_hours()
 
     stop_reason = "done" if step >= total_steps else "GPU-hour budget reached" if hours >= budget else "session limit reached"

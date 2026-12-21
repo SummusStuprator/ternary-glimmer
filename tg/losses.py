@@ -24,7 +24,7 @@ def _ce_chunk(s: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return F.cross_entropy(s.float(), y, reduction="sum")
 
 
-def kd_kl(student_logits, teacher_logits, temperature: float = 1.0, chunk: int = 1024) -> torch.Tensor:
+def kd_kl(student_logits, teacher_logits, temperature: float = 1.0, chunk: int = 512) -> torch.Tensor:
     """Mean over tokens of KL(teacher || student), scaled by T^2."""
     s = student_logits.reshape(-1, student_logits.shape[-1])
     t = teacher_logits.reshape(-1, teacher_logits.shape[-1]).detach()
@@ -38,7 +38,7 @@ def kd_kl(student_logits, teacher_logits, temperature: float = 1.0, chunk: int =
     return total / s.shape[0] * temperature ** 2
 
 
-def next_token_ce(logits, input_ids, chunk: int = 1024) -> torch.Tensor:
+def next_token_ce(logits, input_ids, chunk: int = 512) -> torch.Tensor:
     s = logits[:, :-1].reshape(-1, logits.shape[-1])
     y = input_ids[:, 1:].reshape(-1)
     total = s.new_zeros((), dtype=torch.float32)
@@ -60,7 +60,7 @@ def hidden_cosine(student_hidden, teacher_hidden, layers: list[int]) -> torch.Te
 
 
 @torch.no_grad()
-def agreement_stats(student_logits, teacher_logits, input_ids, chunk: int = 1024) -> dict:
+def agreement_stats(student_logits, teacher_logits, input_ids, chunk: int = 512) -> dict:
     """Sums for KL(T=1), top-1 agreement and both models' next-token NLL."""
     V = student_logits.shape[-1]
     s = student_logits[:, :-1].reshape(-1, V)

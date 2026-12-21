@@ -7,6 +7,17 @@ run_name: phase2
 quant:
   mode: lsq
 
+data:
+  # Agent documents run ~10x longer than chat ones, so 2% of documents is
+  # roughly 15% of training tokens.
+  sources:
+    - {type: jsonl, path: /runs/data/selfgen/selfgen-*.jsonl, weight: 0.83, eval_weight: 0.40, holdout_mod: 200}
+    - {type: jsonl, path: /runs/data/agentic/agentic-*.jsonl, weight: 0.02, eval_weight: 0.02, holdout_mod: 50}
+    - {type: hf, path: HuggingFaceFW/fineweb-edu, name: sample-10BT, text_field: text,
+       weight: 0.15, eval_weight: 0.18, holdout_mod: 1000}
+    - {type: hf, path: Salesforce/wikitext, name: wikitext-103-raw-v1, split: test,
+       text_field: text, eval_only: true, eval_weight: 0.40}
+
 train:
   tokens: 2.0e9
   seq_len: 4096
