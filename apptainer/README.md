@@ -40,13 +40,29 @@ Anything after the image name goes to `scripts/generate_selfdata.py`. For exampl
 | `OUT_DIR` | required | where `selfgen-NN.jsonl` is written |
 | `CACHE_DIR` | `~/.cache/ternary-glimmer` | local disk: model, Hugging Face cache, server logs |
 | `SHARED_DIR` | unset | shared storage: the model is downloaded there once, then copied to `CACHE_DIR` |
+| `GGUF_PATH` | unset | a model file already on the machine; nothing is downloaded |
 | `PARALLEL` | 64 | sequences generated at once |
 | `CTX_TOTAL` | 196608 | KV cache tokens shared by all sequences |
 | `SLOT_CTX` | 32768 | longest sequence (prompt plus answer) |
 | `SPLIT_MODE` | `layer` | how the model is split over the cards: `layer` (the cards take turns), `row` or `tensor` (both work on every layer; `tensor` is experimental in llama.cpp) |
 | `LLAMA_ARGS` | empty | extra `llama-server` flags |
 
-With `SHARED_DIR` set, one machine downloads the model while the others wait, and then each copies it to its own disk. Without it, every machine downloads its own copy.
+## Downloading the model once
+
+The model is 30 GB, so it should come from the internet only once.
+
+With shared storage, set `SHARED_DIR`. One machine downloads the model there while the others wait, and then each copies it to its own disk.
+
+Without shared storage, download it on one machine:
+
+```bash
+apptainer exec generate.sif python -c "from huggingface_hub import hf_hub_download; \
+    hf_hub_download('ggml-org/Muse-Glimmer-1.5-30B-GGUF', 'Muse-Glimmer-1.5-30B-Q8_0.gguf', local_dir='/scratch/tg/models')"
+```
+
+Then copy `Muse-Glimmer-1.5-30B-Q8_0.gguf` over the LAN into `CACHE_DIR/models/` on the other machines, for example with `rsync`. Copying in a chain or a tree (machines that already have it pass it on) finishes sooner than copying everything from one machine. A run that finds the file at `CACHE_DIR/models/Muse-Glimmer-1.5-30B-Q8_0.gguf` uses it and downloads nothing. `GGUF_PATH` points to a file elsewhere.
+
+Each machine still fetches the tokenizer (28 MB) and streams the prompt dataset itself.
 
 ## Timing run
 

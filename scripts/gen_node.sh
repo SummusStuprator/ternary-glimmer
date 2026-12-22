@@ -10,6 +10,8 @@
 #   OUT_DIR             where the shard files go; shared storage lets another machine resume a shard
 #   CACHE_DIR           local disk for the model, the Hugging Face cache and logs
 #   SHARED_DIR          optional shared storage: the model is downloaded there once, then copied locally
+#   GGUF_PATH           a model file already on this machine; nothing is downloaded. A file already at
+#                       CACHE_DIR/models/GGUF_FILE is used the same way
 #   PARALLEL            sequences generated at once (default 64)
 #   CTX_TOTAL           KV cache tokens shared by all sequences (default 196608): about 13 KB each in the
 #                       13 full-attention layers, plus about 82 MB per sequence for the 39 sliding-window layers
@@ -70,17 +72,19 @@ hf_hub_download(sys.argv[1], sys.argv[2], local_dir=sys.argv[3])
 PY
 }
 
-gguf="$CACHE_DIR/models/$GGUF_FILE"
-if [ -n "$SHARED_DIR" ]; then
+gguf="${GGUF_PATH:-$CACHE_DIR/models/$GGUF_FILE}"
+if [ -f "$gguf" ]; then
+    log "using the model at $gguf"
+elif [ -n "${GGUF_PATH:-}" ]; then
+    log "GGUF_PATH=$GGUF_PATH does not exist"
+    exit 2
+elif [ -n "$SHARED_DIR" ]; then
     mkdir -p "$SHARED_DIR/models"
     log "fetching $GGUF_FILE to shared storage (one machine downloads, the others wait)"
     ( flock 9; fetch "$SHARED_DIR/models" ) 9>"$SHARED_DIR/models/.download.lock"
-    shared="$SHARED_DIR/models/$GGUF_FILE"
-    if [ ! -f "$gguf" ] || [ "$(stat -c %s "$shared")" != "$(stat -c %s "$gguf")" ]; then
-        log "copying the model to local disk"
-        cp "$shared" "$gguf.part"
-        mv "$gguf.part" "$gguf"
-    fi
+    log "copying the model to local disk"
+    cp "$SHARED_DIR/models/$GGUF_FILE" "$gguf.part"
+    mv "$gguf.part" "$gguf"
 else
     log "fetching $GGUF_FILE to local disk"
     fetch "$CACHE_DIR/models"
