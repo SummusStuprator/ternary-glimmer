@@ -1,0 +1,85 @@
+# Generating on GPU machines without vLLM
+
+This container runs the teacher as the Q8_0 GGUF in llama.cpp's `llama-server`, so a machine with two 24 GB cards (2× RTX 3090) can generate the distillation data. The rows are the same as with the vLLM path:
+- Prompts go in as token ids rendered by the Hugging Face chat template, and answers come back as token ids.
+- The samplers and stop tokens come from the teacher's `generation_config.json`. Every other llama.cpp sampler (min-p, top-k 40, repetition penalties) is switched off.
+- Training still distills from the BF16 teacher. Only the text is written by the 8-bit model.
+
+The model is `Muse-Glimmer-1.5-30B-Q8_0.gguf` from [ggml-org/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF), converted from the current official weights. It is about 30 GB, which leaves roughly 15 GB of the two cards for the KV cache. Muse Glimmer has 13 full-attention layers, which need about 13 KB per cached token, and 39 sliding-window layers (2,048 tokens), which need about 82 MB per sequence however long it is. So 64 sequences at once take about 5 GB before any context, and 128 take about 10 GB.
+
+## Build
+
+From the repository root, with Apptainer 1.2 or later:
+
+```bash
+apptainer build generate.sif apptainer/generate.def
+```
+
+The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Two build options change these: `--build-arg CUDA_ARCH=89` for other cards, and `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release.
+
+## Run one shard per machine
+
+```bash
+apptainer run --nv \
+    --env SHARD=0,NUM_SHARDS=15,OUT_DIR=/data/selfgen,CACHE_DIR=/scratch/tg \
+    -B /data -B /scratch \
+    generate.sif --config configs/pilot.yaml
+```
+
+The launcher (`scripts/gen_node.sh`) does the following:
+1. Checks the driver version.
+2. Downloads the GGUF.
+3. Starts `llama-server` on both cards.
+4. Runs shard `SHARD` of `NUM_SHARDS`, with that config section's settings and its token target split over the shards.
+
+Anything after the image name goes to `scripts/generate_selfdata.py`. For example, `--section generate_agentic` selects the agent steps of a phase 2 or 3 config, and `--max-hours` sets a time limit.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SHARD`, `NUM_SHARDS` | `RANK`, `WORLD_SIZE` | this machine's shard and the number of shards |
+| `OUT_DIR` | required | where `selfgen-NN.jsonl` is written |
+| `CACHE_DIR` | `~/.cache/ternary-glimmer` | local disk: model, Hugging Face cache, server logs |
+| `SHARED_DIR` | unset | shared storage: the model is downloaded there once, then copied to `CACHE_DIR` |
+| `PARALLEL` | 64 | sequences generated at once |
+| `CTX_TOTAL` | 196608 | KV cache tokens shared by all sequences |
+| `SLOT_CTX` | 32768 | longest sequence (prompt plus answer) |
+| `SPLIT_MODE` | `layer` | how the model is split over the cards: `layer` (the cards take turns), `row` or `tensor` (both work on every layer; `tensor` is experimental in llama.cpp) |
+| `LLAMA_ARGS` | empty | extra `llama-server` flags |
+
+With `SHARED_DIR` set, one machine downloads the model while the others wait, and then each copies it to its own disk. Without it, every machine downloads its own copy.
+
+## Timing run
+
+Run one machine for a quarter of an hour:
+
+```bash
+apptainer run --nv --env SHARD=0,NUM_SHARDS=15,OUT_DIR=/data/selfgen,CACHE_DIR=/scratch/tg \
+    -B /data -B /scratch generate.sif --config configs/pilot.yaml --max-hours 0.25
+```
+
+Every minute it prints a line like this one:
+
+```
+shard 0: 1.2M / 3.0M tokens | 1,150 generated + 310 prompt tok/s over the last 5 min, 1,090 + 300 since start | 26 min left
+```
+
+The generated tokens per second is the number to multiply by the machine count. At the time limit the run stops taking new prompts and finishes the answers already in progress, which can take a few minutes. Whatever it wrote stays in the shard, and the next run of the same shard continues from there. Trying `PARALLEL=64` and `PARALLEL=128`, and `SPLIT_MODE=row` and `SPLIT_MODE=tensor`, shows which is fastest with the real, long prompts and answers. With `layer` the two cards take turns, so the other modes may be faster, depending on how the cards are connected.
+
+`PARALLEL` and `CTX_TOTAL` trade speed against memory. `llama-server` pauses and later recomputes a sequence when the shared KV cache is full, so more parallel sequences than the cache can hold costs time, not correctness. If the server fails to start, the launcher prints the end of its log. That usually means `CTX_TOTAL` is too large for the free memory.
+
+## Machines dropping out
+
+Every shard keeps a lock file (`selfgen-NN.jsonl.lock`) that its run touches every minute, so two runs never write the same shard.
+- If a machine drops out, start its shard again, on the same machine or another one that sees `OUT_DIR`.
+- A lock from a process that no longer exists on the same machine is taken over at once.
+- A lock from another machine is taken over after 15 minutes without an update (`--lock-stale` in seconds).
+- A half-written last line is dropped on resume.
+
+## Without the container
+
+The launcher only needs `llama-server` (llama.cpp b13548 or later, built with CUDA) and Python with `apptainer/requirements.txt`:
+
+```bash
+SHARD=0 NUM_SHARDS=1 OUT_DIR=./runs/data/selfgen LLAMA_SERVER=/path/to/llama-server \
+    bash scripts/gen_node.sh --config configs/pilot.yaml
+```

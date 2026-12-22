@@ -24,20 +24,45 @@ to --passes passes, each with fresh samples and efforts. Chat rows carry a
 sample of a prompt on the same side; agent rows use the task id, so every
 step of every run of a task shares one side. Agent runs on the repositories
 of SWE-bench, and tasks whose text overlaps --decontaminate sets, are left
-out. Reruns append to the shard and resume after the last prompt answered. Needs a vLLM release that supports the
-teacher architecture (Muse Glimmer: 0.35 or later).
+out. Reruns append to the shard and resume after the last prompt answered;
+a lock file next to the shard keeps two runs from writing it at once.
+
+Two backends produce the same rows:
+
+  vllm          (default) the BF16 teacher on one GPU per shard. Needs a vLLM
+                release that supports Muse Glimmer (0.35 or later)
+  llama-server  a running llama.cpp server, e.g. the Q8_0 GGUF on two 24 GB cards
+                (see apptainer/README.md). Prompts go in and answers come back as
+                token ids, with the same samplers and stop tokens as the vLLM path
+
+    python scripts/generate_selfdata.py --config configs/pilot.yaml \
+        --backend llama-server --out-dir /data/selfgen --shard 3 --num-shards 15
+
+With --config the settings of a config section (generate, or generate_agentic
+with --section) and its teacher are the defaults, and its token target is split
+over --num-shards. Progress lines report generated and prompt tokens per second
+and the time left; --max-hours 0.25 makes a short timing run that a later run resumes.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import atexit
+import collections
+import concurrent.futures
 import hashlib
+import itertools
 import json
 import os
 import random
 import re
+import socket
+import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 
 ROLE_MAP = {"human": "user", "user": "user", "system": "system"}
 AGENT_ROLES = {"system": "system", "developer": "system", "human": "user", "user": "user",
@@ -334,25 +359,445 @@ def _resume_shard(path: str) -> tuple[int, int]:
     return written, answered
 
 
+# ---------------------------------------------------------------- shard bookkeeping
+
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":  # os.kill(pid, 0) sends CTRL_C_EVENT on Windows
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+class ShardLock:
+    """One writer per shard file, also across machines that share the output directory.
+
+    A background thread touches the lock file from the moment it is taken, through model
+    loading and resuming, so a slow start never looks abandoned. A lock left by a run that is
+    gone (untouched for `stale` seconds, or held by a process that no longer exists on this
+    machine) is taken over, so a shard restarted elsewhere after a machine drops out resumes.
+    A run whose lock was taken over stops before it writes another row.
+    """
+
+    def __init__(self, shard_path: str, stale: float, settle: float = 2.0):
+        self.path = shard_path + ".lock"
+        self.stale, self.settle = stale, settle
+        self.me = {"host": socket.gethostname(), "pid": os.getpid(), "token": os.urandom(8).hex()}
+        self.lost = False
+        self._stop = threading.Event()
+
+    def _read(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def acquire(self) -> None:
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            other = self._read()
+            try:
+                age = time.time() - os.path.getmtime(self.path)
+            except FileNotFoundError:  # released in the meantime
+                return self.acquire()
+            gone_here = other.get("host") == self.me["host"] and not _pid_alive(other.get("pid"))
+            if age < self.stale and not gone_here:
+                raise SystemExit(f"{self.path[:-5]} is being written by {other.get('host')} pid {other.get('pid')} "
+                                 f"(lock touched {age:.0f} s ago); delete {self.path} if that run is gone")
+            tmp = f"{self.path}.{self.me['token']}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.me, f)
+            os.replace(tmp, self.path)
+            time.sleep(self.settle)  # a second run taking over at the same moment wins or loses here
+            if self._read().get("token") != self.me["token"]:
+                raise SystemExit(f"another run took over {self.path}")
+            print(f"took over {self.path} from {other.get('host')} pid {other.get('pid')} "
+                  f"(untouched for {age:.0f} s)", flush=True)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.me, f)
+        atexit.register(self.release)
+        every = min(60.0, self.stale / 5)
+        threading.Thread(target=self._beat_until_released, args=(every,), daemon=True).start()
+
+    def _beat_until_released(self, every: float) -> None:
+        while not self._stop.wait(every) and self.beat():
+            pass
+
+    def beat(self) -> bool:
+        """Touch the lock if it is still ours; return False once another run has taken it."""
+        if self._read().get("token") != self.me["token"]:
+            self.lost = True
+            return False
+        try:
+            os.utime(self.path)
+        except OSError:
+            pass
+        return True
+
+    def check(self) -> None:
+        if self.lost:
+            raise SystemExit(f"another run took over {self.path}; stopping without writing more")
+
+    def release(self) -> None:
+        self._stop.set()
+        if self._read().get("token") == self.me["token"]:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds / 3600:.1f} h" if seconds >= 3600 else f"{seconds / 60:.0f} min"
+
+
+class ShardWriter:
+    """Appends rows, counts tokens and prints progress with throughput and time left."""
+
+    WINDOW = 300.0  # seconds of history for the recent rate
+
+    def __init__(self, out, path: str, written: int, target: int, shard: int, lock: ShardLock | None,
+                 every: float):
+        self.out, self.path, self.shard, self.lock, self.every = out, path, shard, lock, every
+        self.written, self.target = written, target
+        self.new = self.prompt = self.rows = self.printed_rows = 0  # this run only
+        self.notes: collections.Counter = collections.Counter()
+        self.begin = self.last_print = time.monotonic()
+        self.history = collections.deque([(self.begin, 0, 0)])
+
+    def start_clock(self) -> None:
+        """Measure throughput from now on, once the model is loaded."""
+        self.begin = self.last_print = time.monotonic()
+        self.history = collections.deque([(self.begin, self.new, self.prompt)])
+
+    @property
+    def done(self) -> bool:
+        return self.written >= self.target
+
+    def add(self, ids: list[int], meta: tuple, new: list[int], finish: str) -> bool:
+        kind, strength, prompt_index, pid = meta
+        if self.lock:
+            self.lock.check()
+        if not new:
+            self.notes["empty"] += 1
+            return False
+        row = {"input_ids": list(ids) + list(new), "new_tokens": len(new), "kind": kind, "finish": finish}
+        if strength:
+            row["strength"] = strength
+        if kind != "free":
+            row["prompt_index"] = prompt_index
+            row["primary_id"] = pid
+        self.out.write(json.dumps(row) + "\n")
+        self.out.flush()
+        self.written += len(new)
+        self.new += len(new)
+        self.prompt += len(ids)
+        self.rows += 1
+        self.history.append((time.monotonic(), self.new, self.prompt))
+        return True
+
+    def progress(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if force and self.rows == self.printed_rows and self.rows:
+            return  # nothing new since the last line
+        if not force and now - self.last_print < self.every:
+            return
+        self.last_print, self.printed_rows = now, self.rows
+        while len(self.history) > 1 and now - self.history[1][0] >= self.WINDOW:
+            self.history.popleft()
+        t0, n0, p0 = self.history[0]
+        span, total = now - t0, now - self.begin
+        line = f"shard {self.shard}: {self.written / 1e6:.1f}M / {self.target / 1e6:.1f}M tokens"
+        if span > 0 and total > 0:
+            new_rate, prompt_rate = (self.new - n0) / span, (self.prompt - p0) / span
+            line += (f" | {new_rate:,.0f} generated + {prompt_rate:,.0f} prompt tok/s over the last "
+                     f"{_duration(span)}, {self.new / total:,.0f} + {self.prompt / total:,.0f} since start")
+            if new_rate > 0 and not self.done:
+                line += f" | {_duration((self.target - self.written) / new_rate)} left"
+        if self.notes:
+            line += " | " + ", ".join(f"{n} {k}" for k, n in sorted(self.notes.items()))
+        print(line, flush=True)
+
+
+# ---------------------------------------------------------------- llama-server backend
+
+# vLLM applies the temperature before top-p; top-k does not depend on the order.
+SERVER_SAMPLERS = ["top_k", "temperature", "top_p"]
+
+
+def server_sampling(sample: dict) -> dict:
+    """llama-server request fields that sample like the vLLM path.
+
+    Every sampler outside the teacher's generation_config is switched off explicitly, since
+    llama-server's own defaults (top-k 40, min-p 0.05, a repetition penalty) would pull the
+    data away from the teacher's real distribution.
+    """
+    top_k = sample.get("top_k")
+    return {"temperature": float(sample.get("temperature", 1.0)),
+            "top_k": int(top_k) if top_k is not None and top_k > 0 else 0,
+            "top_p": float(sample.get("top_p", 1.0)),
+            "min_p": 0.0, "typical_p": 1.0, "top_n_sigma": -1.0, "dynatemp_range": 0.0,
+            "repeat_penalty": 1.0, "repeat_last_n": 0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+            "dry_multiplier": 0.0, "xtc_probability": 0.0, "mirostat": 0,
+            "samplers": SERVER_SAMPLERS, "logit_bias": [], "stop": [], "ignore_eos": False, "n_probs": 0,
+            "return_tokens": True, "cache_prompt": True, "stream": False}
+
+
+# The server is local: never route it through an http_proxy set for the cluster.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _request(url: str, body: dict | None = None, timeout: float = 30.0) -> dict:
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with _OPENER.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _post_retrying(url: str, body: dict, timeout: float, retries: int) -> dict:
+    for attempt in range(retries + 1):
+        try:
+            return _request(url, body, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == retries:
+                detail = e.read().decode("utf-8", "replace")[:500]
+                raise RuntimeError(f"llama-server answered {e.code}: {detail}") from e
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+            if attempt == retries:
+                raise
+        time.sleep(min(2 ** attempt, 30))
+    raise AssertionError("unreachable")
+
+
+def wait_for_server(url: str, minutes: float) -> dict:
+    """Wait until the model is loaded; return the server's /props."""
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            if _request(f"{url}/health").get("status") == "ok":
+                return _request(f"{url}/props")
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, ValueError):
+            pass
+        if time.monotonic() > deadline:
+            raise SystemExit(f"llama-server at {url} not ready after {minutes:g} min")
+        time.sleep(5)
+
+
+def server_complete(url: str, ids: list[int], max_tokens: int, sampling: dict, stop_ids: list[int], seed: int,
+                    timeout: float = 3600.0, retries: int = 5, max_resumes: int = 32) -> tuple[list[int], str, int]:
+    """One answer from llama-server as (new token ids, finish reason, resumes).
+
+    The teacher's stop tokens decide where an answer ends, not llama.cpp's own end-of-generation
+    list: an answer cut by a token llama.cpp treats as an end but the teacher does not is resumed
+    from there, and one that runs past a teacher stop token is cut after it.
+    """
+    stops, new, resumes = set(stop_ids), [], 0
+    while True:
+        body = {**sampling, "prompt": list(ids) + new, "n_predict": max_tokens - len(new),
+                "seed": (seed + resumes) % 2 ** 31}
+        res = _post_retrying(f"{url}/completion", body, timeout, retries)
+        got = [int(t) for t in res.get("tokens") or ()]
+        for j, t in enumerate(got):
+            if t in stops:
+                return new + got[:j + 1], "stop", resumes
+        new += got
+        if res.get("stop_type") == "eos" and got:
+            if not stops:
+                return new, "stop", resumes
+            if len(new) < max_tokens and resumes < max_resumes:
+                resumes += 1
+                continue
+        return new, "length", resumes
+
+
+# ---------------------------------------------------------------- config
+
+CONFIG_KEYS = ("source", "prompts", "prompts_split", "passes", "out_dir", "name", "free_ratio", "max_new",
+               "max_model_len", "min_room", "strength_key", "strengths", "temperature", "top_p", "top_k",
+               "exclude_repos", "decontaminate")
+
+
+def config_defaults(path: str, section: str, num_shards: int) -> dict:
+    """Defaults from a training config: its `section` and the teacher, with the token target split over shards."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.isfile(os.path.join(root, "tg", "utils.py")):  # prefer this checkout's package
+        sys.path.insert(0, root)
+        if getattr(sys.modules.get("tg"), "__file__", "") is None:  # a namespace package shadowed it
+            del sys.modules["tg"]
+    from tg.utils import load_config
+    cfg = load_config(path)
+    gen = cfg.get(section)
+    if not isinstance(gen, dict):
+        raise SystemExit(f"{path} has no '{section}' section")
+    out = {k: gen[k] for k in CONFIG_KEYS if gen.get(k) is not None}
+    if gen.get("tokens") is not None:
+        out["tokens"] = float(gen["tokens"]) / num_shards
+    teacher = (cfg.get("model") or {}).get("teacher")
+    if teacher:
+        out["model"] = teacher
+    return out
+
+
+# ---------------------------------------------------------------- main
+
+
+def make_items(args, tok, stream, rng, specials, strengths, base_kwargs, notes):
+    """Yield (prompt ids, row metadata) in the order rows are written."""
+    while True:
+        if rng.random() < args.free_ratio:
+            first = rng.randrange(tok.vocab_size)
+            while first in specials:
+                first = rng.randrange(tok.vocab_size)
+            ids = ([tok.bos_token_id] if tok.bos_token_id is not None else []) + [first]
+            yield ids, ("free", None, None, None)
+            continue
+        prompt_index, item = next(stream, (None, None))
+        if item is None:
+            return
+        msgs, tools, *key = item
+        strength = None
+        tkw = dict(base_kwargs)
+        if args.strength_key:
+            strength = rng.choices([s for s, _ in strengths], weights=[w for _, w in strengths])[0]
+            tkw[args.strength_key] = strength
+        if tools:
+            tkw["tools"] = tools
+        try:
+            ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, **tkw)
+        except Exception:  # a recorded run the template cannot render
+            if args.source != "agent":
+                raise
+            notes["runs unrenderable"] += 1
+            continue
+        if hasattr(ids, "input_ids"):
+            ids = ids["input_ids"]
+        if len(ids) > args.max_model_len - args.min_room:
+            continue
+        yield list(ids), (args.source, strength, prompt_index, prompt_id(key[0] if key else msgs))
+
+
+def run_vllm(args, writer, items, sample, stop_ids, out_of_time):
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(model=args.model, max_model_len=args.max_model_len, seed=args.seed + args.shard,
+              gpu_memory_utilization=0.92, enable_prefix_caching=True,
+              limit_mm_per_prompt={"image": 0, "video": 0})
+    writer.start_clock()
+    while not writer.done:
+        if out_of_time():
+            return False
+        writer.progress()
+        batch = list(itertools.islice(items, args.batch))
+        if not batch:
+            return None
+        params = [SamplingParams(**sample, stop_token_ids=stop_ids,
+                                 max_tokens=min(args.max_new, args.max_model_len - len(ids)))
+                  for ids, _ in batch]
+        results = llm.generate([{"prompt_token_ids": ids} for ids, _ in batch], params)
+        wrote = 0
+        for (ids, meta), res in zip(batch, results, strict=True):
+            done = res.outputs[0]
+            new = list(done.token_ids)
+            stop = getattr(done, "stop_reason", None)
+            if new and done.finish_reason == "stop" and isinstance(stop, int) and new[-1] != stop:
+                new.append(stop)  # keep the end-of-turn token in the training text
+            wrote += writer.add(ids, meta, new, done.finish_reason)
+            if writer.done:
+                break
+        if not wrote:
+            raise RuntimeError("teacher returned only empty completions")
+        writer.progress(force=True)
+    return True
+
+
+def run_server(args, writer, items, sample, stop_ids, out_of_time):
+    props = wait_for_server(args.server_url, args.server_wait)
+    slots = int(props.get("total_slots") or 1)
+    workers = args.concurrency or slots
+    writer.start_clock()
+    print(f"shard {args.shard}: llama-server at {args.server_url} with {slots} slots, "
+          f"{workers} requests at a time", flush=True)
+    sampling = server_sampling(sample)
+    seeds = random.Random(f"{args.seed}:{args.shard}:{writer.written}:seeds")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    pending: collections.deque = collections.deque()
+    finished = None  # True: target reached, False: time limit, None: prompts exhausted
+    try:
+        while True:
+            while finished is None and len(pending) < workers * 4:
+                if writer.done:
+                    finished = True
+                elif out_of_time():
+                    finished = False
+                else:
+                    nxt = next(items, None)
+                    if nxt is None:
+                        break
+                    ids, meta = nxt
+                    fut = pool.submit(server_complete, args.server_url, ids,
+                                      min(args.max_new, args.max_model_len - len(ids)), sampling, stop_ids,
+                                      seeds.getrandbits(31), args.request_timeout)
+                    pending.append((fut, ids, meta))
+            if finished is not None:  # drop queued requests; answers already being written are kept
+                while pending and pending[-1][0].cancel():
+                    pending.pop()
+            if not pending:
+                return finished
+            fut, ids, meta = pending[0]
+            try:
+                new, finish, resumes = fut.result(timeout=min(args.progress_every, 30))
+            except concurrent.futures.TimeoutError:
+                writer.progress()
+                continue
+            pending.popleft()  # rows are written in prompt order, so a resumed shard skips exactly these
+            if resumes:
+                writer.notes["answers resumed past a llama.cpp end token"] += 1
+            writer.add(ids, meta, new, finish)
+            if not writer.rows and writer.notes["empty"] >= 64:
+                raise RuntimeError("teacher returned only empty completions")
+            writer.progress()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def main():
     start_time = time.monotonic()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--config", default=None,
+                    help="training config to take the settings of a section and the teacher from; flags override")
+    ap.add_argument("--section", default="generate", help="config section (generate or generate_agentic)")
+    ap.add_argument("--model", default=None, help="teacher: tokenizer, chat template and generation_config")
+    ap.add_argument("--backend", choices=("vllm", "llama-server"), default="vllm")
+    ap.add_argument("--server-url", default="http://127.0.0.1:8080", help="llama-server serving the teacher")
+    ap.add_argument("--concurrency", type=int, default=0, help="llama-server requests at a time; 0 = its slots")
+    ap.add_argument("--server-wait", type=float, default=30.0, help="minutes to wait for llama-server to load")
+    ap.add_argument("--request-timeout", type=float, default=3600.0, help="seconds per llama-server request")
     ap.add_argument("--source", choices=("chat", "agent"), default="chat")
     ap.add_argument("--prompts", default="mlabonne/open-perfectblend",
                     help="agent: comma-separated dataset|config|split trajectory sets")
     ap.add_argument("--prompts-split", default="train")
     ap.add_argument("--passes", type=int, default=4, help="how often the prompt set may be cycled")
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--out-dir", default=None)
     ap.add_argument("--name", default="selfgen", help="shard file prefix")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
-    ap.add_argument("--tokens", type=float, required=True, help="generated tokens to have in this shard")
+    ap.add_argument("--tokens", type=float, default=None,
+                    help="generated tokens to have in this shard (from a config: its total over all shards)")
     ap.add_argument("--free-ratio", type=float, default=0.15, help="share of unprompted samples")
     ap.add_argument("--max-new", type=int, default=4096)
     ap.add_argument("--max-model-len", type=int, default=8192)
     ap.add_argument("--min-room", type=int, default=1, help="skip prompts with less room to answer")
-    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--batch", type=int, default=256, help="vllm: prompts per generate call")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--temperature", type=float, default=None, help="default: generation_config.json, else 1")
     ap.add_argument("--top-p", type=float, default=None, help="default: generation_config.json")
@@ -367,19 +812,37 @@ def main():
                     help="agent: dataset|config|split|field sets whose 13-grams must not appear in a task")
     ap.add_argument("--max-hours", type=float, default=None,
                     help="soft wall-clock limit in hours so a rerun can resume cleanly")
+    ap.add_argument("--progress-every", type=float, default=60.0, help="seconds between progress lines")
+    ap.add_argument("--lock-stale", type=float, default=900.0,
+                    help="seconds after which another run's untouched shard lock counts as abandoned")
+    pre, _ = ap.parse_known_args()
+    if pre.config:
+        ap.set_defaults(**config_defaults(pre.config, pre.section, max(pre.num_shards, 1)))
     args = ap.parse_args()
+    if not args.model or not args.out_dir or args.tokens is None:
+        ap.error("--model, --out-dir and --tokens are required unless a --config provides them")
     if not 0 <= args.shard < args.num_shards or not 0 <= args.free_ratio <= 1 or args.passes < 1:
         ap.error("invalid shard, free ratio or pass count")
     if min(args.max_new, args.batch, int(args.tokens), args.min_room) < 1 or args.max_model_len <= args.min_room:
         ap.error("positive batch, generation length and token target required")
     if args.max_hours is not None and args.max_hours <= 0:
         ap.error("max_hours must be positive")
-
-    from transformers import AutoTokenizer
-    from vllm import LLM, SamplingParams
+    if args.concurrency < 0 or args.progress_every <= 0:
+        ap.error("concurrency must be 0 or more and progress_every positive")
 
     os.makedirs(args.out_dir, exist_ok=True)
     path = os.path.join(args.out_dir, f"{args.name}-{args.shard:02d}.jsonl")
+    lock = ShardLock(path, args.lock_stale)
+    lock.acquire()
+    try:
+        generate_shard(args, path, lock, start_time)
+    finally:
+        lock.release()
+
+
+def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
+    from transformers import AutoTokenizer
+
     written, answered = _resume_shard(path)
     target = int(args.tokens)
     if written >= target:
@@ -396,11 +859,7 @@ def main():
         if getattr(args, key) is not None:
             sample[key] = getattr(args, key)
     stop_ids = list(sample.pop("stop_token_ids", []))
-    print(f"shard {args.shard}: sampling {sample}, stop tokens {stop_ids}", flush=True)
-
-    llm = LLM(model=args.model, max_model_len=args.max_model_len, seed=args.seed + args.shard,
-              gpu_memory_utilization=0.92, enable_prefix_caching=True,
-              limit_mm_per_prompt={"image": 0, "video": 0})
+    print(f"shard {args.shard}: {args.backend}, sampling {sample}, stop tokens {stop_ids}", flush=True)
 
     if args.source == "agent":
         exclude = tuple(r.strip() for r in args.exclude_repos.split(",") if r.strip())
@@ -408,95 +867,24 @@ def main():
                               exclude, load_banned(args.decontaminate))
     else:
         stream = prompts(args.prompts, args.prompts_split, args.shard, args.num_shards, args.passes)
-    skipped, empty = 0, 0
     for _ in range(answered):
         next(stream, None)
     stream = enumerate(stream, start=answered)
 
+    def out_of_time() -> bool:
+        return args.max_hours is not None and (time.monotonic() - start_time) / 3600 >= args.max_hours
+
     with open(path, "a", encoding="utf-8") as out:
-        while written < target:
-            if args.max_hours is not None and (time.monotonic() - start_time) / 3600 >= args.max_hours:
-                print(f"shard {args.shard}: time limit reached at {written / 1e6:.1f}M / {target / 1e6:.1f}M tokens; "
-                      "rerun to resume", flush=True)
-                return
-            batch, meta = [], []
-            exhausted = False
-            for _ in range(args.batch):
-                if rng.random() < args.free_ratio:
-                    first = rng.randrange(tok.vocab_size)
-                    while first in specials:
-                        first = rng.randrange(tok.vocab_size)
-                    ids = ([tok.bos_token_id] if tok.bos_token_id is not None else []) + [first]
-                    batch.append(ids)
-                    meta.append(("free", None, None, None))
-                    continue
-                prompt_index, item = next(stream, (None, None))
-                if item is None:
-                    exhausted = True
-                    break
-                msgs, tools, *key = item
-                strength = None
-                tkw = dict(base_kwargs)
-                if args.strength_key:
-                    strength = rng.choices([s for s, _ in strengths], weights=[w for _, w in strengths])[0]
-                    tkw[args.strength_key] = strength
-                if tools:
-                    tkw["tools"] = tools
-                try:
-                    ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, **tkw)
-                except Exception:  # a recorded run the template cannot render
-                    if args.source != "agent":
-                        raise
-                    skipped += 1
-                    continue
-                if hasattr(ids, "input_ids"):
-                    ids = ids["input_ids"]
-                if len(ids) > args.max_model_len - args.min_room:
-                    continue
-                batch.append(list(ids))
-                meta.append((args.source, strength, prompt_index, prompt_id(key[0] if key else msgs)))
-            if not batch:
-                if exhausted:
-                    raise SystemExit(f"prompts exhausted at {written} of {target} tokens in {path}")
-                continue
-            params = [SamplingParams(**sample, stop_token_ids=stop_ids,
-                                     max_tokens=min(args.max_new, args.max_model_len - len(ids)))
-                      for ids in batch]
-            results = llm.generate([{"prompt_token_ids": ids} for ids in batch], params)
-            wrote_in_batch = 0
-            for ids, (kind, strength, prompt_index, pid), res in zip(batch, meta, results, strict=True):
-                done = res.outputs[0]
-                new = list(done.token_ids)
-                if not new:
-                    empty += 1
-                    continue
-                stop = getattr(done, "stop_reason", None)
-                if done.finish_reason == "stop" and isinstance(stop, int) and new[-1] != stop:
-                    new.append(stop)  # keep the end-of-turn token in the training text
-                row = {"input_ids": ids + new, "new_tokens": len(new), "kind": kind,
-                       "finish": done.finish_reason}
-                if strength:
-                    row["strength"] = strength
-                if kind != "free":
-                    row["prompt_index"] = prompt_index
-                    row["primary_id"] = pid
-                out.write(json.dumps(row) + "\n")
-                written += len(new)
-                wrote_in_batch += 1
-                if written >= target:
-                    break
-            if not wrote_in_batch:
-                raise RuntimeError("teacher returned only empty completions")
-            out.flush()
-            notes = []
-            if skipped:
-                notes.append(f"{skipped} runs unrenderable")
-            if empty:
-                notes.append(f"{empty} empty")
-            suffix = ", " + ", ".join(notes) if notes else ""
-            print(f"shard {args.shard}: {written / 1e6:.1f}M / {target / 1e6:.1f}M tokens{suffix}", flush=True)
-            if exhausted and written < target:
-                raise SystemExit(f"prompts exhausted at {written} of {target} tokens in {path}")
+        writer = ShardWriter(out, path, written, target, args.shard, lock, args.progress_every)
+        items = make_items(args, tok, stream, rng, specials, strengths, base_kwargs, writer.notes)
+        run = run_server if args.backend == "llama-server" else run_vllm
+        finished = run(args, writer, items, sample, stop_ids, out_of_time)
+        writer.progress(force=True)
+    if finished is False:
+        print(f"shard {args.shard}: time limit reached at {writer.written / 1e6:.1f}M / {target / 1e6:.1f}M tokens; "
+              "rerun to resume", flush=True)
+    elif finished is None and writer.written < target:
+        raise SystemExit(f"prompts exhausted at {writer.written} of {target} tokens in {path}")
 
 
 if __name__ == "__main__":

@@ -83,6 +83,8 @@ python scripts/kld_gate.py --llama-perplexity path/to/llama-perplexity --text ev
     --base Muse-Glimmer-1.5-Q8_0.gguf --candidate Muse-Glimmer-1.5-IQ2_XXS.gguf -- -ngl 20
 ```
 
+To generate the data on machines without vLLM, for example several with two RTX 3090s each, there's a container that runs the teacher as a Q8_0 GGUF in llama.cpp. It writes the same rows. See [apptainer/README.md](apptainer/README.md).
+
 In phases 2 and 3 we also want to read the data of the agents. So generate it beforehand:
 
 ```bash
@@ -104,6 +106,7 @@ tg/train.py      training loop: budget guard, eval gates, resumable checkpoints
 tg/export.py     merge trained tensors into a standard HF checkpoint
 tg/evaluate.py   student vs teacher on held-out text
 scripts/         teacher sampling, GGUF conversion and check, llama.cpp KL gate, eval text
+apptainer/       container for generating with llama-server on 24 GB cards
 configs/         base settings and one file per phase
 modal_app.py     cloud launcher
 ```

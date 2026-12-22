@@ -1,0 +1,75 @@
+# Generator container: llama.cpp's llama-server (CUDA 12.8, built for RTX 3090 / sm_86)
+# plus the Python generator. Build from the repository root:
+#
+#   apptainer build generate.sif apptainer/generate.def
+#
+# and run one shard per machine (see apptainer/README.md):
+#
+#   apptainer run --nv --env SHARD=3,NUM_SHARDS=15,OUT_DIR=/data/selfgen,CACHE_DIR=/scratch/tg \
+#       -B /data -B /scratch generate.sif --config configs/pilot.yaml
+
+Bootstrap: docker
+From: nvidia/cuda:12.8.1-devel-ubuntu24.04
+Stage: build
+
+%arguments
+    LLAMA_CPP=b13548
+    CUDA_ARCH=86
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends git cmake build-essential ca-certificates
+    git clone --depth 1 --branch {{ LLAMA_CPP }} https://github.com/ggml-org/llama.cpp /src/llama.cpp
+    cd /src/llama.cpp
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
+        -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES={{ CUDA_ARCH }} \
+        -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
+    cmake --build build --target llama-server -j "$(nproc)"
+    git rev-parse HEAD > build/bin/LLAMA_CPP_COMMIT
+
+Bootstrap: docker
+From: nvidia/cuda:12.8.1-runtime-ubuntu24.04
+Stage: final
+
+%files from build
+    /src/llama.cpp/build/bin/llama-server /opt/llama/llama-server
+    /src/llama.cpp/build/bin/LLAMA_CPP_COMMIT /opt/llama/LLAMA_CPP_COMMIT
+
+%files
+    apptainer/requirements.txt /opt/tg/requirements.txt
+    scripts/generate_selfdata.py /opt/tg/scripts/generate_selfdata.py
+    scripts/gen_node.sh /opt/tg/scripts/gen_node.sh
+    tg/__init__.py /opt/tg/tg/__init__.py
+    tg/utils.py /opt/tg/tg/utils.py
+    configs /opt/tg/configs
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libgomp1 util-linux
+    rm -rf /var/lib/apt/lists/*
+    python3 -m venv /opt/venv
+    /opt/venv/bin/pip install --no-cache-dir -r /opt/tg/requirements.txt
+    chmod 755 /opt/tg/scripts/gen_node.sh /opt/llama/llama-server
+
+%environment
+    export PATH=/opt/venv/bin:/opt/llama:$PATH
+    export PYTHONPATH=/opt/tg
+    export TG_DIR=/opt/tg
+    export PYTHON=/opt/venv/bin/python
+
+%runscript
+    cd /opt/tg
+    exec /opt/tg/scripts/gen_node.sh "$@"
+
+%test
+    # llama-server itself needs the host driver (--nv), so only the Python side is checked here
+    test -x /opt/llama/llama-server
+    /opt/venv/bin/python -c "import transformers, datasets, yaml; print('python ok')"
+
+%help
+    Generates distillation data for Ternary Glimmer with the Q8_0 teacher on one machine.
+    See apptainer/README.md in the repository.

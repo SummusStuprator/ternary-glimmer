@@ -208,8 +208,11 @@ def test_resume_drops_truncated_tail_and_rejects_midfile_corruption(tmp_path):
 
 
 def test_empty_completion_skipped_and_max_hours_stops_cleanly(fake_backend, monkeypatch, tmp_path):
+    clock = [0.0]
+
     class MixedModel(FakeModel):
         def generate(self, prompts, params):
+            clock[0] = 4000.0  # the next batch would start past --max-hours 1.0
             return [
                 SimpleNamespace(outputs=[SimpleNamespace(token_ids=[], finish_reason="stop", stop_reason=None)]),
                 SimpleNamespace(outputs=[SimpleNamespace(token_ids=[50], finish_reason="stop", stop_reason=7)]),
@@ -217,8 +220,7 @@ def test_empty_completion_skipped_and_max_hours_stops_cleanly(fake_backend, monk
 
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=MixedModel, SamplingParams=SimpleNamespace))
     monkeypatch.setattr(generate, "prompts", lambda *args: iter([(3, None), (4, None), (5, None), (6, None)]))
-    ticks = iter([0.0, 0.0, 4000.0])  # second batch hits --max-hours 1.0
-    monkeypatch.setattr(generate.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(generate.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(sys, "argv", ["generate", "--model", "tiny", "--out-dir", str(tmp_path),
                                       "--free-ratio", "0", "--batch", "2", "--tokens", "10", "--max-hours", "1.0"])
     generate.main()
@@ -237,3 +239,126 @@ def test_empty_completion_skipped_and_max_hours_stops_cleanly(fake_backend, monk
                                       "--free-ratio", "0", "--batch", "2", "--tokens", "10"])
     with pytest.raises(RuntimeError, match="only empty completions"):
         generate.main()
+
+
+def test_llama_server_sampling_switches_off_its_own_defaults():
+    body = generate.server_sampling({"temperature": 1.0, "top_p": 0.95, "top_k": 64})
+    assert (body["temperature"], body["top_p"], body["top_k"]) == (1.0, 0.95, 64)
+    assert (body["min_p"], body["repeat_penalty"], body["dry_multiplier"], body["xtc_probability"]) == (0, 1, 0, 0)
+    assert body["samplers"] == ["top_k", "temperature", "top_p"]
+    assert body["return_tokens"] and not body["ignore_eos"] and body["stop"] == []
+    assert generate.server_sampling({})["top_k"] == 0  # no top-k in the config: off, as in vLLM
+
+
+def test_llama_server_answers_end_on_the_teacher_stop_tokens(monkeypatch):
+    replies, sent = [], []
+
+    def post(url, body, timeout, retries):
+        sent.append(body)
+        return replies.pop(0)
+
+    monkeypatch.setattr(generate, "_post_retrying", post)
+    # llama.cpp ends on a token the teacher does not stop at: the answer is resumed from there.
+    replies[:] = [{"tokens": [5, 99], "stop_type": "eos"}, {"tokens": [9, 7], "stop_type": "eos"}]
+    assert generate.server_complete("u", [1, 2], 10, {}, [7], seed=3) == ([5, 99, 9, 7], "stop", 1)
+    assert sent[1]["prompt"] == [1, 2, 5, 99] and sent[1]["n_predict"] == 8 and sent[1]["seed"] != sent[0]["seed"]
+    # It runs past a teacher stop token it does not know: cut after it.
+    replies[:] = [{"tokens": [5, 7, 8], "stop_type": "limit"}]
+    assert generate.server_complete("u", [1], 3, {}, [7], seed=0) == ([5, 7], "stop", 0)
+    replies[:] = [{"tokens": [5, 6, 8], "stop_type": "limit"}]
+    assert generate.server_complete("u", [1], 3, {}, [7], seed=0) == ([5, 6, 8], "length", 0)
+
+
+class FakeServer:
+    """A llama-server stand-in: answers [100 + prompt length, 7], slower for some prompts."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+        import time as _time
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._send({"status": "ok"} if self.path == "/health" else {"total_slots": 3})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                n = len(body["prompt"])
+                _time.sleep(0.05 * ((7 - n) % 3))  # later prompts often finish first
+                self._send({"tokens": [100 + n, 7], "stop_type": "eos"})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+
+
+def test_llama_server_backend_writes_in_prompt_order_and_resumes(fake_backend, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(generate, "prompts", lambda *args: iter([(n, None) for n in range(3, 12)]))
+    with FakeServer() as url:
+        cli = ["generate", "--model", "tiny", "--out-dir", str(tmp_path), "--free-ratio", "0",
+               "--backend", "llama-server", "--server-url", url, "--progress-every", "0.01", "--tokens"]
+        for target in ("6", "14"):
+            monkeypatch.setattr(sys, "argv", [*cli, target])
+            generate.main()
+    rows = [json.loads(row) for row in (tmp_path / "selfgen-00.jsonl").read_text().splitlines()]
+    assert [r["prompt_index"] for r in rows] == list(range(len(rows))) and len(rows) >= 7
+    assert all(r["input_ids"][-2:] == [100 + len(r["input_ids"]) - 2, 7] and r["finish"] == "stop" for r in rows)
+    assert "generated +" in capsys.readouterr().out
+    assert not (tmp_path / "selfgen-00.jsonl.lock").exists()
+
+
+def test_shard_lock_blocks_a_second_writer_and_takes_over_abandoned_ones(tmp_path):
+    import os
+    shard = str(tmp_path / "selfgen-00.jsonl")
+    first = generate.ShardLock(shard, stale=60, settle=0)
+    first.acquire()
+    with pytest.raises(SystemExit, match="being written by"):
+        generate.ShardLock(shard, stale=60, settle=0).acquire()
+    os.utime(first.path, (0, 0))  # untouched for ages: its machine dropped out
+    second = generate.ShardLock(shard, stale=60, settle=0)
+    second.acquire()
+    first.release()  # the old run coming back must not delete the new owner's lock
+    assert os.path.exists(second.path)
+    second.release()
+    assert not os.path.exists(second.path)
+
+
+def test_config_supplies_the_settings_and_splits_the_tokens_over_shards():
+    pilot = generate.config_defaults("configs/pilot.yaml", "generate", 15)
+    assert pilot["model"] == "unsloth/Muse-Glimmer-1.5-30B" and pilot["tokens"] == pytest.approx(3e6)
+    assert pilot["prompts"] == "mlabonne/open-perfectblend" and pilot["free_ratio"] == 0.15
+    agent = generate.config_defaults("configs/phase2.yaml", "generate_agentic", 15)
+    assert (agent["source"], agent["max_model_len"], agent["name"]) == ("agent", 32768, "agentic")
+    with pytest.raises(SystemExit, match="no 'nope' section"):
+        generate.config_defaults("configs/pilot.yaml", "nope", 1)
+
+
+def test_a_run_whose_lock_was_taken_over_stops_before_writing(tmp_path):
+    shard = str(tmp_path / "selfgen-00.jsonl")
+    lock = generate.ShardLock(shard, stale=60, settle=0)
+    lock.acquire()
+    assert lock.beat() and not lock.lost
+    with open(lock.path, "w", encoding="utf-8") as f:
+        json.dump({"host": "elsewhere", "pid": 1, "token": "theirs"}, f)
+    assert not lock.beat() and lock.lost
+    with open(shard, "a", encoding="utf-8") as out:
+        writer = generate.ShardWriter(out, shard, 0, 10, 0, lock, every=60)
+        with pytest.raises(SystemExit, match="took over"):
+            writer.add([1], ("chat", None, 0, "p"), [2, 7], "stop")
+    lock.release()  # leaves the new owner's lock alone
+    assert json.load(open(lock.path, encoding="utf-8"))["token"] == "theirs"
+    assert open(shard, encoding="utf-8").read() == ""
