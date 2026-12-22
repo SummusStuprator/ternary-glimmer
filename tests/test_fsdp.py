@@ -51,7 +51,7 @@ def test_fsdp_two_gpus(kind, tmp_path):
     subprocess.run(base + longer + ["--override", "train.tokens=2048"], cwd=ROOT, check=True)
     if kind == "llama":  # a different number of tokens per step is refused
         bad = subprocess.run(base + ["--override", "train.seq_len=256", "--override", "train.tokens=4096"],
-                             cwd=ROOT, capture_output=True, text=True)
+                             cwd=ROOT, capture_output=True, text=True, check=False)
         assert bad.returncode and "tokens per step changed" in bad.stderr
     run = runs / "smoke"
     assert json.loads((run / "ckpt" / "meta.json").read_text())["step"] == 8

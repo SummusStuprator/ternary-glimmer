@@ -7,7 +7,7 @@ This is an experiment in training a **ternary (1.58-bit)** text decoder for [Mus
 1. **Student = copy of the teacher:** Each linear layer in the text decoder is replaced by a `TernaryLinear`. The weights for the full-precision latent are stored, but only {-s, 0, +s} (for some scale s) are used in the forward pass, with one such scale per row of the output. The scales are either fixed according to the BitNet b1.58 rule (`absmean`), or learned per row (`lsq`, as in ParetoQ). Gradients are passed back through the straight-through estimator.
 2. **Distillation from the unquantized model:** The loss we use is KL(teacher || student) over the full 202K tokens in the distribution, calculated in chunks as we go along (and we also optionally add in next-token CE loss and/or a BitDistill-style hidden-state loss).
 3. The biggest portion of documents sampled for training come from **teacher-generated training data** (see the Data section).
-4. **Direct export to llama.cpp:** Each row is s × {-1, 0, 1}, so llama.cpp's TQ1_0, TQ2_0 and Q2_0 formats store the trained weights exactly, with one ternary code per weight and an fp16 block scale that holds the bf16 row scale without rounding. `scripts/to_gguf.py` checks all the ternary tensors against the BF16 conversion. The embedding and output tables are quantized separately. You can compare the resulting GGUF with a reference GGUF using `scripts/kld_gate.py`.
+4. **Direct export to llama.cpp:** Each row is s × {-1, 0, 1}, so llama.cpp's TQ1_0, TQ2_0 and Q2_0 formats store the trained weights exactly, with one ternary code per weight and an fp16 block scale that holds the bf16 row scale without rounding. `scripts/to_gguf.py` checks this: every decoder matrix must be present, have the requested type and decode to exactly the BF16 conversion. The embedding and output tables are quantized with loss, and `scripts/kld_gate.py` measures their effect against a reference GGUF.
 
 The embeddings, as well as the LM head and the vision tower, remain at their initial precision.
 
@@ -46,7 +46,7 @@ The 52 blocks that make up the decoder have a total of 25,163,726,848 linear wei
 
 If we keep the token embeddings in system RAM, we'll have around 6.41 GB (TQ1_0), 7.59 GB (TQ2_0) or 8.18 GB (Q2_0) of weights left. We also need to account for KV cache, other runtime buffers, and vision inference. With a 32K context, the KV cache will take around 0.5 GB - only the 13 global layers keep all positions, and they each have 2 KV heads.
 
-In llama.cpp b13548, the files TQ1_0, TQ2_0 and Q2_0 are all used with the CUDA, Vulkan, Metal and CPU backends. The CUDA kernels for TQ1_0 and TQ2_0 were added on 18 December 2026 and the Metal TQ1_0 on 20 December 2026, so you'll need Q2_0 in older builds. TQ1_0 is for 8 GB GPUs.
+llama.cpp b13548 includes CUDA, Vulkan, Metal and CPU support for these three formats. TQ1_0 is the target for 8 GB cards. `llama-fit-params -m Ternary-Glimmer-TQ1_0.gguf -ngl all -fa on -c 32768 -ub 128 -fitp on` estimates the model, KV and compute buffers for your build and card. With the full model's tensor shapes at 32K context, `-ub 128` brings the estimate from 7,113 MiB down to 6,742 MiB, which fits an 8 GB card.
 
 ## Quick start
 
@@ -73,14 +73,18 @@ python scripts/generate_selfdata.py --model unsloth/Muse-Glimmer-1.5-30B \
 torchrun --standalone --nproc_per_node 8 -m tg.train --config configs/pilot.yaml \
     --override save.root=./runs --override 'data.sources.0.path=./runs/data/selfgen/selfgen-*.jsonl'
 python -m tg.export --base unsloth/Muse-Glimmer-1.5-30B --run runs/pilot --out exports/pilot
+python scripts/to_gguf.py --llama-cpp path/to/llama.cpp --model exports/pilot \
+    --run runs/pilot --out runs/pilot/gguf
 ```
+
+The last command needs a built `llama-quantize` in the llama.cpp checkout. Passing `--run` checks that the HF export matches the latest training step. Re-export after extending a run or upgrading from an export with no recorded step. The Modal GGUF stage checks this automatically.
 
 For Phase 0, you can run it prior to generation with `--hf-only`. You'll want to keep the resulting file for all of your GGUF comparisons. At this vocabulary size, the reference cache will grow by around 200 MB per 1,000 input tokens. Make sure you have the free disk space before increasing the sample size.
 
 ```bash
 python scripts/make_eval_text.py --config configs/pilot.yaml --out eval.txt --hf-only --chars 100000
 python scripts/kld_gate.py --llama-perplexity path/to/llama-perplexity --text eval.txt \
-    --base Muse-Glimmer-1.5-Q8_0.gguf --candidate Muse-Glimmer-1.5-IQ2_XXS.gguf -- -ngl 20
+    --base Muse-Glimmer-1.5-30B-Q8_0.gguf --candidate path/to/candidate.gguf -- -ngl 8
 ```
 
 To generate the data on machines without vLLM, for example several with two RTX 3090s each, there's a container that runs the teacher as a Q8_0 GGUF in llama.cpp. It writes the same rows. See [apptainer/README.md](apptainer/README.md).
@@ -92,7 +96,7 @@ modal run --detach modal_app.py --stage generate --config configs/phase2.yaml
 modal run --detach modal_app.py --stage generate-agentic --config configs/phase2.yaml
 ```
 
-You can override any config value via the command line. For example, `--override quant.mode=lsq --override train.lr=1e-5`.
+For local training, repeat `--override` for each change, as in `--override quant.mode=lsq --override train.lr=1e-5`. For the Modal training stage, use one argument such as `--override 'quant.mode=lsq,train.lr=1e-5'`. When resuming, keep the same number of processes and tokens per optimizer step. New checkpoints record both. Older checkpoints can only check the per-process batch layout.
 
 ## Layout
 
@@ -115,10 +119,10 @@ modal_app.py     cloud launcher
 
 The pilot run uses 85% of the documents generated by the teacher and 15% from FineWeb-Edu. In phases 2 and 3, 2% of the documents from the chat samples are moved to the agent steps (which are, as described below, roughly ten times as long), so that they comprise around 15% of the training tokens. Of course, this depends on the length of the documents. The generator model is asked to answer [Open Perfect Blend](https://huggingface.co/datasets/mlabonne/open-perfectblend) questions, using the 1.5 chat template. The four levels of reasoning effort are used equally, and the sampling and stop tokens are taken from `generation_config.json`. Around 15% of the time, rather than starting from a prompt, we start with a single random token. The 1.42M prompts can be cycled through up to four times, with new samples and efforts each time.
 
-The number of tokens that the token target counts is only the tokens generated. The phase configs have the cumulative number of tokens as the target, so you can run the generate stage again with, for example, `configs/phase2.yaml` or `configs/phase3.yaml` and it will generate more tokens (using the same number of GPUs, of course).
+Generation targets count generated tokens only, not prompts, and a shard stops after the answer that crosses its target. The phase configs give cumulative targets, so running the generate stage again with `configs/phase2.yaml` or `configs/phase3.yaml` adds to the existing shards, as long as the shard count, prompt sources and seed stay the same. Training counts all packed tokens and rounds the target down to whole optimizer steps, with a minimum of one step.
 
-Agent steps keep the student accurate where ternary models lose the
-most: long runs of tool calls, file contents and test output. The
+Agent steps cover long runs of tool calls, file contents and test output,
+where ternary models lose the most. The
 `generate-agentic` stage takes recorded agent runs from
 [SWE-Gym](https://huggingface.co/datasets/SWE-Gym/OpenHands-Sampled-Trajectories),
 [SWE-smith](https://huggingface.co/datasets/SWE-bench/SWE-smith-trajectories),
@@ -127,12 +131,12 @@ most: long runs of tool calls, file contents and test output. The
 converts their tool calls to Muse's native format, cuts each run before a
 random assistant turn and has the teacher write that turn, with its
 reasoning and tool call, at a random reasoning effort. Earlier steps and
-the real tool outputs stay as recorded, so no sandbox is needed, and every
-pass cuts each run at a new point. Prompts run up to 31K tokens. Runs on
-the twelve SWE-bench repositories are left out, and so is any task that
-shares a 13-word sequence with a SWE-bench test problem, so the model can
-be evaluated on SWE-bench without contamination. All steps of all runs of
-one task share an id and stay on one side of the held-out split.
+the real tool outputs stay as recorded, so no sandbox is needed. Each
+pass draws a new random cut point. Prompts run up to 31K tokens. Runs on
+the twelve SWE-bench repositories are left out, and so is any task whose
+problem statement (the first user message) shares a 13-word sequence with
+a SWE-bench test problem. Later turns are not checked. All steps of all
+runs of one task share an id and stay on one side of the held-out split.
 
 Some public Muse samples, e.g. [DaoCloud's OPB-100K](https://huggingface.co/datasets/DaoCloud/Muse-Glimmer-OPB-100K), are taken from Muse Glimmer 1.0. Since the chat template, system prompt and reasoning controls of 1.0 differ from 1.5, they are not included.
 

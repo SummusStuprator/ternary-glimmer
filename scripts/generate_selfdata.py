@@ -4,7 +4,7 @@
         --model unsloth/Muse-Glimmer-1.5-30B --out-dir runs/data/selfgen \
         --shard 0 --num-shards 8 --tokens 225e6
 
-Two kinds of samples are written as token ids (jsonl rows with `input_ids`),
+Three kinds of samples are written as token ids (jsonl rows with `input_ids`),
 so the training loader uses them exactly as the teacher produced them:
 
   chat  prompts from an open instruction mix, rendered with the teacher's own
@@ -23,8 +23,8 @@ to --passes passes, each with fresh samples and efforts. Chat rows carry a
 `primary_id` hashed from the prompt, so the held-out split keeps every
 sample of a prompt on the same side; agent rows use the task id, so every
 step of every run of a task shares one side. Agent runs on the repositories
-of SWE-bench, and tasks whose text overlaps --decontaminate sets, are left
-out. Reruns append to the shard and resume after the last prompt answered;
+of SWE-bench, and tasks whose problem statement (first user message)
+overlaps --decontaminate sets, are left out. Reruns append to the shard and resume after the last prompt answered;
 a lock file next to the shard keeps two runs from writing it at once.
 
 Two backends produce the same rows:
@@ -153,8 +153,8 @@ def _agent_tools(row: dict) -> list | None:
     return out or None
 
 
-TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
-TOOL_RESPONSE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.S)
+TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+TOOL_RESPONSE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
 
 
 def normalize_trajectory(row: dict) -> list[dict] | None:
@@ -244,8 +244,16 @@ def load_banned(spec: str) -> set[int]:
         if not item:
             continue
         name, config, split, field = (item.split("|") + ["", "", ""])[:4]
+        field = field or "text"
+        found = False
         for row in load_dataset(name, config or None, split=split or "test", streaming=True):
-            banned |= ngrams(str(row.get(field or "text", "")))
+            if field not in row:
+                raise ValueError(f"{name}: missing decontamination field {field!r}")
+            grams = ngrams(str(row[field] or ""))
+            found = found or bool(grams)
+            banned.update(grams)
+        if not found:
+            raise ValueError(f"{name}: no 13-grams in decontamination field {field!r}")
     return banned
 
 
@@ -355,6 +363,10 @@ def _resume_shard(path: str) -> tuple[int, int]:
             written += row["new_tokens"]
             if row.get("prompt_index") is not None:
                 answered = row["prompt_index"] + 1
+            # A crash can leave complete JSON without its line terminator.
+            # Keep that row, but never concatenate the next object onto it.
+            if not raw.endswith(b"\n"):
+                f.write(b"\n")
             good_end = f.tell()
     return written, answered
 
@@ -445,7 +457,9 @@ class ShardLock:
         return True
 
     def check(self) -> None:
-        if self.lost:
+        # A previous owner may wake up and attempt a write before its next heartbeat.
+        if self.lost or self._read().get("token") != self.me["token"]:
+            self.lost = True
             raise SystemExit(f"another run took over {self.path}; stopping without writing more")
 
     def release(self) -> None:
@@ -720,6 +734,35 @@ def run_vllm(args, writer, items, sample, stop_ids, out_of_time):
     return True
 
 
+class _RequestPool:
+    """At most `workers` requests at a time, on daemon threads.
+
+    ThreadPoolExecutor joins its threads at interpreter exit even after
+    shutdown(wait=False), so one request stuck in a hung server would keep the
+    process, its lock heartbeat and the launcher waiting for up to
+    --request-timeout. Daemon threads let the run stop at once; the launcher
+    then stops llama-server, which ends the abandoned requests.
+    """
+
+    def __init__(self, workers: int):
+        self.slots = threading.Semaphore(workers)
+
+    def submit(self, fn, *args) -> concurrent.futures.Future:
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+
+        def work():
+            with self.slots:
+                if not fut.set_running_or_notify_cancel():
+                    return  # cancelled while queued
+                try:
+                    fut.set_result(fn(*args))
+                except BaseException as e:  # noqa: BLE001 - handed to the caller via the future
+                    fut.set_exception(e)
+
+        threading.Thread(target=work, daemon=True).start()
+        return fut
+
+
 def run_server(args, writer, items, sample, stop_ids, out_of_time):
     props = wait_for_server(args.server_url, args.server_wait)
     slots = int(props.get("total_slots") or 1)
@@ -729,7 +772,7 @@ def run_server(args, writer, items, sample, stop_ids, out_of_time):
           f"{workers} requests at a time", flush=True)
     sampling = server_sampling(sample)
     seeds = random.Random(f"{args.seed}:{args.shard}:{writer.written}:seeds")
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    pool = _RequestPool(workers)
     pending: collections.deque = collections.deque()
     finished = None  # True: target reached, False: time limit, None: prompts exhausted
     try:
@@ -754,20 +797,25 @@ def run_server(args, writer, items, sample, stop_ids, out_of_time):
             if not pending:
                 return finished
             fut, ids, meta = pending[0]
-            try:
-                new, finish, resumes = fut.result(timeout=min(args.progress_every, 30))
-            except concurrent.futures.TimeoutError:
+            # A request can itself raise TimeoutError. Distinguish that from
+            # a pending future so an exhausted request isn't polled forever.
+            done, _ = concurrent.futures.wait([fut], timeout=min(args.progress_every, 30))
+            if not done:
                 writer.progress()
                 continue
+            new, finish, resumes = fut.result()
             pending.popleft()  # rows are written in prompt order, so a resumed shard skips exactly these
             if resumes:
                 writer.notes["answers resumed past a llama.cpp end token"] += 1
             writer.add(ids, meta, new, finish)
+            if writer.done:
+                return True  # don't append the rest of the speculative queue
             if not writer.rows and writer.notes["empty"] >= 64:
                 raise RuntimeError("teacher returned only empty completions")
             writer.progress()
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        for fut, _, _ in pending:  # queued requests never start; running ones are abandoned
+            fut.cancel()
 
 
 def main():
@@ -827,8 +875,8 @@ def main():
         ap.error("positive batch, generation length and token target required")
     if args.max_hours is not None and args.max_hours <= 0:
         ap.error("max_hours must be positive")
-    if args.concurrency < 0 or args.progress_every <= 0:
-        ap.error("concurrency must be 0 or more and progress_every positive")
+    if args.concurrency < 0 or min(args.progress_every, args.lock_stale, args.request_timeout) <= 0:
+        ap.error("concurrency must be nonnegative and progress interval, lock age and request timeout positive")
 
     os.makedirs(args.out_dir, exist_ok=True)
     path = os.path.join(args.out_dir, f"{args.name}-{args.shard:02d}.jsonl")

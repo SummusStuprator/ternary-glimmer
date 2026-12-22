@@ -86,7 +86,7 @@ def _fsdp_units(model: nn.Module, layers: nn.ModuleList) -> set[nn.Module]:
     if model.config.model_type == "muse_glimmer":
         # Otherwise the root gathers both large vocab tables for every text forward.
         vt = getattr(getattr(model, "model", None), "vision_tower", None)
-        if isinstance(vt, nn.Module) and any(vt.parameters()):
+        if isinstance(vt, nn.Module) and next(vt.parameters(), None) is not None:
             units.add(vt)
         if model.get_input_embeddings().weight is not model.lm_head.weight:
             units.update((model.get_input_embeddings(), model.lm_head))

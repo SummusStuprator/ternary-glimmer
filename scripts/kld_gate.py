@@ -16,17 +16,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 from pathlib import Path
 
+NUMBER = r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=\s|%|$)"
 PATTERNS = {
-    "ppl": r"Mean PPL\(Q\)\s*:\s*([\d.]+)",
-    "ppl_base": r"Mean PPL\(base\)\s*:\s*([\d.]+)",
-    "kl": r"Mean\s+KLD:\s*([\d.]+)",
-    "kl_p99": r"99\.0%\s+KLD:\s*([\d.]+)",
-    "top1_pct": r"Same top p:\s*([\d.]+)",
+    "ppl": r"Mean PPL\(Q\)\s*:" + NUMBER,
+    "ppl_base": r"Mean PPL\(base\)\s*:" + NUMBER,
+    "kl": r"Mean\s+KLD:" + NUMBER,
+    "kl_p99": r"99\.0%\s+KLD:" + NUMBER,
+    "top1_pct": r"Same top p:" + NUMBER,
 }
 
 
@@ -40,10 +42,10 @@ def run(cmd) -> str:
     return out
 
 
-def reference_path(text: str, base: str, options: list[str]) -> str:
-    """Invalidate the large logits cache when the text, model or flags change."""
+def reference_path(text: str, base: str, options: list[str], version: str = "") -> str:
+    """Invalidate the logits cache when the text, model, flags or build change."""
     stat = os.stat(base)
-    key = [os.path.abspath(base), stat.st_size, stat.st_mtime_ns, options]
+    key = [os.path.abspath(base), stat.st_size, stat.st_mtime_ns, options, version]
     digest = hashlib.sha256(json.dumps(key).encode())
     digest.update(Path(text).read_bytes())
     return f"{os.path.splitext(text)[0]}.{os.path.basename(base)}.{digest.hexdigest()[:16]}.kld"
@@ -53,7 +55,10 @@ def parse_metrics(output: str) -> dict:
     result = {k: float(m.group(1)) for k, pat in PATTERNS.items() if (m := re.search(pat, output))}
     missing = PATTERNS.keys() - result.keys()
     if missing:
-        raise ValueError(f"incomplete llama-perplexity output, missing {sorted(missing)}\n{output[-1500:]}")
+        raise ValueError(f"incomplete llama-perplexity output, missing {sorted(missing)}. "
+                         f"Use enough text for at least 100 scored tokens.\n{output[-1500:]}")
+    if not all(math.isfinite(v) for v in result.values()) or not 0 <= result["top1_pct"] <= 100:
+        raise ValueError(f"invalid llama-perplexity metrics: {result}")
     return result
 
 
@@ -69,7 +74,8 @@ def main():
     args = ap.parse_args()
 
     common = ["-c", str(args.ctx), *args.extra]
-    ref = reference_path(args.text, args.base, common)
+    version = run([args.llama_perplexity, "--version"]).strip()
+    ref = reference_path(args.text, args.base, common, version)
     cached = os.path.exists(ref)
     pending = ref + ".tmp"
     if not cached:
@@ -90,6 +96,8 @@ def main():
         print(json.dumps({os.path.basename(cand): r}), flush=True)
     with open(args.out, "w") as f:
         json.dump({"base": os.path.basename(args.base), "text": args.text, "ctx": args.ctx,
+                   "llama_version": version, "options": common,
+                   "text_sha256": hashlib.sha256(Path(args.text).read_bytes()).hexdigest(),
                    "results": results}, f, indent=2)
     print(f"wrote {args.out}")
 

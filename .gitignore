@@ -11,6 +11,10 @@ publish.ps1
 publish.bat
 runs/
 selfgen-*.jsonl
+agentic-*.jsonl
+*.jsonl.lock
+*.jsonl.lock.*
+*.sif
 exports/
 *.gguf
 *.kld

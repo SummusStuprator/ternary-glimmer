@@ -85,11 +85,43 @@ def test_llama_cache_and_missing_metrics(tmp_path):
     text.write_text("one")
     base.write_bytes(b"fixture")
     ref = reference_path(text, base, ["-c", "128"])
+    assert reference_path(text, base, [], "build 1") != reference_path(text, base, [], "build 2")
     assert ref != reference_path(text, base, ["-c", "256"])
     text.write_text("two")
     assert ref != reference_path(text, base, ["-c", "128"])
     with pytest.raises(ValueError, match="missing"):
         parse_metrics("Mean    KLD: 0.001")
+
+
+def test_llama_metrics_parse_exponents_and_reject_bad_values():
+    output = ("Mean PPL(Q) : 1.2e+2 ± 0.1\nMean PPL(base) : 19.5\nMean    KLD: 2e-5\n"
+              "99.0%   KLD: 0.001\nSame top p: 88.125 ± 2.0 %\n")
+    assert parse_metrics(output) == {"ppl": 120, "ppl_base": 19.5, "kl": 2e-5,
+                                     "kl_p99": 0.001, "top1_pct": 88.125}
+    for bad in ("1e9999", "120.0", "nan", "7..0"):
+        with pytest.raises(ValueError):
+            parse_metrics(output.replace("88.125", bad))
+
+
+def test_resume_requires_same_global_tokens_per_step():
+    old = load_config(CONFIGS / "phase2.yaml")
+    shape = train._training_shape(load_config(CONFIGS / "phase3.yaml"))
+    prior = {"tokens_per_step": 131072}
+    train._check_resume_shape(prior, old, shape, world=8)
+    with pytest.raises(ValueError, match="tokens per step changed"):
+        train._check_resume_shape(prior, old, shape, world=4)
+    # Legacy checkpoints retain the original per-rank check.
+    with pytest.raises(ValueError, match="tokens per step changed"):
+        train._check_resume_shape({}, old, (4096, 1, 2), world=8)
+
+
+@pytest.mark.parametrize("override", ["train.tokens=0", "train.tokens=.nan", "train.seq_len=1",
+                                      "train.micro_batch=0", "train.grad_accum=0", "loss.temperature=0",
+                                      "train.log_every=0"])
+def test_invalid_training_settings_fail_before_loading_model(override):
+    with pytest.raises(ValueError, match="positive|requires"):
+        train.main(["--config", str(CONFIGS / "smoke.yaml"), "--override", "model.teacher=unused",
+                    "--override", override])
 
 
 def test_phase_config_and_local_override():
@@ -125,7 +157,7 @@ def test_lr_rewarm_and_eval_weights_and_special_strip(tmp_path):
     assert held and all((x != 11).all() for x in held)
 
     class Tok:
-        all_special_tokens = ["<|start|>", "<|eot|>"]
+        all_special_tokens = ("<|start|>", "<|eot|>")
 
         def decode(self, ids, skip_special_tokens=False):
             return "hello" if skip_special_tokens else "<|start|>hello<|eot|>"
@@ -161,7 +193,7 @@ def test_eval_batches_cached_across_steps(monkeypatch, tmp_path):
     assert calls == 1
 
 
-def test_utils_load_config_without_torch_and_modal_override_split():
+def test_utils_load_config_without_torch():
     import subprocess
     import sys
 
@@ -172,18 +204,11 @@ def test_utils_load_config_without_torch_and_modal_override_split():
     )
     subprocess.run([sys.executable, "-c", code], cwd=CONFIGS.parent, check=True)
 
-    # Parse _split_overrides directly without requiring modal to be installed.
-    import ast
-    import re
-    src = (CONFIGS.parent / "modal_app.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    ns = {"re": re}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "_KEY_EQ" for t in node.targets):
-            exec(compile(ast.Module([node], []), "modal_app.py", "exec"), ns)
-        elif isinstance(node, ast.FunctionDef) and node.name == "_split_overrides":
-            exec(compile(ast.Module([node], []), "modal_app.py", "exec"), ns)
-    split = ns["_split_overrides"]
+
+def test_modal_override_split():
+    pytest.importorskip("modal")
+    from modal_app import _split_overrides as split
+
     assert split("train.seq_len=4096,train.grad_accum=4") == ["train.seq_len=4096", "train.grad_accum=4"]
     assert split("loss.hidden_layers=[13,26,39,52],train.lr=1e-5") == [
         "loss.hidden_layers=[13,26,39,52]", "train.lr=1e-5"

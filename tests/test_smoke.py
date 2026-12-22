@@ -40,6 +40,8 @@ def test_train_and_export(tiny_model, tmp_path):
 
     out = tmp_path / "export"
     export.main(["--base", tiny_model, "--run", str(run), "--out", str(out)])
+    assert json.loads((out / "ternary_info.json").read_text())["step"] == index["step"]
+    assert not (out / "ternary_info.json.tmp").exists()
     model = transformers.AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32)
     w = model.model.layers[0].mlp.down_proj.weight
     for row in w:
@@ -53,6 +55,7 @@ def test_train_and_export(tiny_model, tmp_path):
 
 def test_resume_continues(tiny_model, tmp_path):
     import shutil
+
     from tg import train
 
     runs = tmp_path / "runs"
@@ -60,6 +63,7 @@ def test_resume_continues(tiny_model, tmp_path):
     train.main(args + ["--override", "train.tokens=512"])
     meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
     assert meta["step"] == 4
+    assert meta["world_size"] == 1 and meta["tokens_per_step"] == 128
     train.main(args)
     meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
     assert meta["step"] == 8

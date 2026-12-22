@@ -1,0 +1,82 @@
+"""Exercise the GGUF inventory and value checks without a llama.cpp checkout."""
+
+import sys
+from enum import Enum
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from scripts.to_gguf import export_info, verify
+
+
+def test_stale_and_interrupted_hf_export(tmp_path):
+    dest = tmp_path / "export"
+    dest.mkdir()
+    (tmp_path / "ckpt").mkdir()
+    (tmp_path / "ckpt/meta.json").write_text('{"step": 42}')
+    for data in ("{}", '{"step": 41}'):
+        (dest / "ternary_info.json").write_text(data)
+        with pytest.raises(SystemExit, match="stale"):
+            export_info(dest, tmp_path)
+    (dest / "ternary_info.json").write_text('{"step": 42}')
+    assert export_info(dest, tmp_path)["step"] == 42
+    (dest / "ternary_info.json.tmp").touch()
+    with pytest.raises(SystemExit, match="incomplete"):
+        export_info(dest)
+
+
+class Kind(Enum):
+    BF16 = 0
+    TQ1_0 = 1
+    TQ2_0 = 2
+    Q6_K = 3
+    Q8_0 = 4
+
+
+def _tensor(name, kind):
+    return SimpleNamespace(name=name, tensor_type=kind, shape=(256, 2), n_elements=512,
+                           data=np.ones((2, 256), dtype=np.float32))
+
+
+@pytest.fixture()
+def files(monkeypatch):
+    names = ("blk.0.attn_q.weight", "blk.0.attn_gate.weight", "token_embd.weight", "output.weight")
+    models = {"reference": [_tensor(n, Kind.BF16) for n in names]}
+    for kind in (Kind.TQ1_0, Kind.TQ2_0):
+        models[kind.name] = [_tensor(n, kind if n.startswith("blk.") else Kind.Q6_K) for n in names]
+    monkeypatch.setitem(sys.modules, "gguf", SimpleNamespace(
+        GGMLQuantizationType=Kind, GGUFReader=lambda path: SimpleNamespace(tensors=models[path])))
+    monkeypatch.setitem(sys.modules, "gguf.quants", SimpleNamespace(dequantize=lambda data, kind: data))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    return models
+
+
+def _check(count=2, params=1024):
+    verify("checkout", "reference", {"TQ1_0": "TQ1_0", "TQ2_0": "TQ2_0"},
+           expected_count=count, expected_params=params)
+
+
+def test_all_matrices_and_export_counts(files):
+    _check()
+    with pytest.raises(SystemExit, match="expected 3"):
+        _check(count=3)
+    with pytest.raises(SystemExit, match="parameter count"):
+        _check(params=2048)
+
+
+@pytest.mark.parametrize("problem", ["missing", "fallback", "changed", "shape", "wrong_table"])
+def test_reject_partial_or_inexact_gguf(files, problem):
+    part = files["TQ1_0"]
+    if problem == "missing":
+        del part[1]
+    elif problem == "fallback":
+        part[1].tensor_type = Kind.Q8_0
+    elif problem == "changed":
+        part[1].data[0, 3] = 0
+    elif problem == "shape":
+        part[1].data = part[1].data[:1]
+    else:
+        part[-1].tensor_type = Kind.Q8_0
+    with pytest.raises(SystemExit, match="TQ1_0 .*" + ("output" if problem == "wrong_table" else "attn_gate")):
+        _check()

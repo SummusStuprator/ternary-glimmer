@@ -12,9 +12,9 @@ generate_agentic:
 
 train:
   tokens: 10.0e9
-  # Twice the context, same tokens per step, so long agent runs stay whole.
-  # If 8K does not fit in memory, resume with
-  # --override train.seq_len=4096,train.grad_accum=4
+  # Twice the context with the same tokens per step. Longer documents still split.
+  # For 4K locally use --override train.seq_len=4096 --override train.grad_accum=4
+  # On Modal use --override train.seq_len=4096,train.grad_accum=4
   seq_len: 8192
   grad_accum: 2
 

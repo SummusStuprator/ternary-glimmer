@@ -85,11 +85,15 @@ The generated tokens per second is the number to multiply by the machine count. 
 
 ## Machines dropping out
 
-Every shard keeps a lock file (`selfgen-NN.jsonl.lock`) that its run touches every minute, so two runs never write the same shard.
-- If a machine drops out, start its shard again, on the same machine or another one that sees `OUT_DIR`.
+Every shard keeps a lock file (`selfgen-NN.jsonl.lock`) that its run touches every minute and checks before each write, so two runs that see the same `OUT_DIR` never write the same shard.
+- If a machine drops out, start its shard again where its shard file is: on the same machine, or on any machine that sees the same shared `OUT_DIR`.
+- Without shared storage, a shard started on a different machine begins from zero, and its rows would overlap the partial file left on the old machine. Copy `selfgen-NN.jsonl` into the new machine's `OUT_DIR` first; the run then continues from where it stopped.
 - A lock from a process that no longer exists on the same machine is taken over at once.
 - A lock from another machine is taken over after 15 minutes without an update (`--lock-stale` in seconds).
 - A half-written last line is dropped on resume.
+- A complete last row with no final newline is kept, and the newline is added.
+
+Without shared storage, each machine's shard stays in its own `OUT_DIR`. Copy all the `selfgen-*.jsonl` files to one place for training.
 
 ## Without the container
 

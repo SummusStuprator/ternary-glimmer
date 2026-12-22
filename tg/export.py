@@ -42,11 +42,16 @@ def main(argv=None):
         raise SystemExit("this run used sub_norm, which has no slot in the base architecture; "
                          "export it with a custom modeling file instead")
 
+    ternary = set(index["ternary"])
+    if not ternary or len(ternary) != len(index["ternary"]) or not ternary.issubset(index["weight_map"]):
+        raise SystemExit("invalid or incomplete trained ternary tensor list")
     model = load_pretrained(args.base, torch.bfloat16, args.trust_remote_code)
     own = model.state_dict()
     missing = [k for k in index["weight_map"] if k not in own]
     if missing:
         raise SystemExit(f"{len(missing)} trained keys not found in base model, e.g. {missing[:3]}")
+    if sum(own[k].numel() for k in ternary) != index["ternary_params"]:
+        raise SystemExit("ternary parameter count does not match trained_index.json")
 
     for fname in sorted(set(index["weight_map"].values())):
         tensors = load_file(os.path.join(final, fname))
@@ -61,6 +66,11 @@ def main(argv=None):
         print(f"merged {fname} ({len(tensors)} tensors)")
 
     os.makedirs(args.out, exist_ok=True)
+    # A failed overwrite must not leave the old manifest certifying a mix of shards.
+    manifest = os.path.join(args.out, "ternary_info.json")
+    pending = manifest + ".tmp"
+    with open(pending, "w") as f:
+        json.dump({"export_in_progress": True}, f)
     model.save_pretrained(args.out, max_shard_size="5GB")
     multimodal = getattr(model.config, "vision_config", None) is not None
     loader = AutoProcessor if multimodal else AutoTokenizer
@@ -75,9 +85,11 @@ def main(argv=None):
         processor.save_pretrained(args.out)
     meta = {k: index[k] for k in ("quant_mode", "rotate_vo", "zero_fraction", "ternary_params")}
     meta["ternary_tensors"] = len(index["ternary"])
+    meta["step"] = index.get("step")
     meta["base"] = args.base
-    with open(os.path.join(args.out, "ternary_info.json"), "w") as f:
+    with open(pending, "w") as f:
         json.dump(meta, f, indent=2)
+    os.replace(pending, manifest)
     print(f"exported to {args.out}: {meta}")
 
 

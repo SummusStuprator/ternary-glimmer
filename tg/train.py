@@ -114,6 +114,24 @@ def gate(result: dict, cfg: dict) -> bool | None:
     return bool(ok)
 
 
+def _training_shape(cfg: dict) -> tuple[int, int, int]:
+    seq_len = int(get(cfg, "train.seq_len"))
+    micro = int(get(cfg, "train.micro_batch", 1))
+    accum = int(get(cfg, "train.grad_accum", 1))
+    if seq_len < 2 or min(micro, accum) < 1:
+        raise ValueError("training requires seq_len >= 2 and positive micro_batch and grad_accum")
+    return seq_len, micro, accum
+
+
+def _check_resume_shape(prior: dict, old: dict, shape: tuple[int, int, int], world: int) -> None:
+    # Older checkpoints only recorded the per-rank layout in config.yaml.
+    # The configured GPU count can differ from the actual torchrun world size.
+    per_rank = math.prod(shape)
+    if (math.prod(_training_shape(old)) != per_rank
+            or prior.get("tokens_per_step", per_rank * world) != per_rank * world):
+        raise ValueError("tokens per step changed since checkpoint. Choose a new run name")
+
+
 def _sd_options(**kw):
     from torch.distributed.checkpoint.state_dict import StateDictOptions
     return StateDictOptions(ignore_frozen_params=True, **kw)
@@ -227,6 +245,15 @@ def main(argv=None):
     cfg = load_config(args.config, args.override)
     if not get(cfg, "model.teacher"):
         raise ValueError("model.teacher must identify a checkpoint")
+    seq_len, micro, accum = shape = _training_shape(cfg)
+    tokens = float(get(cfg, "train.tokens"))
+    if not math.isfinite(tokens) or tokens <= 0:
+        raise ValueError("train.tokens must be positive and finite")
+    if int(get(cfg, "train.log_every", 10)) < 1:
+        raise ValueError("train.log_every must be positive")
+    temperature = float(get(cfg, "loss.temperature", 1.0))
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("loss.temperature must be positive and finite")
     for source in get(cfg, "data.sources", []):
         if source.get("type") == "jsonl" and not glob.glob(source["path"]):
             raise FileNotFoundError(f"no files match {source['path']}. Generate or locate the training shards first")
@@ -264,9 +291,7 @@ def main(argv=None):
                 raise ValueError(f"{key} changed since checkpoint. Choose a new run name")
         # Longer sequences may replace accumulation steps, as long as each
         # optimizer step still sees the same number of tokens per rank.
-        shape = ("train.seq_len", "train.micro_batch", "train.grad_accum")
-        if math.prod(int(get(old, k, 1)) for k in shape) != math.prod(int(get(cfg, k, 1)) for k in shape):
-            raise ValueError("tokens per step changed since checkpoint. Choose a new run name")
+        _check_resume_shape(prior, old, shape, dist.world)
         dist.barrier()
     if dist.main:
         os.makedirs(run_dir, exist_ok=True)
@@ -286,11 +311,8 @@ def main(argv=None):
     layers_name = layers_name.replace("_fsdp_wrapped_module.", "")
     converted_keys = {f"{layers_name}.{c}.weight" for c in converted}
 
-    seq_len = int(get(cfg, "train.seq_len"))
-    micro = int(get(cfg, "train.micro_batch", 1))
-    accum = int(get(cfg, "train.grad_accum", 1))
     tokens_per_step = seq_len * micro * accum * dist.world
-    total_steps = max(1, int(float(get(cfg, "train.tokens")) // tokens_per_step))
+    total_steps = max(1, int(tokens // tokens_per_step))
     sched_tokens = get(cfg, "train.schedule_tokens")
     schedule_steps = max(total_steps, int(float(sched_tokens) // tokens_per_step)) if sched_tokens else total_steps
     log(f"{human(tokens_per_step)} tokens/step, {total_steps} steps", rank=dist.rank)
@@ -321,7 +343,6 @@ def main(argv=None):
             last_lr = float(prior_lr)
         log(f"resumed at step {step} ({gpu_hours_before:.1f} GPU-hours used)", rank=dist.rank)
 
-    T = float(get(cfg, "loss.temperature", 1.0))
     w_kl = float(get(cfg, "loss.kl_weight", 1.0))
     w_ce = float(get(cfg, "loss.ce_weight", 0.0))
     w_hid = float(get(cfg, "loss.hidden_weight", 0.0))
@@ -385,7 +406,7 @@ def main(argv=None):
                 t_hid = {i: t_out.hidden_states[i].detach() for i in hid_layers} if w_hid else None
                 del t_out
             s_out = _forward(student, ids, hid_layers if w_hid > 0 else None)
-            kl = losses.kd_kl(s_out.logits, t_logits, T, chunk=loss_chunk)
+            kl = losses.kd_kl(s_out.logits, t_logits, temperature, chunk=loss_chunk)
             loss = w_kl * kl
             acc["kl"] += kl.item() / accum
             if w_ce:
@@ -409,6 +430,10 @@ def main(argv=None):
 
         hours = gpu_hours()
         if step % log_every == 0 or step == total_steps:
+            if dist.enabled:
+                # All ranks contribute the same number of tokens to the step.
+                totals = dist.sum(torch.tensor(list(acc.values()), dtype=torch.float64, device=dist.device))
+                acc = dict(zip(acc, (totals / dist.world).tolist(), strict=True))
             dt = time.monotonic() - t_log
             t_log = time.monotonic()
             rec = {"step": step, **acc, "grad_norm": float(gnorm), "lr": opt.param_groups[0]["lr"],
@@ -433,7 +458,8 @@ def main(argv=None):
         if (save_every and step % save_every == 0) or hours >= limit or step == total_steps:
             active_rewarm = list(rewarm) if rewarm and step < rewarm[0] + rewarm[1] else None
             save_checkpoint(ckpt, student, opt,
-                            {"step": step, "total_steps": schedule_steps, "lr": last_lr, "rewarm": active_rewarm},
+                            {"step": step, "total_steps": schedule_steps, "lr": last_lr, "rewarm": active_rewarm,
+                             "tokens_per_step": tokens_per_step, "world_size": dist.world},
                             dist, clock=gpu_hours)
             hours = gpu_hours()
 

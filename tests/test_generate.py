@@ -2,7 +2,9 @@
 
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from transformers import AutoTokenizer
@@ -12,7 +14,7 @@ from scripts import generate_selfdata as generate
 
 class FakeTokenizer:
     all_special_ids = ()
-    calls = []
+    calls: ClassVar[list] = []
 
     def apply_chat_template(self, msgs, **kwargs):
         FakeTokenizer.calls.append(kwargs)
@@ -20,7 +22,7 @@ class FakeTokenizer:
 
 
 class FakeModel:
-    params = []
+    params: ClassVar[list] = []
 
     def __init__(self, **kwargs):
         self.limit = kwargs["max_model_len"]
@@ -172,7 +174,7 @@ def test_cuts_stop_before_an_assistant_turn_and_leave_out_eval_tasks():
     rng = __import__("random").Random(0)
     for row in (OPENHANDS, SMITH, HERMES, NEBIUS):
         for _ in range(10):
-            msgs, tools, task = generate.cut_trajectory(row, rng)
+            msgs, _tools, _task = generate.cut_trajectory(row, rng)
             assert msgs[-1]["role"] in ("user", "tool") and any(x["role"] == "user" for x in msgs)
     assert generate.cut_trajectory(OPENHANDS, rng)[2] == "getmoto__moto-5321"
     assert generate.cut_trajectory(HERMES, rng)[2] == "Show the front door."
@@ -205,6 +207,22 @@ def test_resume_drops_truncated_tail_and_rejects_midfile_corruption(tmp_path):
     shard.write_text('{"bad\n' + good, encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
         generate._resume_shard(str(shard))
+
+
+def test_resume_repairs_complete_json_without_newline(tmp_path):
+    shard = tmp_path / "selfgen-00.jsonl"
+    shard.write_bytes(b'{"new_tokens": 2, "prompt_index": 0}')
+    assert generate._resume_shard(str(shard)) == (2, 1)
+    with shard.open("a", encoding="utf-8") as f:
+        f.write('{"new_tokens": 3, "prompt_index": 1}\n')
+    assert generate._resume_shard(str(shard)) == (5, 2)
+
+
+@pytest.mark.parametrize("data", [[], [{"missing": "x"}], [{"text": ""}]])
+def test_configured_decontamination_cannot_silently_disappear(data, monkeypatch):
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=lambda *a, **k: data))
+    with pytest.raises(ValueError, match="decontamination"):
+        generate.load_banned("example||test|text")
 
 
 def test_empty_completion_skipped_and_max_hours_stops_cleanly(fake_backend, monkeypatch, tmp_path):
@@ -315,10 +333,55 @@ def test_llama_server_backend_writes_in_prompt_order_and_resumes(fake_backend, m
             monkeypatch.setattr(sys, "argv", [*cli, target])
             generate.main()
     rows = [json.loads(row) for row in (tmp_path / "selfgen-00.jsonl").read_text().splitlines()]
-    assert [r["prompt_index"] for r in rows] == list(range(len(rows))) and len(rows) >= 7
+    assert [r["prompt_index"] for r in rows] == list(range(7))
     assert all(r["input_ids"][-2:] == [100 + len(r["input_ids"]) - 2, 7] and r["finish"] == "stop" for r in rows)
     assert "generated +" in capsys.readouterr().out
     assert not (tmp_path / "selfgen-00.jsonl.lock").exists()
+
+
+def test_server_request_timeout_is_propagated(monkeypatch, tmp_path):
+    def timeout(*args):
+        raise TimeoutError("request timed out")
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 1})
+    monkeypatch.setattr(generate, "server_complete", timeout)
+    args = SimpleNamespace(server_url="test", server_wait=1, concurrency=1, shard=0, seed=0,
+                           max_new=5, max_model_len=10, request_timeout=1, progress_every=10)
+    with (tmp_path / "shard").open("w") as out:
+        writer = generate.ShardWriter(out, "shard", 0, 10, 0, None, every=30)
+        items = iter([([1], ("chat", None, 0, "p"))])
+        with pytest.raises(TimeoutError, match="request timed out"):
+            generate.run_server(args, writer, items, {}, [7], lambda: False)
+
+
+def test_server_run_stops_without_waiting_for_a_stuck_request(monkeypatch, tmp_path):
+    import threading
+    import time
+    release = threading.Event()
+
+    def complete(url, ids, *rest):
+        if ids == [1]:
+            raise TimeoutError("request timed out")
+        release.wait(60)  # a request stuck in a hung server
+        return [7], "stop", 0
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 2})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    args = SimpleNamespace(server_url="test", server_wait=1, concurrency=2, shard=0, seed=0,
+                           max_new=5, max_model_len=10, request_timeout=1, progress_every=10)
+    try:
+        with (tmp_path / "shard").open("w") as out:
+            writer = generate.ShardWriter(out, "shard", 0, 10, 0, None, every=30)
+            items = iter([([1], ("chat", None, 0, "p")), ([2], ("chat", None, 1, "q"))])
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="request timed out"):
+                generate.run_server(args, writer, items, {}, [7], lambda: False)
+            assert time.monotonic() - t0 < 5
+        stuck = [t for t in threading.enumerate() if t is not threading.current_thread() and t.is_alive()
+                 and not t.daemon and t.name != "MainThread"]
+        assert not stuck  # nothing left that would hold the process open at exit
+    finally:
+        release.set()
 
 
 def test_shard_lock_blocks_a_second_writer_and_takes_over_abandoned_ones(tmp_path):
@@ -354,11 +417,13 @@ def test_a_run_whose_lock_was_taken_over_stops_before_writing(tmp_path):
     assert lock.beat() and not lock.lost
     with open(lock.path, "w", encoding="utf-8") as f:
         json.dump({"host": "elsewhere", "pid": 1, "token": "theirs"}, f)
-    assert not lock.beat() and lock.lost
+    # No heartbeat has run since the takeover.
+    assert not lock.lost
     with open(shard, "a", encoding="utf-8") as out:
         writer = generate.ShardWriter(out, shard, 0, 10, 0, lock, every=60)
         with pytest.raises(SystemExit, match="took over"):
             writer.add([1], ("chat", None, 0, "p"), [2, 7], "stop")
     lock.release()  # leaves the new owner's lock alone
-    assert json.load(open(lock.path, encoding="utf-8"))["token"] == "theirs"
-    assert open(shard, encoding="utf-8").read() == ""
+    assert lock.lost
+    assert json.loads(Path(lock.path).read_text(encoding="utf-8"))["token"] == "theirs"
+    assert Path(shard).read_text(encoding="utf-8") == ""

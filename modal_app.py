@@ -158,7 +158,7 @@ def gguf(run: str, llama_ref: str = "b13548"):
         # Use the checkout's bundled gguf-py. Its legacy requirements pin
         # Transformers 4.x, which cannot load the Muse tokenizer.
     subprocess.run(["python", "/root/scripts/to_gguf.py", "--llama-cpp", src, "--model", f"{RUNS}/{run}/export",
-                    "--out", f"{RUNS}/{run}/gguf"], check=True)
+                    "--run", f"{RUNS}/{run}", "--out", f"{RUNS}/{run}/gguf"], check=True)
     runs_vol.commit()
 
 
@@ -186,7 +186,7 @@ def main(stage: str = "train", config: str = "configs/pilot.yaml", run: str = ""
         overrides = _split_overrides(override)
         fn.remote(config.replace("\\", "/"), overrides, n)
     elif stage == "export":
-        export.remote(teacher, run or cfg.get("run_name"))
+        export.remote(cfg["model"].get("student") or teacher, run or cfg.get("run_name"))
     elif stage == "gguf":
         gguf.remote(run or cfg.get("run_name"))
     else:
