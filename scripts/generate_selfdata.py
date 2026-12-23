@@ -54,7 +54,9 @@ import concurrent.futures
 import hashlib
 import itertools
 import json
+import math
 import os
+import queue
 import random
 import re
 import socket
@@ -63,6 +65,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from functools import partial
 
 ROLE_MAP = {"human": "user", "user": "user", "system": "system"}
 AGENT_ROLES = {"system": "system", "developer": "system", "human": "user", "user": "user",
@@ -134,13 +137,116 @@ def _mapping(value):
     return value if isinstance(value, dict) else None
 
 
-def _agent_tools(row: dict) -> list | None:
+TOOLS_XML = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL | re.IGNORECASE)
+TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+TOOL_CALL_SCHEMA = re.compile(
+    r"(?:For each function call[^\n]*\n?)?<tool_call>\s*.*?\s*</tool_call>",
+    re.DOTALL | re.IGNORECASE,
+)
+TOOL_RESPONSE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
+LEGACY_XML_BOILERPLATE = (
+    re.compile(r"You are a function calling AI model\.?", re.IGNORECASE),
+    re.compile(r"You are provided with function signatures within\s*<tools>\s*</tools>\s*XML tags\.?", re.IGNORECASE),
+    re.compile(r"You may call one or more functions to assist with the user query\.?", re.IGNORECASE),
+    re.compile(r"Don't make assumptions about what values to plug into functions\.?", re.IGNORECASE),
+)
+
+# Standard tool schemas for SWE-smith trajectories, which store tool calls without a top-level tools column.
+SWE_SMITH_TOOLS = {
+    "bash": {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command in the repository environment.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string", "description": "The bash command to execute."}},
+                "required": ["command"],
+            },
+        },
+    },
+    "str_replace_editor": {
+        "type": "function",
+        "function": {
+            "name": "str_replace_editor",
+            "description": "View, create, or edit files in the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "enum": ["view", "create", "str_replace", "insert", "undo_edit"]},
+                    "path": {"type": "string"},
+                    "file_text": {"type": "string"},
+                    "old_str": {"type": "string"},
+                    "new_str": {"type": "string"},
+                    "insert_line": {"type": "integer"},
+                    "view_range": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["command", "path"],
+            },
+        },
+    },
+    "submit": {
+        "type": "function",
+        "function": {
+            "name": "submit",
+            "description": "Submit the completed patch and finish the task.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+}
+
+
+def _strip_legacy_tool_prompt(text: str) -> str:
+    """Remove Hermes-style XML tool wrapper instructions so they do not conflict with native tools."""
+    if "<tools>" not in text.lower() and "<tool_call>" not in text.lower():
+        return text
+    cleaned = text
+    for pat in LEGACY_XML_BOILERPLATE:
+        cleaned = pat.sub("", cleaned)
+    cleaned = TOOLS_XML.sub("", cleaned)
+    cleaned = TOOL_CALL_SCHEMA.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _extract_xml_tools(row: dict) -> list | None:
+    raw = row.get("messages") or row.get("conversations") or row.get("trajectory")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(raw, list):
+        return None
+    for m in raw:
+        if not isinstance(m, dict):
+            continue
+        role = AGENT_ROLES.get(str(m.get("role", m.get("from", ""))).lower())
+        if role != "system":
+            continue
+        text = _text(next((m[k] for k in ("content", "value", "text", "system_prompt") if m.get(k) is not None), None))
+        for hit in TOOLS_XML.finditer(text):
+            body = hit.group(1).strip()
+            if not body:
+                continue
+            try:
+                parsed = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, list) and parsed:
+                return parsed
+    return None
+
+
+def _agent_tools(row: dict, msgs: list[dict] | None = None) -> list | None:
     tools = row.get("tools")
     if isinstance(tools, str):
         try:
             tools = json.loads(tools)
         except json.JSONDecodeError:
-            return None
+            tools = None
+    if not (isinstance(tools, list) and tools):
+        tools = _extract_xml_tools(row)
     out = []
     for tool in tools if isinstance(tools, list) else []:
         fn = _mapping(tool.get("function", tool)) if isinstance(tool, dict) else None
@@ -150,11 +256,14 @@ def _agent_tools(row: dict) -> list | None:
         if not isinstance(fn.get("parameters"), dict):
             fn["parameters"] = {"type": "object", "properties": {}}
         out.append({"type": "function", "function": fn})
-    return out or None
-
-
-TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
-TOOL_RESPONSE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
+    if out:
+        return out
+    if msgs:
+        called = {c["function"]["name"] for m in msgs if m["role"] == "assistant"
+                  for c in m.get("tool_calls") or []}
+        if called and called <= set(SWE_SMITH_TOOLS):
+            return [dict(v) for v in SWE_SMITH_TOOLS.values()]
+    return None
 
 
 def normalize_trajectory(row: dict) -> list[dict] | None:
@@ -173,11 +282,15 @@ def normalize_trajectory(row: dict) -> list[dict] | None:
         if not isinstance(m, dict):
             return None
         role = AGENT_ROLES.get(str(m.get("role", m.get("from", ""))).lower())
-        content = _text(m.get("content", m.get("value", m.get("text"))))
+        raw_content = next((m[k] for k in ("content", "value", "text", "system_prompt")
+                            if m.get(k) is not None), None)
+        content = _text(raw_content)
         if role is None:
             return None
-        if role == "system" and not content:
-            continue
+        if role == "system":
+            content = _strip_legacy_tool_prompt(content)
+            if not content:
+                continue
         msg = {"role": role, "content": content}
         if role == "assistant":
             calls = []
@@ -257,8 +370,108 @@ def load_banned(spec: str) -> set[int]:
     return banned
 
 
-def cut_trajectory(row: dict, rng: random.Random, exclude=(), banned=frozenset()):
-    """(messages before a random assistant turn, tools, task key), or None."""
+def _is_looping_history(msgs: list[dict]) -> bool:
+    """True when an agent history is stuck: the same tool call with the same
+    arguments three times in a row. Repeated observations alone are normal
+    (empty command output, the same failing test) and are not a stall."""
+    calls = [(c["function"]["name"], json.dumps(c["function"]["arguments"], sort_keys=True))
+             for m in msgs if m["role"] == "assistant" for c in m.get("tool_calls") or []]
+    streak = 1
+    for i in range(1, len(calls)):
+        streak = streak + 1 if calls[i] == calls[i - 1] else 1
+        if streak >= 3:
+            return True
+    return False
+
+
+def _is_unresolved(row: dict) -> bool:
+    for key in ("resolved", "target"):
+        val = row.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            if val.strip().lower() in ("false", "0", "no"):
+                return True
+        elif not bool(val):
+            return True
+    return False
+
+
+def parse_budgets(spec: str | None) -> list[tuple[int, int, float]]:
+    """Parse bands of prompt tokens for cut points, such as
+    "0:6656:0.7,6656:14336:0.3", into [(min, max, weight)]. The weight says
+    how often each band is wanted."""
+    out = []
+    for part in (x.strip() for x in (spec or "").split(",")):
+        if not part:
+            continue
+        try:
+            lo, hi, w = part.split(":")
+            lo, hi, w = int(lo), int(hi), float(w)
+        except ValueError:
+            raise ValueError(f"cut budget {part!r} is not min:max:weight") from None
+        if not (0 <= lo < hi) or not w > 0:
+            raise ValueError(f"cut budget {part!r} needs 0 <= min < max and a positive weight")
+        out.append((lo, hi, w))
+    return out
+
+
+def _pick_point(points: list[int], msgs: list[dict], tools, rng: random.Random,
+                budgets: list[tuple[int, int, float]], measure) -> int | None:
+    """A cut point whose rendered prompt falls into a length band.
+
+    The band is drawn by weight; if the run has no cut point in it, the other
+    bands are tried, longest first, so short runs still give a short cut and
+    a long system prompt still gives a long one. Prompt length grows with the
+    cut point, so a search that doubles its step from the first cut and then
+    bisects needs a few renders per run, all of them of short prefixes (agent
+    runs are often several times longer than the longest band)."""
+    if not budgets or measure is None:
+        return rng.choice(points)
+    sizes: dict[int, float] = {}
+
+    def size(j: int) -> float:
+        if j not in sizes:
+            n = measure(msgs[:points[j]], tools)
+            sizes[j] = math.inf if n is None else n
+        return sizes[j]
+
+    def first_above(limit: int) -> int:
+        """Index of the first cut point with a prompt longer than limit, or len(points)."""
+        if size(0) > limit:
+            return 0
+        good, bad, step = 0, len(points), 1  # size(good) <= limit; bad is past the end or too long
+        while good + step < bad:
+            if size(good + step) > limit:
+                bad = good + step
+                break
+            good, step = good + step, step * 2
+        while bad - good > 1:
+            mid = (good + bad) // 2
+            if size(mid) > limit:
+                bad = mid
+            else:
+                good = mid
+        return bad
+
+    chosen = rng.choices(range(len(budgets)), weights=[w for *_, w in budgets])[0]
+    rest = sorted((i for i in range(len(budgets)) if i != chosen), key=lambda i: -budgets[i][1])
+    for i in (chosen, *rest):
+        a, b = first_above(budgets[i][0]), first_above(budgets[i][1])
+        if a < b:
+            return points[rng.randrange(a, b)]
+    return None
+
+
+def cut_trajectory(row: dict, rng: random.Random, exclude=(), banned=frozenset(), *,
+                   resolved_only: bool = False, budgets=(), measure=None):
+    """(messages before an assistant turn, tools, task key), or None.
+
+    Without budgets the turn is random. With budgets and a `measure(messages,
+    tools)` that returns the rendered prompt length, the turn is chosen so the
+    prompt falls into one of the length bands (see _pick_point)."""
+    if resolved_only and _is_unresolved(row):
+        return None
     task = str(row.get("instance_id") or "")
     if task and any(task.startswith(r + sep) for r in exclude for sep in "-."):
         return None
@@ -273,11 +486,24 @@ def cut_trajectory(row: dict, rng: random.Random, exclude=(), banned=frozenset()
     points = [k for k in points if any(m["role"] == "user" for m in msgs[:k])]
     if not points:
         return None
-    return msgs[:rng.choice(points)], _agent_tools(row), task or first
+    tools = _agent_tools(row, msgs)
+    point = _pick_point(points, msgs, tools, rng, list(budgets), measure)
+    if point is None:
+        return None
+    prefix = msgs[:point]
+    if _is_looping_history(prefix):
+        return None
+    declared = {t["function"]["name"] for t in (tools or [])}
+    called = {c["function"]["name"] for m in prefix if m["role"] == "assistant"
+              for c in m.get("tool_calls") or []}
+    if called - declared:
+        return None
+    return prefix, tools, task or first
 
 
 def trajectories(specs: str, shard: int, num_shards: int, passes: int = 1, seed: int = 0,
-                 exclude=(), banned=frozenset()):
+                 exclude=(), banned=frozenset(), *, resolved_only: bool = False,
+                 max_per_task: int = 0, budgets=(), measure=None):
     """Yield (messages, tools, task key) from comma-separated `dataset|config|split`
     sources, taken in turn, with a fresh cut point on every pass."""
     from datasets import load_dataset
@@ -290,6 +516,7 @@ def trajectories(specs: str, shard: int, num_shards: int, passes: int = 1, seed:
         sets.append((name, load_dataset(name, config or None, split=split or "train", streaming=True)))
     for p in range(passes):
         found = False
+        seen_task: collections.Counter = collections.Counter()
         active = [(name, enumerate(ds)) for name, ds in sets]
         while active:
             still = []
@@ -301,8 +528,14 @@ def trajectories(specs: str, shard: int, num_shards: int, passes: int = 1, seed:
                 i, row = got
                 if i % num_shards != shard:
                     continue
-                item = cut_trajectory(row, random.Random(f"{seed}:{name}:{p}:{i}"), exclude, banned)
+                item = cut_trajectory(row, random.Random(f"{seed}:{name}:{p}:{i}"), exclude, banned,
+                                      resolved_only=resolved_only, budgets=budgets, measure=measure)
                 if item:
+                    if max_per_task > 0:
+                        key = (name, item[2])
+                        if seen_task[key] >= max_per_task:
+                            continue
+                        seen_task[key] += 1
                     found = True
                     yield item
             active = still
@@ -638,7 +871,7 @@ def server_complete(url: str, ids: list[int], max_tokens: int, sampling: dict, s
 
 CONFIG_KEYS = ("source", "prompts", "prompts_split", "passes", "out_dir", "name", "free_ratio", "max_new",
                "max_model_len", "min_room", "strength_key", "strengths", "temperature", "top_p", "top_k",
-               "exclude_repos", "decontaminate")
+               "exclude_repos", "decontaminate", "resolved_only", "max_per_task", "cut_budgets")
 
 
 def config_defaults(path: str, section: str, num_shards: int) -> dict:
@@ -663,6 +896,18 @@ def config_defaults(path: str, section: str, num_shards: int) -> dict:
 
 
 # ---------------------------------------------------------------- main
+
+
+def prompt_length(tok, base_kwargs: dict, msgs: list[dict], tools) -> int | None:
+    """Rendered length of an agent prompt, or None if the template rejects it.
+    Reasoning effort is left at the template default: it moves the length by
+    a few tokens only."""
+    tkw = dict(base_kwargs, **({"tools": tools} if tools else {}))
+    try:
+        ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, **tkw)
+    except Exception:  # noqa: BLE001 - any template failure: the cut cannot be used
+        return None
+    return len(ids["input_ids"] if hasattr(ids, "input_ids") else ids)
 
 
 def make_items(args, tok, stream, rng, specials, strengths, base_kwargs, notes):
@@ -698,6 +943,39 @@ def make_items(args, tok, stream, rng, specials, strengths, base_kwargs, notes):
         if len(ids) > args.max_model_len - args.min_room:
             continue
         yield list(ids), (args.source, strength, prompt_index, prompt_id(key[0] if key else msgs))
+
+
+class _Raised:
+    def __init__(self, error: BaseException):
+        self.error = error
+
+
+def prefetch(items, size: int):
+    """Produce items on a daemon thread, up to `size` ahead, so preparing the
+    next prompts (several chat-template renders per agent run, to pick its cut)
+    overlaps with generation instead of leaving the GPU idle between batches.
+    Order and content are unchanged; an error in the producer is raised here.
+    Only the producer uses the tokenizer while it runs."""
+    q: queue.Queue = queue.Queue(maxsize=max(1, size))
+    end = object()
+
+    def work():
+        try:
+            for item in items:
+                q.put(item)
+        except BaseException as e:  # noqa: BLE001 - raised again in the consumer
+            q.put(_Raised(e))
+            return
+        q.put(end)
+
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is end:
+            return
+        if isinstance(item, _Raised):
+            raise item.error
+        yield item
 
 
 def run_vllm(args, writer, items, sample, stop_ids, out_of_time):
@@ -858,6 +1136,13 @@ def main():
                     help="agent: owner__repo prefixes of task ids to leave out")
     ap.add_argument("--decontaminate", default="",
                     help="agent: dataset|config|split|field sets whose 13-grams must not appear in a task")
+    ap.add_argument("--resolved-only", action=argparse.BooleanOptionalAction, default=False,
+                    help="agent: skip trajectories explicitly labeled resolved=False or target=False")
+    ap.add_argument("--max-per-task", type=int, default=0,
+                    help="agent: max runs kept per task id in one pass (0 = unlimited)")
+    ap.add_argument("--cut-budgets", default="",
+                    help="agent: prompt-length bands for cut points as min:max:weight,... "
+                         "(e.g. 0:6656:0.7,6656:14336:0.3); empty = a random turn")
     ap.add_argument("--max-hours", type=float, default=None,
                     help="soft wall-clock limit in hours so a rerun can resume cleanly")
     ap.add_argument("--progress-every", type=float, default=60.0, help="seconds between progress lines")
@@ -875,6 +1160,11 @@ def main():
         ap.error("positive batch, generation length and token target required")
     if args.max_hours is not None and args.max_hours <= 0:
         ap.error("max_hours must be positive")
+    try:
+        if any(hi > args.max_model_len - args.min_room for _, hi, _ in parse_budgets(args.cut_budgets)):
+            ap.error("cut budgets must leave min_room below max_model_len")
+    except ValueError as e:
+        ap.error(str(e))
     if args.concurrency < 0 or min(args.progress_every, args.lock_stale, args.request_timeout) <= 0:
         ap.error("concurrency must be nonnegative and progress interval, lock age and request timeout positive")
 
@@ -912,7 +1202,11 @@ def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
     if args.source == "agent":
         exclude = tuple(r.strip() for r in args.exclude_repos.split(",") if r.strip())
         stream = trajectories(args.prompts, args.shard, args.num_shards, args.passes, args.seed,
-                              exclude, load_banned(args.decontaminate))
+                              exclude, load_banned(args.decontaminate),
+                              resolved_only=bool(args.resolved_only),
+                              max_per_task=int(args.max_per_task),
+                              budgets=parse_budgets(args.cut_budgets),
+                              measure=partial(prompt_length, tok, base_kwargs))
     else:
         stream = prompts(args.prompts, args.prompts_split, args.shard, args.num_shards, args.passes)
     for _ in range(answered):
@@ -924,7 +1218,8 @@ def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
 
     with open(path, "a", encoding="utf-8") as out:
         writer = ShardWriter(out, path, written, target, args.shard, lock, args.progress_every)
-        items = make_items(args, tok, stream, rng, specials, strengths, base_kwargs, writer.notes)
+        items = prefetch(make_items(args, tok, stream, rng, specials, strengths, base_kwargs, writer.notes),
+                         args.batch)
         run = run_server if args.backend == "llama-server" else run_vllm
         finished = run(args, writer, items, sample, stop_ids, out_of_time)
         writer.progress(force=True)
@@ -935,5 +1230,23 @@ def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
         raise SystemExit(f"prompts exhausted at {writer.written} of {target} tokens in {path}")
 
 
+def exit_now(code: int) -> None:
+    """Exit without interpreter teardown. Dataset streaming leaves reader
+    threads behind, and they can abort the process (SIGABRT) during teardown,
+    after the shard is written, turning a finished run into a failed one. The
+    exit handlers (shard lock, vLLM shutdown) still run first."""
+    atexit._run_exitfuncs()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            exit_now(e.code or 0)
+        print(e.code, file=sys.stderr)
+        exit_now(1)
+    exit_now(0)

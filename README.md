@@ -4,10 +4,10 @@ This is an experiment in training a **ternary (1.58-bit)** text decoder for [Mus
 
 ## How it works
 
-1. **Student = copy of the teacher:** Each linear layer in the text decoder is replaced by a `TernaryLinear`. The weights for the full-precision latent are stored, but only {-s, 0, +s} (for some scale s) are used in the forward pass, with one such scale per row of the output. The scales are either fixed according to the BitNet b1.58 rule (`absmean`), or learned per row (`lsq`, as in ParetoQ). Gradients are passed back through the straight-through estimator.
-2. **Distillation from the unquantized model:** The loss we use is KL(teacher || student) over the full 202K tokens in the distribution, calculated in chunks as we go along (and we also optionally add in next-token CE loss and/or a BitDistill-style hidden-state loss).
+1. **Student = copy of the teacher:** Each linear layer in the text decoder is replaced by a `TernaryLinear`. The weights for the full-precision latent are stored, but only {-s, 0, +s} (for some scale s) are used in the forward pass, with one such scale per row of the output. The scales are either fixed according to the BitNet b1.58 rule (`absmean`), or learned per row (`lsq`, as in ParetoQ), starting from a least-squares fit to the original weights. Gradients are passed back through the straight-through estimator. `quant.exclude` keeps chosen linears in full precision; a pattern can name a layer index or a layer kind, e.g. `global.self_attn.k_proj` for the keys of the 13 global layers.
+2. **Distillation from the unquantized model:** The loss we use is KL(teacher || student) over the full 202K tokens in the distribution, calculated in chunks as we go along. The LM head itself runs chunk by chunk inside the loss, so full logits are never built: at 202K vocabulary they would take 3.3 GB for teacher and student at 4K tokens and 26 GB at 32K. We also optionally add next-token CE loss, a BitDistill-style hidden-state loss, and an attention loss on the 13 global layers (cosine distance of their normalised queries, keys and gated outputs to the teacher's), since those layers carry all context beyond the 2K window.
 3. The biggest portion of documents sampled for training come from **teacher-generated training data** (see the Data section).
-4. **Direct export to llama.cpp:** Each row is s × {-1, 0, 1}, so llama.cpp's TQ1_0, TQ2_0 and Q2_0 formats store the trained weights exactly, with one ternary code per weight and an fp16 block scale that holds the bf16 row scale without rounding. `scripts/to_gguf.py` checks this: every decoder matrix must be present, have the requested type and decode to exactly the BF16 conversion. The embedding and output tables are quantized with loss, and `scripts/kld_gate.py` measures their effect against a reference GGUF.
+4. **Direct export to llama.cpp:** Each row is s × {-1, 0, 1}, so llama.cpp's TQ1_0, TQ2_0 and Q2_0 formats store the trained weights exactly, with one ternary code per weight and an fp16 block scale that holds the bf16 row scale without rounding. `scripts/to_gguf.py` checks this: every decoder matrix must be present, have the requested type and decode to exactly the BF16 conversion. Linears kept in full precision are stored as Q8_0. The embedding and output tables are quantized with loss, and `scripts/kld_gate.py` measures their effect against a reference GGUF.
 
 The embeddings, as well as the LM head and the vision tower, remain at their initial precision.
 
@@ -15,8 +15,9 @@ The embeddings, as well as the LM head and the vision tower, remain at their ini
 
 - The [attention implementation in transformers](https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py) for Muse Glimmer applies a sigmoid gate elementwise to the output before the output projection. This gate breaks the V/O rotation identity, so for Muse you should keep `quant.rotate_vo: false`.
 - Global-attention layers use no RoPE (`layer_rope_theta: 0`) and the final
-  logits are soft-capped at 20. Both are handled inside the model code, so
-  teacher and student see identical behaviour.
+  logits are scaled by `output_multiplier` and soft-capped at 20. The
+  chunked LM head in the loss applies the same scaling and cap, and training
+  refuses to start unless it reproduces the model's own logits.
 - With the 3:1 sliding/global attention, the amount of long-context memory needed is kept small. This is particularly relevant now that the weights are down to around 6 GB.
 - The 1.5 chat template includes a `reasoning_effort` parameter (low, medium, high, or xhigh) and defaults to xhigh. The generator picks one per prompt.
 - `generation_config.json` samples at temperature 1, top-p 0.95 and top-k 64, stopping on `<|end_of_text|>` or `<|eot|>`. `<|eom|>` closes the reasoning block without ending the turn.
@@ -119,20 +120,29 @@ modal_app.py     cloud launcher
 
 The pilot run uses 85% of the documents generated by the teacher and 15% from FineWeb-Edu. In phases 2 and 3, 2% of the documents from the chat samples are moved to the agent steps (which are, as described below, roughly ten times as long), so that they comprise around 15% of the training tokens. Of course, this depends on the length of the documents. The generator model is asked to answer [Open Perfect Blend](https://huggingface.co/datasets/mlabonne/open-perfectblend) questions, using the 1.5 chat template. The four levels of reasoning effort are used equally, and the sampling and stop tokens are taken from `generation_config.json`. Around 15% of the time, rather than starting from a prompt, we start with a single random token. The 1.42M prompts can be cycled through up to four times, with new samples and efforts each time.
 
-Generation targets count generated tokens only, not prompts, and a shard stops after the answer that crosses its target. The phase configs give cumulative targets, so running the generate stage again with `configs/phase2.yaml` or `configs/phase3.yaml` adds to the existing shards, as long as the shard count, prompt sources and seed stay the same. Training counts all packed tokens and rounds the target down to whole optimizer steps, with a minimum of one step.
+Generation targets count generated tokens only, not prompts, and a shard stops after the answer that crosses its target. The phase configs give cumulative targets, so running the generate stage again with `configs/phase2.yaml` or `configs/phase3.yaml` adds to the existing shards, as long as the shard count, prompt sources and seed stay the same. Training counts all packed tokens and rounds the target down to whole optimizer steps, with a minimum of one step. Warmup, evaluation and checkpoint intervals are also given in tokens (`warmup_tokens`, `every_tokens`), so they stay in place when the number of GPUs or the batch shape changes; a value given in steps still takes precedence.
 
 Agent steps cover long runs of tool calls, file contents and test output,
 where ternary models lose the most. The
 `generate-agentic` stage takes recorded agent runs from
-[SWE-Gym](https://huggingface.co/datasets/SWE-Gym/OpenHands-Sampled-Trajectories),
-[SWE-smith](https://huggingface.co/datasets/SWE-bench/SWE-smith-trajectories),
-[Nebius SWE-agent](https://huggingface.co/datasets/nebius/SWE-agent-trajectories) and
+[SWE-rebench OpenHands](https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories)
+(CC-BY-4.0, 67K runs written by Qwen3-Coder-480B, an Apache-2.0 model) and
 [Hermes function calling](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1),
-converts their tool calls to Muse's native format, cuts each run before a
-random assistant turn and has the teacher write that turn, with its
-reasoning and tool call, at a random reasoning effort. Earlier steps and
-the real tool outputs stay as recorded, so no sandbox is needed. Each
-pass draws a new random cut point. Prompts run up to 31K tokens. Runs on
+converts their tool calls to Muse's native format, cuts each run before an
+assistant turn and has the teacher write that turn, with its reasoning and
+tool call, at a random reasoning effort. Earlier steps and the real tool
+outputs stay as recorded, so no sandbox is needed. The cut point is chosen
+so that the prompt falls into a length band: up to 6.5K tokens, which leaves
+room for a typical answer in an 8K row, or 6.5K to 14K tokens for a later
+16K-token stage (training sources can select a band with `min_tokens` and
+`max_tokens`). A run that has no cut in the band drawn for it uses the
+other. In practice the OpenHands system prompt and tool list alone take
+about 7.5K tokens, so SWE-rebench cuts land between 7.5K and 14K tokens and
+the short function-calling conversations fill the short band. Without the
+bands, a random cut of these runs has a median prompt of 30K tokens. Each
+pass draws new cut points. Failed runs are kept, since the teacher writes the new
+turn; histories that repeat the same tool call three times in a row are
+dropped. Runs on
 the twelve SWE-bench repositories are left out, and so is any task whose
 problem statement (the first user message) shares a 13-word sequence with
 a SWE-bench test problem. Later turns are not checked. All steps of all
@@ -140,7 +150,7 @@ runs of one task share an id and stay on one side of the held-out split.
 
 Some public Muse samples, e.g. [DaoCloud's OPB-100K](https://huggingface.co/datasets/DaoCloud/Muse-Glimmer-OPB-100K), are taken from Muse Glimmer 1.0. Since the chat template, system prompt and reasoning controls of 1.0 differ from 1.5, they are not included.
 
-Stable hashes reserve a small portion of each source for evaluation. Samples that share an id (and thus the same prompt) stay on the same side. The WikiText-103 test set is used for evaluation only. There is no cross-source deduplication, so related prompts can still appear in both splits. Training distills all positions, including prompt tokens. Documents are packed into rows with attention masked at document boundaries, as at inference. A document longer than a row is cut from its end, so the teacher's turn at the end of an agent run keeps as much of the run before it as fits. External datasets remain subject to their own licenses/terms.
+Stable hashes reserve a small portion of each source for evaluation. Samples that share an id (and thus the same prompt) stay on the same side. The WikiText-103 test set is used for evaluation only. There is no cross-source deduplication, so related prompts can still appear in both splits. Training distills all positions, including prompt tokens. Documents are packed into rows with attention masked at document boundaries, as at inference. A generated document longer than a row gets one row that holds the start of the teacher's answer with the prompt right before it (at least a quarter of the row), and the rest of the document still trains in further pieces. Other documents longer than a row are cut into rows from their end. External datasets remain subject to their own licenses/terms.
 
 ## Release
 

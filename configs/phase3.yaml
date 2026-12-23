@@ -22,7 +22,7 @@ loss:
   chunk_size: 256
 
 eval:
-  every: 2000
+  every_tokens: 2.6e8
   batches: 8               # same 524K total eval tokens across 8 ranks as phase 2
   gate:
     kl_max: 0.06

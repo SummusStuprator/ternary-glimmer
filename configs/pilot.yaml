@@ -4,15 +4,26 @@
 inherit: base.yaml
 run_name: pilot
 
+# The pilot trains like phase 2 (quantizer, context, losses), so its result
+# predicts the main run and a good pilot checkpoint can continue into it.
+quant:
+  mode: lsq
+
 generate:
   tokens: 4.5e7            # ~3 H100-hours; the shards grow later for phase 2
 
 train:
   tokens: 50.0e6
-  warmup_steps: 20
+  seq_len: 4096
+  grad_accum: 4            # same tokens per step as before
+  warmup_tokens: 2.6e6
+
+loss:
+  hidden_weight: 0.5
+  hidden_layers: [13, 26, 39, 52]
 
 eval:
-  every: 100
+  every_tokens: 1.3e7
   gate:
     # AtomicChat's IQ2_XXS build of Muse Glimmer 30B (1.0) on their neutral
     # corpus. Replace with the Phase 0 measurement of the 1.5 IQ2_XXS build.
@@ -20,7 +31,7 @@ eval:
     top1_min: 0.797
 
 save:
-  every: 200
+  every_tokens: 2.6e7
 
 budget:
   max_gpu_hours: 12

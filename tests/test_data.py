@@ -56,3 +56,74 @@ def test_positions_restart_at_every_document(tmp_path):
                     assert t[k] in (t[k - 1], 0) and p[k] == p[k - 1] + 1
     plain = next(packed_batches(src, None, seq_len=8, batch_size=2))
     assert torch.is_tensor(plain) and plain.shape == (2, 8)
+
+
+def test_short_documents_never_split_and_pad_is_masked(tmp_path):
+    src = _one_source(tmp_path, [6, 6, 6, 6])
+    rows = list(packed_batches(src, None, seq_len=8, batch_size=1, positions=True,
+                               return_mask=True, pack_bins=2, max_batches=4))
+    assert len(rows) == 4
+    for ids, pos, mask in rows:
+        # Each 6-token doc stays intact at positions 0..5; the 2 trailing pads are masked off.
+        assert pos[0, :6].tolist() == list(range(6))
+        assert pos[0, 6:].tolist() == [0, 0]
+        assert mask[0].tolist() == [True] * 6 + [False] * 2
+        assert ids[0, 5].item() == 0
+
+
+def test_overlength_generated_doc_keeps_prompt_context(tmp_path):
+    path = tmp_path / "agentic-00.jsonl"
+    prompt = [10] * 110
+    answer = [20] * 40
+    path.write_text(json.dumps({"input_ids": prompt + answer, "new_tokens": len(answer),
+                                "kind": "agent", "finish": "length"}) + "\n")
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0}]
+    ids, pos, mask = next(packed_batches(src, None, seq_len=40, batch_size=1,
+                                         positions=True, return_mask=True, max_batches=1))
+    toks = ids[0].tolist()
+    assert mask.all() and pos[0].tolist() == list(range(40))
+    assert toks.count(10) == 10 and toks.count(20) == 30, "must keep prompt context alongside answer"
+    assert 0 not in toks, "finish=length must not fabricate an EOS token"
+
+
+def test_generated_finish_flag_controls_eos(tmp_path):
+    path = tmp_path / "selfgen-00.jsonl"
+    rows = [
+        {"input_ids": [5, 6, 7], "new_tokens": 1, "finish": "stop"},
+        {"input_ids": [8, 9, 10], "new_tokens": 1, "finish": "length"},
+        {"input_ids": [11, 12], "new_tokens": 1},
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    from tg.data import _token_docs
+    got = list(_token_docs({"type": "jsonl", "path": str(path)}, None, 0, 1, 0, holdout=True))
+    assert got == [[5, 6, 7], [8, 9, 10], [11, 12, 0]]
+
+
+def test_overlength_generated_doc_trains_every_token_once(tmp_path):
+    path = tmp_path / "agentic-00.jsonl"
+    doc = list(range(3, 153))  # 110 prompt + 40 answer tokens, all distinct
+    path.write_text(json.dumps({"input_ids": doc, "new_tokens": 40, "kind": "agent", "finish": "length"}) + "\n")
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0}]
+    rows = [(ids[0][mask[0]].tolist()) for ids, pos, mask in
+            packed_batches(src, None, seq_len=40, batch_size=1, positions=True, return_mask=True, max_batches=8)]
+    assert rows[0] == doc[100:140], "first the answer's start with the prompt right before it"
+    assert sorted(rows[1] + rows[2]) == doc[20:100], "the rest of the prompt as full rows from its end"
+    # The 20-token start and 10-token end wait in a bin (the stream repeats
+    # the file meanwhile) and are packed together; nothing is dropped.
+    assert {t for r in rows for t in r} == set(doc)
+
+
+def test_length_band_selects_documents(tmp_path):
+    path = tmp_path / "agentic-00.jsonl"
+    with open(path, "w") as fh:
+        fh.writelines(json.dumps({"input_ids": [n] * n, "new_tokens": 5, "finish": "stop"}) + "\n" for n in (10, 30, 50))
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0, "min_tokens": 20, "max_tokens": 40}]
+    ids, mask = next(packed_batches(src, None, seq_len=64, batch_size=1, return_mask=True, max_batches=1))
+    assert set(ids[0][mask[0]].tolist()) == {30}
+    empty = [{**src[0], "min_tokens": 60, "max_tokens": 0}]
+    try:
+        next(packed_batches(empty, None, seq_len=64, batch_size=1, max_batches=1))
+    except ValueError as e:
+        assert "no usable training rows" in str(e)
+    else:
+        raise AssertionError("a band no row falls into must fail")

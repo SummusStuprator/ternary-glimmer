@@ -22,14 +22,14 @@ train:
   tokens: 2.0e9
   seq_len: 4096
   grad_accum: 4
-  warmup_steps: 200
+  warmup_tokens: 2.6e7
 
 loss:
   hidden_weight: 0.5
   hidden_layers: [13, 26, 39, 52]
 
 eval:
-  every: 1000
+  every_tokens: 1.3e8
   gate:
     kl_max: 0.10
     top1_min: 0.90

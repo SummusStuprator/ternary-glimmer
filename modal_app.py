@@ -111,9 +111,12 @@ def generate(model_id: str, gen: dict, gpus: int):
         if max_hours:
             cmd += ["--max-hours", str(max_hours)]
         for key in ("source", "name", "prompts_split", "passes", "strength_key", "strengths", "temperature",
-                    "top_p", "top_k", "max_model_len", "min_room", "exclude_repos", "decontaminate"):
+                    "top_p", "top_k", "max_model_len", "min_room", "exclude_repos", "decontaminate",
+                    "max_per_task", "cut_budgets"):
             if gen.get(key) is not None:
                 cmd += [f"--{key.replace('_', '-')}", str(gen[key])]
+        if gen.get("resolved_only"):
+            cmd.append("--resolved-only")
         procs.append(subprocess.Popen(cmd, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(i)}))
     try:
         codes = [p.wait() for p in procs]

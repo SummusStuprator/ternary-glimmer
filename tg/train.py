@@ -23,6 +23,7 @@ import torch
 import yaml
 
 from . import losses
+from .capture import Capture
 from .data import packed_batches
 from .model import build, clip_grad, param_groups
 from .quant import quant_disabled
@@ -57,12 +58,12 @@ def load_tokenizer(cfg: dict):
                                          trust_remote_code=bool(get(cfg, "model.trust_remote_code", False)))
 
 
-def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[tuple[torch.Tensor, torch.Tensor]]:
+def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     count = int(get(cfg, "eval.batches", 16))
     batches = list(packed_batches(get(cfg, "data.sources"), tok, seq_len=int(get(cfg, "train.seq_len")),
                                   batch_size=1, rank=dist.rank, world=dist.world,
                                   seed=int(get(cfg, "seed", 0)), holdout=True, max_batches=count,
-                                  positions=True))
+                                  positions=True, return_mask=True))
     # FSDP forward passes are collective. Every rank must have the full set.
     ready = torch.tensor(int(len(batches) == count), device=dist.device)
     if dist.sum(ready).item() != dist.world:
@@ -71,41 +72,126 @@ def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[tuple[torch.Tensor, to
 
 
 @torch.no_grad()
-def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list | None = None) -> dict:
-    sums = torch.zeros(5, dtype=torch.float64, device=dist.device)
+def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list | None = None, heads=None) -> dict:
+    """heads: optional (student Capture, teacher Capture, student head, teacher head)
+    for chunked logits, as in training."""
+    sums = torch.zeros(6, dtype=torch.float64, device=dist.device)
     if batches is None:
         batches = load_eval_batches(cfg, tok, dist)
     loss_chunk = int(get(cfg, "loss.chunk_size", 512))
     was_training = student.training
     student.eval()
     for batch in batches:
-        ids, pos = batch if isinstance(batch, (tuple, list)) else (batch, None)
+        if isinstance(batch, (tuple, list)) and len(batch) == 3:
+            ids, pos, mask = batch
+        elif isinstance(batch, (tuple, list)) and len(batch) == 2:
+            ids, pos, mask = batch[0], batch[1], None
+        else:
+            ids, pos, mask = batch, None, None
         ids = ids.to(dist.device)
         pos = None if pos is None else pos.to(dist.device)
-        st = losses.agreement_stats(_forward(student, ids, None, pos).logits,
-                                    _forward(teacher, ids, None, pos).logits, ids, chunk=loss_chunk)
-        sums += torch.tensor([st["kl"], st["top1"], st["nll_s"], st["nll_t"], st["n"]],
+        mask = None if mask is None else mask.to(dist.device)
+        if heads is None:
+            st = losses.agreement_stats(_forward(student, ids, None, pos).logits,
+                                        _forward(teacher, ids, None, pos).logits, ids,
+                                        chunk=loss_chunk, pos=pos, mask=mask)
+        else:
+            s_cap, t_cap, s_head, t_head = heads
+            with s_cap.no_attention(), t_cap.no_attention():
+                _forward(teacher, ids, None, pos, t_cap)
+                t_x = t_cap.values["final"]
+                _forward(student, ids, None, pos, s_cap)
+                st = losses.agreement_stats(s_cap.values["final"], t_x, ids, chunk=loss_chunk,
+                                            pos=pos, mask=mask, s_head=s_head, t_head=t_head)
+            s_cap.reset()
+            t_cap.reset()
+        sums += torch.tensor([st["kl"], st["top1"], st["nll_s"], st["nll_t"], st["n"], st["n_nll"]],
                              dtype=torch.float64, device=dist.device)
     dist.sum(sums)
     student.train(was_training)
-    n = sums[4].item()
-    if n <= 0 or not torch.isfinite(sums).all():
+    n, n_nll = sums[4].item(), sums[5].item()
+    if n <= 0 or n_nll <= 0 or not torch.isfinite(sums).all():
         raise ValueError("evaluation requires finite metrics and at least one next-token prediction")
     return {"kl": sums[0].item() / n, "top1": sums[1].item() / n,
-            "ppl_student": math.exp(sums[2].item() / n), "ppl_teacher": math.exp(sums[3].item() / n),
+            "ppl_student": math.exp(sums[2].item() / n_nll), "ppl_teacher": math.exp(sums[3].item() / n_nll),
             "tokens": int(n)}
 
 
-def _forward(model, ids: torch.Tensor, hid_layers: list[int] | None, pos: torch.Tensor | None = None):
+def _forward(model, ids: torch.Tensor, hid_layers: list[int] | None, pos: torch.Tensor | None = None,
+             cap=None):
+    """Run a model. With a Capture that records the final hidden state, the
+    model computes logits for the last position only; the loss applies the
+    head in chunks."""
     # Restarting position ids make transformers mask attention between packed
     # documents, but only when no KV cache is built.
     kw = {} if pos is None else {"position_ids": pos, "use_cache": False}
+    if cap is not None:
+        cap.reset()
+        if cap.final:
+            kw["logits_to_keep"] = 1
     if not hid_layers:
         return model(input_ids=ids, **kw)
     try:
         return model(input_ids=ids, output_hidden_states=hid_layers, **kw)
     except TypeError:
         return model(input_ids=ids, output_hidden_states=True, **kw)
+
+
+def output_head(model) -> losses.LogitHead:
+    """The model's LM head as a LogitHead with a full copy of its frozen weight.
+
+    Under FSDP the head is its own unit, so it is gathered once here rather
+    than for every chunk of every microbatch. The FSDP model must have run a
+    forward pass first: gathering a unit before that makes FSDP take it for
+    the root. Use chunked_head, which does both."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from .model import unwrap
+    inner = unwrap(model)
+    head = inner.get_output_embeddings()
+    if isinstance(head, FSDP) or isinstance(model, FSDP):
+        # Untied heads are their own unit; a tied head lives in the root's.
+        owner = head if isinstance(head, FSDP) else model
+        with FSDP.summon_full_params(owner, recurse=False, writeback=False):
+            w = head.weight.detach().clone()
+            b = None if getattr(head, "bias", None) is None else head.bias.detach().clone()
+    else:
+        w, b = head.weight.detach(), None if head.bias is None else head.bias.detach()
+    tc = getattr(inner.config, "text_config", inner.config)
+    return losses.LogitHead(w, b, multiplier=getattr(tc, "output_multiplier", None),
+                            softcap=getattr(tc, "final_logit_softcapping", None))
+
+
+@torch.no_grad()
+def chunked_head(model, cap, device, tokens: int = 64, head: losses.LogitHead | None = None) -> losses.LogitHead:
+    """The model's LM head for chunked logits, checked against the model's
+    own logits on random tokens; refuses to train if they differ."""
+    from .model import text_config, unwrap
+    vocab = int(text_config(unwrap(model).config).vocab_size)
+    ids = torch.randint(min(3, vocab - 1), vocab, (1, tokens), device=device)
+    cap.reset()
+    full = model(input_ids=ids, use_cache=False).logits.float()
+    head = head or output_head(model)
+    got = head(cap.values["final"]).float()
+    cap.reset()
+    if got.shape != full.shape or not torch.allclose(got, full, rtol=2e-2, atol=2e-2):
+        err = (got - full).abs().max().item() if got.shape == full.shape else float("nan")
+        raise ValueError(f"chunked LM head differs from the model's logits (max {err:.3g}); "
+                         "set loss.chunked_head=false for this model")
+    return head
+
+
+def attention_layers(model, spec) -> list[int]:
+    """Decoder layer indices for the attention loss: "global", "local" or a list."""
+    from .model import attention_kind, find_decoder_layers, unwrap
+    _, layers = find_decoder_layers(unwrap(model))
+    if isinstance(spec, str):
+        out = [i for i, layer in enumerate(layers) if attention_kind(layer) == spec]
+    else:
+        out = [int(i) for i in spec or []]
+    if not out or any(not 0 <= i < len(layers) for i in out):
+        raise ValueError(f"loss.attn_layers {spec!r} selects no valid decoder layers")
+    return out
 
 
 def gate(result: dict, cfg: dict) -> bool | None:
@@ -127,6 +213,44 @@ def _training_shape(cfg: dict) -> tuple[int, int, int]:
     if seq_len < 2 or min(micro, accum) < 1:
         raise ValueError("training requires seq_len >= 2 and positive micro_batch and grad_accum")
     return seq_len, micro, accum
+
+
+TOKEN_SCHEDULE = (("train.warmup_steps", "train.warmup_tokens"),
+                  ("train.resume_warmup_steps", "train.resume_warmup_tokens"),
+                  ("eval.every", "eval.every_tokens"),
+                  ("save.every", "save.every_tokens"))
+
+
+def resolve_token_schedule(cfg: dict, tokens_per_step: int) -> None:
+    """Turn *_tokens schedule settings into steps for this run's batch size,
+    so warmup, eval and saves stay put when tokens per step change (8 GPUs
+    vs. a 28-stage pipeline). A setting given in steps wins."""
+    for steps_key, tokens_key in TOKEN_SCHEDULE:
+        tokens = get(cfg, tokens_key)
+        if get(cfg, steps_key) is not None or tokens is None:
+            continue
+        section, key = steps_key.split(".")
+        tokens = float(tokens)
+        if not math.isfinite(tokens) or tokens < 0:
+            raise ValueError(f"{tokens_key} must be a nonnegative number of tokens")
+        # 0 switches the interval off, as 0 steps does; otherwise at least one step.
+        cfg.setdefault(section, {})[key] = max(1, round(tokens / tokens_per_step)) if tokens else 0
+
+
+def _norm_quant(q: dict | None) -> dict:
+    """The quant settings that must match to resume a run.
+
+    scale_init only shapes step 0 (the checkpoint holds the learned scales),
+    and train_excluded means nothing when no linear is excluded. Runs saved
+    before train_excluded existed kept excluded linears frozen."""
+    out = dict(q or {})
+    out.pop("scale_init", None)
+    if out.get("exclude"):
+        out.setdefault("train_excluded", False)
+    else:
+        out.pop("train_excluded", None)
+        out.pop("exclude", None)
+    return out
 
 
 def _check_resume_shape(prior: dict, old: dict, shape: tuple[int, int, int], world: int) -> None:
@@ -293,7 +417,10 @@ def main(argv=None):
             log("GPU-hour budget already exhausted, writing final tensors from checkpoint", rank=dist.rank)
         old = load_config(os.path.join(run_dir, "config.yaml"))
         for key in ("model", "quant", "train.train_norms"):
-            if get(old, key) != get(cfg, key):
+            a, b = get(old, key), get(cfg, key)
+            if key == "quant":
+                a, b = _norm_quant(a), _norm_quant(b)
+            if a != b:
                 raise ValueError(f"{key} changed since checkpoint. Choose a new run name")
         # Longer sequences may replace accumulation steps, as long as each
         # optimizer step still sees the same number of tokens per rank.
@@ -309,7 +436,7 @@ def main(argv=None):
     student_path = get(cfg, "model.student") or teacher_path
     log(f"world={dist.world} device={dist.device} teacher={teacher_path}", rank=dist.rank)
     teacher, _ = build(teacher_path, cfg, dist, student=False)
-    student, converted = build(student_path, cfg, dist, student=True)
+    student, converted = build(student_path, cfg, dist, student=True, resume=resume)
 
     # Map converted module names to state-dict keys ("<layers path>.<i>.<leaf>.weight").
     from .model import find_decoder_layers, unwrap
@@ -318,6 +445,7 @@ def main(argv=None):
     converted_keys = {f"{layers_name}.{c}.weight" for c in converted}
 
     tokens_per_step = seq_len * micro * accum * dist.world
+    resolve_token_schedule(cfg, tokens_per_step)
     total_steps = max(1, int(tokens // tokens_per_step))
     sched_tokens = get(cfg, "train.schedule_tokens")
     schedule_steps = max(total_steps, int(float(sched_tokens) // tokens_per_step)) if sched_tokens else total_steps
@@ -358,6 +486,27 @@ def main(argv=None):
     loss_chunk = int(get(cfg, "loss.chunk_size", 512))
     if loss_chunk < 1:
         raise ValueError("loss.chunk_size must be positive")
+    w_attn = float(get(cfg, "loss.attn_weight", 0.0))
+    attn_idx = attention_layers(student, get(cfg, "loss.attn_layers", "global")) if w_attn else []
+    heads = None
+    s_cap = t_cap = None
+    if get(cfg, "loss.chunked_head", True) or w_attn:
+        chunked = bool(get(cfg, "loss.chunked_head", True))
+        s_cap = Capture(student, final=chunked, attn_layers=attn_idx)
+        t_cap = Capture(teacher, final=chunked, attn_layers=attn_idx)
+        if chunked:
+            with s_cap.no_attention(), t_cap.no_attention():
+                s_head = chunked_head(student, s_cap, dist.device)
+                t_head = chunked_head(teacher, t_cap, dist.device)
+                # The usual case under FSDP: the frozen head is stored in bf16 for
+                # both models, so one copy serves both.
+                shared = (s_head.weight.dtype == t_head.weight.dtype and s_head.weight.shape == t_head.weight.shape
+                          and torch.equal(s_head.weight, t_head.weight))
+                if shared:
+                    t_head = chunked_head(teacher, t_cap, dist.device, head=s_head)
+            log(f"chunked LM head in {str(s_head.weight.dtype).removeprefix('torch.')}, "
+                f"{'one copy for' if shared else 'separate copies for'} student and teacher", rank=dist.rank)
+            heads = (s_cap, t_cap, s_head, t_head)
     session_end = gpu_hours_before + session * dist.world
     limit = min(budget, session_end)
 
@@ -373,7 +522,7 @@ def main(argv=None):
         nonlocal eval_batches
         if eval_batches is None:
             eval_batches = load_eval_batches(cfg, tok, dist)
-        return evaluate(student, teacher, cfg, tok, dist, batches=eval_batches)
+        return evaluate(student, teacher, cfg, tok, dist, batches=eval_batches, heads=heads)
 
     if step == 0 and get(cfg, "quant.rotate_vo", False) and get(cfg, "quant.preflight", True) and gpu_hours() < limit:
         with quant_disabled(student):
@@ -395,7 +544,7 @@ def main(argv=None):
 
     data = packed_batches(get(cfg, "data.sources"), tok, seq_len=seq_len, batch_size=micro,
                           rank=dist.rank, world=dist.world, seed=int(get(cfg, "seed", 0)) + step,
-                          positions=True)
+                          positions=True, return_mask=True)
     t_log, last_log = time.monotonic(), step
     hours = gpu_hours()
     student.train()
@@ -404,30 +553,48 @@ def main(argv=None):
         last_lr = lr_at(step, schedule_steps, cfg, rewarm=rewarm)
         for g in opt.param_groups:
             g["lr"] = last_lr
-        acc = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "hid": 0.0}
+        acc = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "hid": 0.0, **({"attn": 0.0} if w_attn else {})}
         for _ in range(accum):
-            ids, pos = (x.to(dist.device) for x in next(data))
+            ids, pos, mask = (x.to(dist.device) for x in next(data))
             with torch.no_grad():
-                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None, pos)
-                t_logits = t_out.logits
+                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None, pos, t_cap)
+                t_logits = t_cap.values["final"] if heads else t_out.logits
                 t_hid = {i: t_out.hidden_states[i].detach() for i in hid_layers} if w_hid else None
+                t_attn = t_cap.attention(attn_idx) if w_attn else None
                 del t_out
-            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None, pos)
-            kl = losses.kd_kl(s_out.logits, t_logits, temperature, chunk=loss_chunk)
+            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None, pos, s_cap)
+            # With the chunked head these are final hidden states, not logits.
+            s_logits = s_cap.values["final"] if heads else s_out.logits
+            hk = {"s_head": heads[2], "t_head": heads[3]} if heads else {}
+            kl = losses.kd_kl(s_logits, t_logits, temperature, chunk=loss_chunk, mask=mask, **hk)
             loss = w_kl * kl
+            if heads:
+                # FSDP closes each backward pass (waits for the gradient
+                # reductions, resets its units) from a hook on the model's
+                # output. The loss reads the final hidden state instead, so
+                # tie the one-token output in with weight zero.
+                loss = loss + 0.0 * s_out.logits.float().sum()
             acc["kl"] += kl.item() / accum
             if w_ce:
-                ce = losses.next_token_ce(s_out.logits, ids, chunk=loss_chunk)
+                ce = losses.next_token_ce(s_logits, ids, chunk=loss_chunk, pos=pos, mask=mask,
+                                          head=heads[2] if heads else None)
                 loss = loss + w_ce * ce
                 acc["ce"] += ce.item() / accum
             if w_hid:
-                hid = losses.hidden_cosine(s_out.hidden_states, t_hid, hid_layers)
+                hid = losses.hidden_cosine(s_out.hidden_states, t_hid, hid_layers, mask=mask)
                 loss = loss + w_hid * hid
                 acc["hid"] += hid.item() / accum
-            del t_logits, t_hid, s_out
+            if w_attn:
+                att = losses.attention_cosine(s_cap.attention(attn_idx), t_attn, mask=mask)
+                loss = loss + w_attn * att
+                acc["attn"] += att.item() / accum
+            del t_logits, t_hid, t_attn, s_out, s_logits
             (loss / accum).backward()
             acc["loss"] += loss.item() / accum
             del loss
+            for cap in (s_cap, t_cap):
+                if cap is not None:
+                    cap.reset()
         gnorm = clip_grad(student, float(get(cfg, "train.max_grad_norm", 1.0)))
         if not torch.isfinite(gnorm):
             raise FloatingPointError(f"non-finite gradient norm at step {step}")
@@ -478,4 +645,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from .utils import exit_now
     main()
+    exit_now(0)

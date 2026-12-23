@@ -155,9 +155,12 @@ def set_trainable(model: nn.Module, layers: nn.ModuleList, *, train_norms: bool,
     return kept
 
 
-def build(path: str, cfg: dict, dist: Dist, *, student: bool) -> tuple[nn.Module, list[str]]:
+def build(path: str, cfg: dict, dist: Dist, *, student: bool,
+          resume: bool = False) -> tuple[nn.Module, list[str]]:
     """On CUDA, rank 0 reads weights and FSDP fills the other ranks.
-    CPU smoke runs load the same checkpoint locally on each rank."""
+    CPU smoke runs load the same checkpoint locally on each rank.
+    When resuming, the checkpoint supplies the learned scales, so the
+    (slow) fitted scale initialisation is skipped."""
     trust = bool(get(cfg, "model.trust_remote_code", False))
     dtype = torch.float32 if student else torch.bfloat16
     if dist.enabled and not dist.main and dist.device.type == "cuda":
@@ -186,16 +189,29 @@ def build(path: str, cfg: dict, dist: Dist, *, student: bool) -> tuple[nn.Module
             log(f"rotated V/O in {n}/{len(layers)} attention blocks", rank=dist.rank)
             if n != len(layers):
                 raise ValueError("incompatible attention block. Set quant.rotate_vo=false")
-        kw = {"mode": get(cfg, "quant.mode", "absmean"), "act_bits": get(cfg, "quant.act_bits"),
+        raw_exclude = get(cfg, "quant.exclude", [])
+        if raw_exclude is None:
+            exclude: tuple[str, ...] = ()
+        elif isinstance(raw_exclude, (list, tuple)) and all(isinstance(x, str) for x in raw_exclude):
+            exclude = tuple(raw_exclude)
+        else:
+            raise ValueError("quant.exclude must be a list of dotted pattern strings")
+        kw = {"mode": get(cfg, "quant.mode", "absmean"),
+              "scale_init": "absmean" if resume else get(cfg, "quant.scale_init", "absmean"),
+              "act_bits": get(cfg, "quant.act_bits"),
               "sub_norm": bool(get(cfg, "quant.sub_norm", False))}
+        matched_excludes: set[str] = set()
         for i, layer in enumerate(layers):
             kind = attention_kind(layer)
             names = convert_linears(layer, include=get(cfg, "quant.include"),
-                                    exclude=tuple(get(cfg, "quant.exclude", []) or []),
+                                    exclude=exclude, matched=matched_excludes,
                                     prefixes=(f"{i}.",) + ((f"{kind}.",) if kind else ()), **kw)
             if rotate and not {"v_proj", "o_proj"}.issubset(x.split(".")[-1] for x in names):
                 raise ValueError("both rotated projections must be included for export")
             converted += [f"{i}.{x}" for x in names]
+        unmatched = [x for x in exclude if x not in matched_excludes]
+        if unmatched:
+            raise ValueError(f"quant.exclude pattern(s) matched no decoder linears: {unmatched}")
         if not converted:
             raise ValueError("no decoder linears selected for ternary conversion")
         kept = set_trainable(model, layers, train_norms=bool(get(cfg, "train.train_norms", True)),

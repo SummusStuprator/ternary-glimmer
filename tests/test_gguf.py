@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from scripts.to_gguf import export_info, verify
+from scripts.to_gguf import export_info, kept_matrices, quantize_command, verify
 
 
 def test_stale_and_interrupted_hf_export(tmp_path):
@@ -80,3 +80,35 @@ def test_reject_partial_or_inexact_gguf(files, problem):
         part[-1].tensor_type = Kind.Q8_0
     with pytest.raises(SystemExit, match="TQ1_0 .*" + ("output" if problem == "wrong_table" else "attn_gate")):
         _check()
+
+
+def test_kept_matrices_keep_their_own_type(files):
+    for kind in ("TQ1_0", "TQ2_0"):
+        files[kind][1].tensor_type = Kind.Q8_0
+    kept = {"blk.0.attn_gate.weight": "q8_0"}
+    verify("checkout", "reference", {"TQ1_0": "TQ1_0", "TQ2_0": "TQ2_0"},
+           expected_count=1, expected_params=512, kept=kept)
+    files["TQ2_0"][1].tensor_type = Kind.TQ2_0
+    with pytest.raises(SystemExit, match="TQ2_0 blk.0.attn_gate.weight: kept matrix expected Q8_0"):
+        verify("checkout", "reference", {"TQ1_0": "TQ1_0", "TQ2_0": "TQ2_0"}, kept=kept)
+    with pytest.raises(SystemExit, match="not in the model"):
+        verify("checkout", "reference", {"TQ1_0": "TQ1_0"}, kept={"blk.9.ffn_up.weight": "q8_0"})
+
+
+def test_find_kept_matrices(files):
+    files["reference"][1].data = np.arange(512, dtype=np.float32).reshape(2, 256)
+    files["reference"][0].data[1] = [0.5, -0.5, 0.0, 0.5] * 64  # ternary with another scale
+    assert kept_matrices("checkout", "reference") == ["blk.0.attn_gate.weight"]
+
+
+def test_quantize_command(tmp_path):
+    pure = quantize_command("q", "in", "out", "TQ1_0", embed_type="q6_K", output_type="q6_K")
+    assert pure == ["q", "--pure", "--token-embedding-type", "q6_K", "--output-tensor-type", "q6_K",
+                    "in", "out", "TQ1_0"]
+    names = ["blk.0.attn_q.weight", "blk.0.attn_k.weight"]
+    path = tmp_path / "types.txt"
+    cmd = quantize_command("q", "in", "out", "TQ1_0", embed_type="q6_K", output_type="q6_K",
+                           matrices=names, kept={"blk.0.attn_k.weight": "Q8_0"}, type_file=str(path))
+    assert "--pure" not in cmd and cmd[1:3] == ["--tensor-type-file", str(path)]
+    lines = path.read_text(encoding="utf-8").split()
+    assert lines == [r"^blk\.0\.attn_q\.weight$=tq1_0", r"^blk\.0\.attn_k\.weight$=q8_0"]

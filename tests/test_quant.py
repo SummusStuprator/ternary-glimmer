@@ -1,7 +1,15 @@
 import torch
 from torch import nn
 
-from tg.quant import TernaryLinear, convert_linears, name_matches, quant_disabled
+from tg.quant import (
+    TernaryLinear,
+    absmean_scale,
+    convert_linears,
+    fitted_scale,
+    name_matches,
+    quant_disabled,
+    ternary_codes,
+)
 
 
 def _tq2_0_roundtrip(row: torch.Tensor) -> torch.Tensor:
@@ -76,3 +84,50 @@ def test_exclude_patterns_match_whole_components():
                         prefixes=(f"{i}.", f"{kinds[i]}."))
         kept += [f"{i}.{n}" for n, m in layer.named_modules() if type(m) is nn.Linear]
     assert kept == ["3.self_attn.k_proj", "3.self_attn.q_proj", "7.self_attn.k_proj", "11.self_attn.k_proj"]
+
+
+def test_fitted_scale_beats_absmean_and_halves_ste_clipping():
+    torch.manual_seed(7)
+    lin = nn.Linear(1024, 64, bias=False)
+    nn.init.normal_(lin.weight, std=0.02)
+    w = lin.weight.detach().float()
+    s_abs = absmean_scale(w)
+    s_fit = fitted_scale(w, chunk_rows=16)
+    err_abs = (w - (ternary_codes(w.bfloat16(), s_abs.bfloat16()) * s_abs.bfloat16()).float()).square().sum(1)
+    err_fit = (w - (ternary_codes(w.bfloat16(), s_fit.bfloat16()) * s_fit.bfloat16()).float()).square().sum(1)
+    assert (err_fit <= err_abs + 1e-6).all(), "fitted scale must never worsen any row"
+    assert err_fit.sum() < 0.75 * err_abs.sum(), "expected >25% MSE reduction on Gaussian weights"
+    clipped_abs = ((w / s_abs).abs() > 1).float().mean()
+    clipped_fit = ((w / s_fit).abs() > 1).float().mean()
+    assert clipped_fit < 0.55 * clipped_abs
+
+    t = TernaryLinear.from_linear(lin, mode="lsq", scale_init="fitted")
+    assert torch.allclose(t.scale.detach(), s_fit)
+
+
+def test_quant_disabled_pattern_match_and_string_exclude_guard():
+    import pytest
+
+    torch.manual_seed(8)
+    net = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 8))
+    x = torch.randn(2, 32)
+    with pytest.raises(TypeError, match="not a string"):
+        convert_linears(net, exclude="0")
+    convert_linears(net)
+    full_q = net(x)
+    with quant_disabled(net, match="0"):
+        assert not net[0].quant_enabled and net[2].quant_enabled
+        partial = net(x)
+    assert not torch.allclose(partial, full_q, atol=1e-4)
+    assert net[0].quant_enabled and net[2].quant_enabled
+
+
+def test_fitted_scale_is_chunk_and_device_independent():
+    torch.manual_seed(3)
+    w = torch.randn(37, 64)
+    ref = fitted_scale(w, chunk_rows=64, device="cpu")
+    for kw in ({"chunk_rows": 5}, {"chunk_rows": 5, "device": "cpu"}) + (
+            ({"chunk_rows": 8, "device": "cuda"},) if torch.cuda.is_available() else ()):
+        got = fitted_scale(w, **kw)
+        assert got.device == w.device and got.shape == (37, 1)
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)

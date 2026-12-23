@@ -64,7 +64,8 @@ def test_resume_continues(tiny_model, tmp_path):
     meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
     assert meta["step"] == 4
     assert meta["world_size"] == 1 and meta["tokens_per_step"] == 128
-    train.main(args)
+    # The scale init only shapes step 0, so changing it does not block a resume.
+    train.main(args + ["--override", "quant.scale_init=absmean"])
     meta = json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text())
     assert meta["step"] == 8
     metrics = [json.loads(line) for line in (runs / "smoke" / "metrics.jsonl").read_text().splitlines()]

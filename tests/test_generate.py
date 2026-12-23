@@ -91,7 +91,7 @@ def test_prompts_cycle_and_carry_tools(monkeypatch):
 
 def test_agent_steps_share_a_task_id_and_skip_unrenderable_runs(fake_backend, monkeypatch, tmp_path):
     steps = [(4, None, "repo__a-1"), ("bad", None, "repo__b-2"), (6, None, "repo__a-1"), (5, None, "repo__c-3")]
-    monkeypatch.setattr(generate, "trajectories", lambda *args: iter(steps))
+    monkeypatch.setattr(generate, "trajectories", lambda *args, **kw: iter(steps))
     monkeypatch.setattr(generate, "load_banned", lambda spec: set())
     cli = ["generate", "--model", "tiny", "--source", "agent", "--name", "agentic", "--out-dir", str(tmp_path),
            "--free-ratio", "0", "--max-model-len", "16", "--min-room", "4", "--batch", "1", "--tokens"]
@@ -185,6 +185,75 @@ def test_cuts_stop_before_an_assistant_turn_and_leave_out_eval_tasks():
     leaked = dict(NEBIUS, trajectory=[{"role": "user", "text": "Issue: " + text}, NEBIUS["trajectory"][2]])
     assert generate.cut_trajectory(leaked, rng, banned=generate.ngrams(text)) is None
     assert generate.cut_trajectory(NEBIUS, rng, banned=generate.ngrams(text)) is not None
+
+
+def test_agent_adapters_fix_nebius_hermes_smith_loops_and_caps(monkeypatch):
+    rng = __import__("random").Random(0)
+    # 1. Nebius stores its system instruction in system_prompt.
+    nebius_sys = {"instance_id": "a__b-1", "target": True, "trajectory": [
+        {"role": "system", "text": None, "system_prompt": "SETTING: autonomous programmer."},
+        {"role": "user", "text": "Fix bug."},
+        {"role": "ai", "text": "Done."}]}
+    m = generate.normalize_trajectory(nebius_sys)
+    assert m[0] == {"role": "system", "content": "SETTING: autonomous programmer."}
+
+    # 2. Hermes legacy XML tool instructions are stripped so they do not conflict with native tools.
+    hermes_xml = {
+        "tools": HERMES["tools"],
+        "conversations": [
+            {"from": "system", "value": (
+                "You are a function calling AI model. You are provided with function signatures within "
+                "<tools> </tools> XML tags. You may call one or more functions to assist with the user query. "
+                "Don't make assumptions about what values to plug into functions.\n"
+                "<tools>\n[{\"name\": \"get_feed\"}]\n</tools>\n"
+                "For each function call return a json object within <tool_call> </tool_call> tags:\n"
+                "<tool_call>\n{\"name\": <n>, \"arguments\": <a>}\n</tool_call>\n"
+            )},
+            *HERMES["conversations"][1:],
+        ],
+    }
+    m = generate.normalize_trajectory(hermes_xml)
+    assert all(x["role"] != "system" for x in m), "pure XML boilerplate should be dropped"
+    assert all("<tool_call>" not in x["content"] and "<tools>" not in x["content"] for x in m)
+
+    # 3. SWE-smith gets declared tools automatically; unknown undeclared tools are rejected.
+    _, smith_tools, _ = generate.cut_trajectory(SMITH, rng)
+    assert {t["function"]["name"] for t in smith_tools} == {"bash", "str_replace_editor", "submit"}
+    undeclared = {"instance_id": "x__y-1", "messages": [
+        {"role": "user", "content": "Do it."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "function": {"name": "mystery_tool", "arguments": "{}"}}]},
+        {"role": "tool", "content": "ok", "tool_call_id": "c1", "name": "mystery_tool"},
+        {"role": "assistant", "content": "Done."}]}
+    # Any cut past the undeclared call must be rejected.
+    assert generate.cut_trajectory(undeclared, __import__("random").Random(1)) is None or all(
+        not x.get("tool_calls") for x in generate.cut_trajectory(undeclared, __import__("random").Random(1))[0])
+
+    # 4. Loop detection: the same call three times in a row is a stall; different
+    # calls that happen to get the same output (an error, empty output) are not.
+    def history(commands):
+        msgs = [{"role": "user", "content": "Fix."}]
+        for i, cmd in enumerate(commands):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "function": {"name": "bash", "arguments": f'{{"command": "{cmd}"}}'}}]})
+            msgs.append({"role": "tool", "content": "Permission denied", "tool_call_id": f"c{i}", "name": "bash"})
+        return msgs
+    assert not generate._is_looping_history(history(["ls 0", "ls 1", "ls 2", "ls 3"]))
+    assert not generate._is_looping_history(history(["make", "make", "ls", "make"]))
+    assert generate._is_looping_history(history(["ls", "make", "make", "make"]))
+
+    # 5. resolved_only drops explicit False/0 labels while keeping unlabeled rows; max_per_task caps duplicates.
+    failed = dict(OPENHANDS, resolved=False)
+    failed_int = dict(OPENHANDS, resolved=0)
+    passed_int = dict(OPENHANDS, resolved=1)
+    assert generate.cut_trajectory(failed, rng, resolved_only=True) is None
+    assert generate.cut_trajectory(failed_int, rng, resolved_only=True) is None
+    assert generate.cut_trajectory(passed_int, rng, resolved_only=True) is not None
+    assert generate.cut_trajectory(HERMES, rng, resolved_only=True) is not None
+    monkeypatch.setitem(sys.modules, "datasets",
+                        SimpleNamespace(load_dataset=lambda name, config, **k: [OPENHANDS, OPENHANDS, OPENHANDS]))
+    capped = list(generate.trajectories("a", 0, 1, passes=1, seed=0, max_per_task=2))
+    assert len(capped) == 2
 
 
 def test_trajectory_sources_alternate_and_recut_each_pass(monkeypatch):
@@ -406,6 +475,8 @@ def test_config_supplies_the_settings_and_splits_the_tokens_over_shards():
     assert pilot["prompts"] == "mlabonne/open-perfectblend" and pilot["free_ratio"] == 0.15
     agent = generate.config_defaults("configs/phase2.yaml", "generate_agentic", 15)
     assert (agent["source"], agent["max_model_len"], agent["name"]) == ("agent", 32768, "agentic")
+    assert agent["resolved_only"] is False and agent["max_per_task"] == 2
+    assert agent["cut_budgets"] == "0:6656:0.7,6656:14336:0.3"
     with pytest.raises(SystemExit, match="no 'nope' section"):
         generate.config_defaults("configs/pilot.yaml", "nope", 1)
 
@@ -427,3 +498,110 @@ def test_a_run_whose_lock_was_taken_over_stops_before_writing(tmp_path):
     assert lock.lost
     assert json.loads(Path(lock.path).read_text(encoding="utf-8"))["token"] == "theirs"
     assert Path(shard).read_text(encoding="utf-8") == ""
+
+
+def _long_run(turns=12):
+    msgs = [{"role": "user", "content": "Fix the bug."}]
+    for i in range(turns):
+        msgs.append({"role": "assistant", "content": f"step {i}"})
+        msgs.append({"role": "user", "content": f"result {i}"})
+    msgs.append({"role": "assistant", "content": "done"})
+    return msgs
+
+
+def test_cut_points_fall_into_the_length_bands():
+    assert generate.parse_budgets("0:6656:0.7, 6656:14336:0.3") == [(0, 6656, 0.7), (6656, 14336, 0.3)]
+    for bad in ("6656:0:1", "0:10", "0:10:0", "a:b:c"):
+        with pytest.raises(ValueError):
+            generate.parse_budgets(bad)
+    msgs = _long_run()
+    points = [k for k, m in enumerate(msgs) if m["role"] == "assistant"]  # 1, 3, ..., 25
+    renders = []
+
+    def measure(prefix, tools):  # 1000 tokens per message
+        renders.append(len(prefix))
+        return 1000 * len(prefix)
+
+    budgets = [(0, 6656, 1.0), (6656, 14336, 1.0)]
+    seen = set()
+    for seed in range(200):
+        renders.clear()
+        k = generate._pick_point(points, msgs, None, __import__("random").Random(seed), budgets, measure)
+        assert 1000 * k <= 6656 or 6656 < 1000 * k <= 14336
+        assert len(set(renders)) <= 10, "binary search, not a render per turn"
+        seen.add(1000 * k > 6656)
+    assert seen == {False, True}, "both bands are used"
+    # A run too short for the long band still gives a short cut, and a run
+    # whose first prompt is already too long gives none.
+    short = msgs[:6]
+    pts = [k for k in points if k < 6]
+    assert all(generate._pick_point(pts, short, None, __import__("random").Random(s), [(6656, 14336, 1.0),
+               (0, 6656, 0.01)], measure) in pts for s in range(20))
+    assert generate._pick_point(points, msgs, None, __import__("random").Random(0), [(0, 500, 1.0)], measure) is None
+    # Unrenderable prefixes count as too long.
+    assert generate._pick_point(points, msgs, None, __import__("random").Random(0), budgets,
+                                lambda p, t: None) is None
+
+
+def test_cut_budgets_reach_the_trajectory_cutter(monkeypatch):
+    row = {"messages": _long_run(), "instance_id": "o__r-1"}
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=lambda name, config, **k: [row]))
+    got = list(generate.trajectories("a", 0, 1, passes=3, seed=1, budgets=[(0, 4500, 1.0)],
+                                     measure=lambda p, t: 1000 * len(p)))
+    assert got and all(len(prefix) <= 4 for prefix, _, _ in got)
+
+
+def test_cut_budgets_must_fit_the_context(tmp_path, monkeypatch, capsys):
+    base = ["x", "--model", "m", "--out-dir", str(tmp_path), "--source", "agent", "--tokens", "10",
+            "--max-model-len", "8192", "--min-room", "1024", "--cut-budgets"]
+    for spec, message in (("0:7500:1", "leave min_room"), ("0:10", "min:max:weight")):
+        monkeypatch.setattr(sys, "argv", [*base, spec])
+        with pytest.raises(SystemExit):
+            generate.main()
+        assert message in capsys.readouterr().err
+
+
+def test_cut_search_matches_a_full_scan():
+    import random as _random
+    rng = _random.Random(7)
+    for _ in range(300):
+        n = rng.randint(1, 60)
+        sizes = sorted(rng.randint(500, 40000) for _ in range(n))
+        msgs = [{"role": "user", "content": "x"}] * (n + 1)
+        points = list(range(1, n + 1))
+        lo = rng.randint(0, 20000)
+        hi = lo + rng.randint(1, 15000)
+        seen = []
+
+        def measure(prefix, tools, sizes=sizes, seen=seen):
+            seen.append(len(prefix))
+            return sizes[len(prefix) - 1]
+
+        inside = {p for p, s in zip(points, sizes, strict=True) if lo < s <= hi}
+        got = generate._pick_point(points, msgs, None, _random.Random(1), [(lo, hi, 1.0)], measure)
+        assert (got in inside) if inside else got is None
+        assert len(set(seen)) <= 4 * max(1, n).bit_length() + 2
+
+
+@pytest.mark.parametrize("module", ["scripts.generate_selfdata", "tg.utils"])
+def test_exit_now_keeps_the_code_and_runs_exit_handlers(module):
+    import subprocess
+    code = (f"import atexit, {module} as m\n"
+            "atexit.register(lambda: print('handler', flush=True))\n"
+            "print('done', flush=True)\n"
+            "m.exit_now(3)\n")
+    r = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=120)
+    assert (r.returncode, r.stdout.split()) == (3, ["done", "handler"])
+
+
+def test_prefetch_keeps_order_and_raises_producer_errors():
+    assert list(generate.prefetch(iter(range(50)), 4)) == list(range(50))
+
+    def broken():
+        yield 1
+        raise SystemExit("prompts gone")
+
+    got = generate.prefetch(broken(), 2)
+    assert next(got) == 1
+    with pytest.raises(SystemExit, match="prompts gone"):
+        next(got)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import copy
 import os
 import sys
@@ -125,6 +126,19 @@ def log(msg: str, *, rank: int = 0) -> None:
     if rank == 0:
         stamp = time.strftime("%H:%M:%S")
         print(f"[{stamp} +{time.time() - _T0:7.0f}s] {msg}", flush=True, file=sys.stdout)
+
+
+def exit_now(code: int = 0) -> None:
+    """End a finished command without interpreter teardown.
+
+    Streamed Hugging Face datasets leave reader threads behind. When the
+    interpreter tears down, they can abort the process (SIGABRT) after all
+    work is saved, so a finished run would be reported as failed. Exit
+    handlers still run; only teardown is skipped."""
+    atexit._run_exitfuncs()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def human(n: float) -> str:

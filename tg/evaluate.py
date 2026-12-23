@@ -43,4 +43,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from .utils import exit_now
     main()
+    exit_now(0)

@@ -256,3 +256,55 @@ def test_excluded_linears_train_in_full_precision(tmp_path):
     kept = {f"{name}.1.self_attn.k_proj.weight", f"{name}.0.mlp.down_proj.weight"}
     assert len(index["ternary"]) == 14 and not kept & set(index["ternary"])
     assert kept <= set(index["weight_map"]), "excluded linears are saved because they train"
+
+
+def test_cross_document_and_padding_loss_masking():
+    from tg import losses
+
+    torch.manual_seed(13)
+    s = torch.randn(1, 8, 16, requires_grad=True)
+    t = torch.randn(1, 8, 16)
+    pos = torch.tensor([[0, 1, 2, 0, 1, 2, 0, 0]])
+    mask = torch.tensor([[True, True, True, True, True, True, False, False]])
+    ids_a = torch.tensor([[4, 5, 2, 7, 8, 2, 0, 0]])
+    ids_b = torch.tensor([[4, 5, 2, 11, 8, 2, 9, 12]])  # changes doc-2 start (cross-boundary target) and pad
+
+    st_a = losses.agreement_stats(s.detach(), t, ids_a, pos=pos, mask=mask)
+    st_b = losses.agreement_stats(s.detach(), t, ids_b, pos=pos, mask=mask)
+    assert st_a["n"] == 6 and st_a["n_nll"] == 4  # 2 intra-doc pairs per 3-token doc
+    assert st_a["nll_s"] == pytest.approx(st_b["nll_s"], abs=1e-6)
+    assert st_a["nll_t"] == pytest.approx(st_b["nll_t"], abs=1e-6)
+
+    ce_a = losses.next_token_ce(s, ids_a, pos=pos, mask=mask)
+    ce_b = losses.next_token_ce(s, ids_b, pos=pos, mask=mask)
+    assert ce_a.item() == pytest.approx(ce_b.item(), abs=1e-6)
+
+    # Perturbing logits at padded positions must not change kd_kl.
+    s_pad = s.detach().clone()
+    s_pad[:, 6:] += 50.0
+    assert losses.kd_kl(s.detach(), t, mask=mask).item() == pytest.approx(
+        losses.kd_kl(s_pad, t, mask=mask).item(), abs=1e-6)
+
+
+def test_exclude_validation_and_legacy_quant_resume(tmp_path):
+    model = _tiny_muse()
+    model.save_pretrained(tmp_path / "teacher")
+    base_cfg = {"model": {"teacher": str(tmp_path / "teacher")},
+                "quant": {"mode": "lsq", "scale_init": "fitted", "rotate_vo": False}}
+    with pytest.raises(ValueError, match="list of dotted"):
+        from tg.model import build
+        build(str(tmp_path / "teacher"), {**base_cfg, "quant": {**base_cfg["quant"], "exclude": "k_proj"}},
+              Dist(), student=True)
+    with pytest.raises(ValueError, match="matched no decoder"):
+        from tg.model import build
+        build(str(tmp_path / "teacher"), {**base_cfg, "quant": {**base_cfg["quant"], "exclude": ["no_such_proj"]}},
+              Dist(), student=True)
+    # Resuming compares only settings that change the trained model: the scale
+    # init is overwritten by the checkpoint, and train_excluded is moot
+    # without exclusions. Old runs with exclusions kept those linears frozen.
+    norm = train._norm_quant
+    assert norm({"mode": "lsq"}) == norm({"mode": "lsq", "scale_init": "fitted", "train_excluded": True,
+                                          "exclude": []}) == {"mode": "lsq"}
+    assert norm({"mode": "lsq", "exclude": ["global.self_attn.k_proj"]}) == {
+        "mode": "lsq", "exclude": ["global.self_attn.k_proj"], "train_excluded": False}
+    assert norm({"exclude": ["x"]}) != norm({"exclude": ["x"], "train_excluded": True})

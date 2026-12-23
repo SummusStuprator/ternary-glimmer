@@ -9,6 +9,7 @@ model:
 
 quant:
   mode: absmean            # absmean (BitNet b1.58) | lsq (learned per-row scale)
+  scale_init: fitted       # absmean | fitted (alternating least squares; used in lsq mode)
   act_bits: null           # null keeps bf16 activations; llama.cpp uses 8-bit blocks anyway
   sub_norm: false          # BitDistill SubLN; not representable in GGUF, keep off for release runs
   rotate_vo: false         # Muse gates attention channels before o_proj
@@ -44,7 +45,10 @@ generate:                  # scripts/generate_selfdata.py via modal_app.py --sta
 generate_agentic:          # --stage generate-agentic; phase 2 and 3 train on it
   source: agent
   prompts: >-
-    SWE-Gym/OpenHands-Sampled-Trajectories||train.raw,SWE-bench/SWE-smith-trajectories||tool,nebius/SWE-agent-trajectories||train,NousResearch/hermes-function-calling-v1|func_calling|train
+    nebius/SWE-rebench-openhands-trajectories||train,NousResearch/hermes-function-calling-v1|func_calling|train
+  # SWE-rebench runs were written by an Apache-2.0 model. SWE-Gym, SWE-smith and
+  # Nebius SWE-agent runs are left out: the models that wrote them attach
+  # conditions to training on their outputs.
   name: agentic
   out_dir: /runs/data/agentic
   tokens: 2.0e7            # generated tokens; each document also holds the run so far
@@ -53,8 +57,16 @@ generate_agentic:          # --stage generate-agentic; phase 2 and 3 train on it
   max_new: 4096
   max_model_len: 32768
   min_room: 1024
+  # Cut each run where its prompt falls into a length band instead of at a
+  # random turn (median 30K tokens for SWE-rebench): up to 6.5K leaves room for
+  # a typical answer in an 8K row; 6.5K-14K is for a 16K stage. A run with no
+  # cut in the drawn band uses the other. SWE-rebench's system prompt and tools
+  # alone are ~7.5K tokens, so its cuts are long and Hermes fills the short band.
+  cut_budgets: 0:6656:0.7,6656:14336:0.3
   strength_key: reasoning_effort
   strengths: low:0.25,medium:0.25,high:0.25,xhigh:0.25
+  resolved_only: false     # the teacher writes the turn, so failed runs are useful context
+  max_per_task: 2          # cap repeated runs of the same task per pass
   decontaminate: princeton-nlp/SWE-bench||test|problem_statement
 
 train:
@@ -63,7 +75,7 @@ train:
   grad_accum: 8
   lr: 2.0e-5
   min_lr_ratio: 0.1
-  warmup_steps: 50
+  warmup_tokens: 6.5e6     # schedules count tokens, so they hold for any batch size
   weight_decay: 0.0
   betas: [0.9, 0.95]
   max_grad_norm: 1.0
@@ -78,14 +90,19 @@ loss:
   hidden_weight: 0.0
   hidden_layers: []
   chunk_size: 512
+  chunked_head: true       # LM head applied per loss chunk; full logits are never built
+  # Optional loss on the attention of the 13 global (NoPE) layers, which carry
+  # all context past the 2K window: cosine of normalised q, k and gated output.
+  attn_weight: 0.0
+  attn_layers: global      # "global", "local" or a list of layer indices
 
 eval:
-  every: 200
+  every_tokens: 2.6e7
   batches: 16              # per rank, seq_len tokens each (cached once per run)
 
 save:
   root: /runs
-  every: 1000
+  every_tokens: 1.3e8
 
 hardware:
   gpu: H100
