@@ -15,7 +15,7 @@ From the repository root, with Apptainer 1.2 or later:
 apptainer build generate.sif apptainer/generate.def
 ```
 
-The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Two build options change these: `--build-arg CUDA_ARCH=89` for other cards, and `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release.
+The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Three build options change these: `--build-arg CUDA_ARCH=89` for other cards, `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release, and `--build-arg JOBS=8` to compile with fewer parallel jobs when the build machine is short of memory.
 
 ## Run one shard per machine
 
@@ -36,7 +36,7 @@ Anything after the image name goes to `scripts/generate_selfdata.py`. For exampl
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SHARD`, `NUM_SHARDS` | `RANK`, `WORLD_SIZE` | this machine's shard and the number of shards |
+| `SHARD`, `NUM_SHARDS` | `RANK`, `WORLD_SIZE` | this machine's shard and the number of shards (or `--shard` and `--num-shards` after the image name) |
 | `OUT_DIR` | required | where `selfgen-NN.jsonl` is written |
 | `CACHE_DIR` | `~/.cache/ternary-glimmer` | local disk: model, Hugging Face cache, server logs |
 | `SHARED_DIR` | unset | shared storage: the model is downloaded there once, then copied to `CACHE_DIR` |
@@ -44,8 +44,24 @@ Anything after the image name goes to `scripts/generate_selfdata.py`. For exampl
 | `PARALLEL` | 64 | sequences generated at once |
 | `CTX_TOTAL` | 196608 | KV cache tokens shared by all sequences |
 | `SLOT_CTX` | 32768 | longest sequence (prompt plus answer) |
-| `SPLIT_MODE` | `layer` | how the model is split over the cards: `layer` (the cards take turns), `row` or `tensor` (both work on every layer; `tensor` is experimental in llama.cpp) |
+| `SPLIT_MODE` | `layer` | how the model is split over the cards: `layer` (the cards take turns) or `tensor` (both work on every layer; experimental in llama.cpp). `row` does not work with this model |
 | `LLAMA_ARGS` | empty | extra `llama-server` flags |
+
+## On Krater
+
+Submit one job per shard, each with both GPUs of a machine, and give the shard in the command:
+
+```bash
+/opt/tg/scripts/gen_node.sh --shard 3 --num-shards 15 --config /opt/tg/configs/pilot.yaml
+```
+
+Krater runs the command, not the image's run script, so the config path is the full one inside the image. In a Krater job (`KRATER_CHECKPOINT_DIR` is set) the launcher needs no other settings:
+
+- The shard is written on the machine's own disk. Every `SYNC_MINUTES` (5 by default), and when Krater stops the job, the rows added since the last save go to `KRATER_CHECKPOINT_DIR` as a new file, `selfgen-03.jsonl.piece-00000`, `-00001` and so on. A piece holds whole rows only and never changes again, so Krater's uploads every 10 minutes send only what is new instead of the whole shard each time.
+- A job that Krater moves to another machine gets its pieces back, rebuilds the shard from them and continues where the last saved piece ends. Rows written after the last save are generated again.
+- When the run ends normally, the whole file goes to `KRATER_OUTPUT_DIR`, and Krater uploads it. Nothing has to be collected from the machines. That happens when the shard reaches its target, and also when `--max-hours` ends the run: Krater then counts the job as finished and does not resume it, so the partial shard is that job's result.
+- A new job for the same shard starts from zero, because each job has its own checkpoints. Keep only one job's output per shard: a timing run's shard repeats the first rows of the real one.
+- The model and the Hugging Face cache go in `KRATER_SHARED_DIR` when the machine keeps a shared folder for the project, so each machine downloads the model once. That needs about 35 GB of shared space. Without it, every job downloads the 30 GB model again and keeps it on its own disk, so ask for about 40 GB of disk per job.
 
 ## Downloading the model once
 
@@ -79,7 +95,7 @@ Every minute it prints a line like this one:
 shard 0: 1.2M / 3.0M tokens | 1,150 generated + 310 prompt tok/s over the last 5 min, 1,090 + 300 since start | 26 min left
 ```
 
-The generated tokens per second is the number to multiply by the machine count. At the time limit the run stops taking new prompts and finishes the answers already in progress, which can take a few minutes. Whatever it wrote stays in the shard, and the next run of the same shard continues from there. Trying `PARALLEL=64` and `PARALLEL=128`, and `SPLIT_MODE=row` and `SPLIT_MODE=tensor`, shows which is fastest with the real, long prompts and answers. With `layer` the two cards take turns, so the other modes may be faster, depending on how the cards are connected.
+The generated tokens per second is the number to multiply by the machine count. At the time limit the run stops taking new prompts and finishes the answers already in progress, which can take a few minutes. Whatever it wrote stays in the shard, and the next run of the same shard continues from there. On a machine with two RTX 3090s, the defaults (`SPLIT_MODE=layer`, `PARALLEL=64`) gave about 530 generated tokens per second. `PARALLEL=128` was no faster, and `SPLIT_MODE=row` does not work with this model.
 
 `PARALLEL` and `CTX_TOTAL` trade speed against memory. `llama-server` pauses and later recomputes a sequence when the shared KV cache is full, so more parallel sequences than the cache can hold costs time, not correctness. If the server fails to start, the launcher prints the end of its log. That usually means `CTX_TOTAL` is too large for the free memory.
 

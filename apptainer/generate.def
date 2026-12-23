@@ -15,6 +15,7 @@ Stage: build
 %arguments
     LLAMA_CPP=b13548
     CUDA_ARCH=86
+    JOBS=0
 
 %post
     set -eu
@@ -26,7 +27,9 @@ Stage: build
     cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
         -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES={{ CUDA_ARCH }} \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
-    cmake --build build --target llama-server -j "$(nproc)"
+    jobs={{ JOBS }}  # 0: one per core; fewer when memory is short
+    [ "$jobs" -gt 0 ] || jobs="$(nproc)"
+    cmake --build build --target llama-server -j "$jobs"
     git rev-parse HEAD > build/bin/LLAMA_CPP_COMMIT
 
 Bootstrap: docker
@@ -41,6 +44,7 @@ Stage: final
     apptainer/requirements.txt /opt/tg/requirements.txt
     scripts/generate_selfdata.py /opt/tg/scripts/generate_selfdata.py
     scripts/gen_node.sh /opt/tg/scripts/gen_node.sh
+    scripts/krater_sync.py /opt/tg/scripts/krater_sync.py
     tg/__init__.py /opt/tg/tg/__init__.py
     tg/utils.py /opt/tg/tg/utils.py
     configs /opt/tg/configs
@@ -69,6 +73,7 @@ Stage: final
     # llama-server itself needs the host driver (--nv), so only the Python side is checked here
     test -x /opt/llama/llama-server
     /opt/venv/bin/python -c "import transformers, datasets, yaml; print('python ok')"
+    /opt/venv/bin/python /opt/tg/scripts/krater_sync.py 2>/dev/null || test $? -eq 2
 
 %help
     Generates distillation data for Ternary Glimmer with the Q8_0 teacher on one machine.
