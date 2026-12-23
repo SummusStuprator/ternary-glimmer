@@ -146,8 +146,15 @@ def _source_weight(src: dict, holdout: bool) -> float:
 
 def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: int,
                    rank: int = 0, world: int = 1, seed: int = 0, holdout: bool = False,
-                   max_batches: int | None = None) -> Iterator[torch.Tensor]:
-    """Yield LongTensor[batch_size, seq_len]. Documents are concatenated with EOS."""
+                   max_batches: int | None = None, positions: bool = False) -> Iterator:
+    """Yield LongTensor[batch_size, seq_len]. Documents are concatenated with EOS.
+
+    A document of seq_len tokens or more is cut into whole rows from its end,
+    so its last tokens (the teacher's turn in an agent run) keep as much of
+    the run before them as fits; only the leftover start is packed with others.
+    With positions=True, yield (ids, position_ids) instead. Position ids
+    restart at 0 for every document, which makes transformers mask attention
+    between packed documents, as at inference."""
     if holdout:
         srcs = [s for s in sources if (s.get("eval_only") or s.get("holdout_mod")) and _source_weight(s, True) > 0]
     else:
@@ -158,21 +165,27 @@ def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: 
     weights = [_source_weight(s, holdout) for s in srcs]
     rng = random.Random(seed + 17 * rank)
     buf: list[int] = []
-    rows: list[list[int]] = []
+    pos: list[int] = []
+    rows: list[tuple[list[int], list[int]]] = []
     made = 0
     while iters:
         i = rng.choices(range(len(iters)), weights=weights)[0]
         try:
-            buf.extend(next(iters[i]))
+            doc = next(iters[i])
         except StopIteration:
             del iters[i], weights[i]
             continue
+        head = len(doc) % seq_len
+        rows += [(doc[j:j + seq_len], list(range(seq_len))) for j in range(head, len(doc), seq_len)]
+        buf.extend(doc[:head])
+        pos.extend(range(head))
         while len(buf) >= seq_len:
-            rows.append(buf[:seq_len])
-            buf = buf[seq_len:]
-            if len(rows) == batch_size:
-                yield torch.tensor(rows, dtype=torch.long)
-                rows = []
-                made += 1
-                if max_batches is not None and made >= max_batches:
-                    return
+            rows.append((buf[:seq_len], pos[:seq_len]))
+            buf, pos = buf[seq_len:], pos[seq_len:]
+        while len(rows) >= batch_size:
+            batch, rows = rows[:batch_size], rows[batch_size:]
+            ids = torch.tensor([r[0] for r in batch], dtype=torch.long)
+            yield (ids, torch.tensor([r[1] for r in batch], dtype=torch.long)) if positions else ids
+            made += 1
+            if max_batches is not None and made >= max_batches:
+                return

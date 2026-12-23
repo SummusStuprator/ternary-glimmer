@@ -140,7 +140,7 @@ runs of one task share an id and stay on one side of the held-out split.
 
 Some public Muse samples, e.g. [DaoCloud's OPB-100K](https://huggingface.co/datasets/DaoCloud/Muse-Glimmer-OPB-100K), are taken from Muse Glimmer 1.0. Since the chat template, system prompt and reasoning controls of 1.0 differ from 1.5, they are not included.
 
-Stable hashes reserve a small portion of each source for evaluation. Samples that share an id (and thus the same prompt) stay on the same side. The WikiText-103 test set is used for evaluation only. There is no cross-source deduplication, so related prompts can still appear in both splits. Training distills all positions, including prompt tokens. External datasets remain subject to their own licenses/terms.
+Stable hashes reserve a small portion of each source for evaluation. Samples that share an id (and thus the same prompt) stay on the same side. The WikiText-103 test set is used for evaluation only. There is no cross-source deduplication, so related prompts can still appear in both splits. Training distills all positions, including prompt tokens. Documents are packed into rows with attention masked at document boundaries, as at inference. A document longer than a row is cut from its end, so the teacher's turn at the end of an agent run keeps as much of the run before it as fits. External datasets remain subject to their own licenses/terms.
 
 ## Release
 

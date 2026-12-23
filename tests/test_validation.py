@@ -10,7 +10,7 @@ import transformers
 from scripts.kld_gate import parse_metrics, reference_path
 from tg import train
 from tg.data import _rows, _token_docs
-from tg.model import find_decoder_layers
+from tg.model import attention_kind, find_decoder_layers
 from tg.quant import TernaryLinear
 from tg.rotate import rotate_vo
 from tg.utils import Dist, load_config
@@ -215,3 +215,44 @@ def test_modal_override_split():
     ]
     assert split("strengths=low:0.5,high:0.5,tokens=3e7") == ["strengths=low:0.5,high:0.5", "tokens=3e7"]
     assert split("prompts=a||train,b||train,tokens=1e6") == ["prompts=a||train,b||train", "tokens=1e6"]
+
+
+def _tiny_muse(seed=11):
+    torch.manual_seed(seed)
+    cfg = transformers.MuseGlimmerConfig(
+        text_config={"vocab_size": 256, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+                     "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 16,
+                     "layer_types": ["sliding_attention", "full_attention"],
+                     "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0},
+        vision_config={"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2},
+        out_hidden_size=128, projector_hidden_size=64,
+    )
+    return transformers.MuseGlimmerForConditionalGeneration(cfg).eval()
+
+
+@torch.no_grad()
+def test_packed_documents_do_not_see_each_other():
+    model = _tiny_muse()
+    a, b = torch.randint(3, 256, (1, 7)), torch.randint(3, 256, (1, 9))
+    ids = torch.cat([a, b], 1)
+    pos = torch.cat([torch.arange(7), torch.arange(9)]).unsqueeze(0)
+    alone = train._forward(model, b, None).logits
+    packed = train._forward(model, ids, None, pos).logits[:, 7:]
+    assert torch.allclose(packed, alone, atol=1e-5), "attention must stop at the document boundary"
+    leaked = train._forward(model, ids, None).logits[:, 7:]
+    assert not torch.allclose(leaked, alone, atol=1e-3), "without positions the second document sees the first"
+
+
+def test_excluded_linears_train_in_full_precision(tmp_path):
+    model = _tiny_muse()
+    name, layers = find_decoder_layers(model)
+    assert [attention_kind(x) for x in layers] == ["local", "global"]
+    model.save_pretrained(tmp_path / "teacher")
+    train.main(["--config", str(CONFIGS / "smoke.yaml"), "--override", f"model.teacher={tmp_path / 'teacher'}",
+                "--override", f"save.root={tmp_path}", "--override", "train.tokens=256",
+                "--override", "quant.rotate_vo=false",
+                "--override", "quant.exclude=[global.self_attn.k_proj,0.mlp.down_proj]"])
+    index = json.loads((tmp_path / "smoke/final/trained_index.json").read_text())
+    kept = {f"{name}.1.self_attn.k_proj.weight", f"{name}.0.mlp.down_proj.weight"}
+    assert len(index["ternary"]) == 14 and not kept & set(index["ternary"])
+    assert kept <= set(index["weight_map"]), "excluded linears are saved because they train"

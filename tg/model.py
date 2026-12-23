@@ -115,6 +115,46 @@ def _cast_frozen_units_bf16(model: nn.Module, units: set[nn.Module]) -> None:
                 p.data = p.data.to(torch.bfloat16)
 
 
+def attention_kind(layer: nn.Module) -> str | None:
+    """Return "local" for sliding-window attention, "global" for full attention."""
+    attn = getattr(layer, "self_attn", None)
+    if attn is None:
+        return None
+    local = getattr(attn, "is_local_attention", None)
+    if local is None:
+        if not hasattr(attn, "sliding_window"):
+            return None
+        local = attn.sliding_window is not None
+    return "local" if local else "global"
+
+
+def set_trainable(model: nn.Module, layers: nn.ModuleList, *, train_norms: bool,
+                  train_excluded: bool) -> list[str]:
+    """Freeze everything, then unfreeze the student's decoder weights.
+
+    Ternary linears always train. Decoder linears left out of the conversion
+    train in full precision if train_excluded is set, so they can adapt to
+    the ternary layers around them. Returns those linears' names."""
+    for p in model.parameters():
+        p.requires_grad_(False)
+    kept = []
+    for name, mod in layers.named_modules():
+        if isinstance(mod, TernaryLinear):
+            trainable = True
+        elif type(mod) is nn.Linear:
+            kept.append(name)
+            trainable = train_excluded
+        else:
+            continue
+        for p in mod.parameters(recurse=False):
+            p.requires_grad_(trainable)
+    if train_norms:
+        for name, p in layers.named_parameters():
+            if "norm" in name:
+                p.requires_grad_(True)
+    return kept
+
+
 def build(path: str, cfg: dict, dist: Dist, *, student: bool) -> tuple[nn.Module, list[str]]:
     """On CUDA, rank 0 reads weights and FSDP fills the other ranks.
     CPU smoke runs load the same checkpoint locally on each rank."""
@@ -149,22 +189,19 @@ def build(path: str, cfg: dict, dist: Dist, *, student: bool) -> tuple[nn.Module
         kw = {"mode": get(cfg, "quant.mode", "absmean"), "act_bits": get(cfg, "quant.act_bits"),
               "sub_norm": bool(get(cfg, "quant.sub_norm", False))}
         for i, layer in enumerate(layers):
+            kind = attention_kind(layer)
             names = convert_linears(layer, include=get(cfg, "quant.include"),
-                                    exclude=tuple(get(cfg, "quant.exclude", []) or []), **kw)
+                                    exclude=tuple(get(cfg, "quant.exclude", []) or []),
+                                    prefixes=(f"{i}.",) + ((f"{kind}.",) if kind else ()), **kw)
             if rotate and not {"v_proj", "o_proj"}.issubset(x.split(".")[-1] for x in names):
                 raise ValueError("both rotated projections must be included for export")
             converted += [f"{i}.{x}" for x in names]
         if not converted:
             raise ValueError("no decoder linears selected for ternary conversion")
-        for p in model.parameters():
-            p.requires_grad_(False)
-        train_norms = bool(get(cfg, "train.train_norms", True))
-        for name, p in layers.named_parameters():
-            leaf = name.rsplit(".", 1)[0]
-            mod = layers.get_submodule(leaf)
-            if isinstance(mod, TernaryLinear) or (train_norms and "norm" in name):
-                p.requires_grad_(True)
-        log(f"converted {len(converted)} linears to ternary ({kw['mode']})", rank=dist.rank)
+        kept = set_trainable(model, layers, train_norms=bool(get(cfg, "train.train_norms", True)),
+                             train_excluded=bool(get(cfg, "quant.train_excluded", True)))
+        log(f"converted {len(converted)} linears to ternary ({kw['mode']})"
+            + (f"; {len(kept)} stay full precision" if kept else ""), rank=dist.rank)
     else:
         model.eval()
         for p in model.parameters():

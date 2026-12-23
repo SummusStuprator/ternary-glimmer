@@ -57,11 +57,12 @@ def load_tokenizer(cfg: dict):
                                          trust_remote_code=bool(get(cfg, "model.trust_remote_code", False)))
 
 
-def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[torch.Tensor]:
+def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[tuple[torch.Tensor, torch.Tensor]]:
     count = int(get(cfg, "eval.batches", 16))
     batches = list(packed_batches(get(cfg, "data.sources"), tok, seq_len=int(get(cfg, "train.seq_len")),
                                   batch_size=1, rank=dist.rank, world=dist.world,
-                                  seed=int(get(cfg, "seed", 0)), holdout=True, max_batches=count))
+                                  seed=int(get(cfg, "seed", 0)), holdout=True, max_batches=count,
+                                  positions=True))
     # FSDP forward passes are collective. Every rank must have the full set.
     ready = torch.tensor(int(len(batches) == count), device=dist.device)
     if dist.sum(ready).item() != dist.world:
@@ -70,17 +71,19 @@ def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[torch.Tensor]:
 
 
 @torch.no_grad()
-def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list[torch.Tensor] | None = None) -> dict:
+def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list | None = None) -> dict:
     sums = torch.zeros(5, dtype=torch.float64, device=dist.device)
     if batches is None:
         batches = load_eval_batches(cfg, tok, dist)
     loss_chunk = int(get(cfg, "loss.chunk_size", 512))
     was_training = student.training
     student.eval()
-    for ids in batches:
+    for batch in batches:
+        ids, pos = batch if isinstance(batch, (tuple, list)) else (batch, None)
         ids = ids.to(dist.device)
-        st = losses.agreement_stats(student(input_ids=ids).logits, teacher(input_ids=ids).logits, ids,
-                                    chunk=loss_chunk)
+        pos = None if pos is None else pos.to(dist.device)
+        st = losses.agreement_stats(_forward(student, ids, None, pos).logits,
+                                    _forward(teacher, ids, None, pos).logits, ids, chunk=loss_chunk)
         sums += torch.tensor([st["kl"], st["top1"], st["nll_s"], st["nll_t"], st["n"]],
                              dtype=torch.float64, device=dist.device)
     dist.sum(sums)
@@ -93,13 +96,16 @@ def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list[torch.Tens
             "tokens": int(n)}
 
 
-def _forward(model, ids: torch.Tensor, hid_layers: list[int] | None):
+def _forward(model, ids: torch.Tensor, hid_layers: list[int] | None, pos: torch.Tensor | None = None):
+    # Restarting position ids make transformers mask attention between packed
+    # documents, but only when no KV cache is built.
+    kw = {} if pos is None else {"position_ids": pos, "use_cache": False}
     if not hid_layers:
-        return model(input_ids=ids)
+        return model(input_ids=ids, **kw)
     try:
-        return model(input_ids=ids, output_hidden_states=hid_layers)
+        return model(input_ids=ids, output_hidden_states=hid_layers, **kw)
     except TypeError:
-        return model(input_ids=ids, output_hidden_states=True)
+        return model(input_ids=ids, output_hidden_states=True, **kw)
 
 
 def gate(result: dict, cfg: dict) -> bool | None:
@@ -388,7 +394,8 @@ def main(argv=None):
                 json.dump(res, f, indent=2)
 
     data = packed_batches(get(cfg, "data.sources"), tok, seq_len=seq_len, batch_size=micro,
-                          rank=dist.rank, world=dist.world, seed=int(get(cfg, "seed", 0)) + step)
+                          rank=dist.rank, world=dist.world, seed=int(get(cfg, "seed", 0)) + step,
+                          positions=True)
     t_log, last_log = time.monotonic(), step
     hours = gpu_hours()
     student.train()
@@ -399,13 +406,13 @@ def main(argv=None):
             g["lr"] = last_lr
         acc = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "hid": 0.0}
         for _ in range(accum):
-            ids = next(data).to(dist.device)
+            ids, pos = (x.to(dist.device) for x in next(data))
             with torch.no_grad():
-                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None)
+                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None, pos)
                 t_logits = t_out.logits
                 t_hid = {i: t_out.hidden_states[i].detach() for i in hid_layers} if w_hid else None
                 del t_out
-            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None)
+            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None, pos)
             kl = losses.kd_kl(s_out.logits, t_logits, temperature, chunk=loss_chunk)
             loss = w_kl * kl
             acc["kl"] += kl.item() / accum

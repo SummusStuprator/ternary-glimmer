@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from tg.quant import TernaryLinear, convert_linears, quant_disabled
+from tg.quant import TernaryLinear, convert_linears, name_matches, quant_disabled
 
 
 def _tq2_0_roundtrip(row: torch.Tensor) -> torch.Tensor:
@@ -57,3 +57,22 @@ def test_convert_and_disable():
     with quant_disabled(net):
         assert torch.allclose(net(x), ref, atol=1e-6)
     assert not torch.allclose(net(x), ref, atol=1e-3)
+
+
+def test_exclude_patterns_match_whole_components():
+    assert name_matches("3.self_attn.k_proj", "self_attn.k_proj")
+    assert name_matches("3.self_attn.k_proj", "3.self_attn.k_proj")
+    assert not name_matches("13.self_attn.k_proj", "3.self_attn.k_proj")
+    assert name_matches("global.self_attn.k_proj", "global.self_attn.*_proj")
+    assert not name_matches("3.self_attn.k_proj", "attn.k_proj")
+
+    layers = nn.ModuleList(nn.ModuleDict({"self_attn": nn.ModuleDict({"k_proj": nn.Linear(4, 4),
+                                                                       "q_proj": nn.Linear(4, 4)})})
+                           for _ in range(14))
+    kinds = ["global" if i % 4 == 3 else "local" for i in range(14)]
+    kept = []
+    for i, layer in enumerate(layers):
+        convert_linears(layer, exclude=("3.self_attn.q_proj", "global.self_attn.k_proj"),
+                        prefixes=(f"{i}.", f"{kinds[i]}."))
+        kept += [f"{i}.{n}" for n, m in layer.named_modules() if type(m) is nn.Linear]
+    assert kept == ["3.self_attn.k_proj", "3.self_attn.q_proj", "7.self_attn.k_proj", "11.self_attn.k_proj"]

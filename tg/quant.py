@@ -18,6 +18,7 @@ weights bit for bit (scripts/to_gguf.py checks it).
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 
 import torch
 import torch.nn.functional as F
@@ -143,10 +144,22 @@ def quant_disabled(model: nn.Module):
             m.quant_enabled = o
 
 
-def convert_linears(root: nn.Module, *, include=None, exclude=(), **kw) -> list[str]:
+def name_matches(name: str, pattern: str) -> bool:
+    """True if the dotted `pattern` matches a run of whole components of `name`.
+
+    Components may use shell wildcards. "self_attn.k_proj" matches it in every
+    layer, "3.self_attn.k_proj" only in layer 3 (never 13 or 23)."""
+    parts, want = name.split("."), pattern.split(".")
+    return any(all(fnmatch.fnmatchcase(p, w) for p, w in zip(parts[i:i + len(want)], want))
+               for i in range(len(parts) - len(want) + 1))
+
+
+def convert_linears(root: nn.Module, *, include=None, exclude=(), prefixes=("",), **kw) -> list[str]:
     """Replace nn.Linear children of `root` with TernaryLinear in place.
 
     include: optional list of leaf names (e.g. ["q_proj", "down_proj"]).
+    exclude: dotted patterns (see name_matches), checked against each name
+    with every one of `prefixes` in front, e.g. ("3.", "global.") for a layer.
     Returns the dotted names of the converted modules, relative to `root`."""
     converted = []
     for name, module in list(root.named_modules()):
@@ -156,7 +169,7 @@ def convert_linears(root: nn.Module, *, include=None, exclude=(), **kw) -> list[
             full = f"{name}.{child_name}" if name else child_name
             if include and child_name not in include:
                 continue
-            if any(x in full for x in exclude):
+            if any(name_matches(p + full, x) for p in prefixes for x in exclude):
                 continue
             setattr(module, child_name, TernaryLinear.from_linear(child, **kw))
             converted.append(full)

@@ -15,7 +15,12 @@ quant:
   preflight: true          # abort if rotation alone changes outputs
   preflight_kl_max: 0.005
   include: null            # null = every nn.Linear inside the decoder layers
+  # Dotted patterns for decoder linears to keep in full precision, matched on whole
+  # name parts with shell wildcards: "self_attn.k_proj" (every layer), "3.self_attn.k_proj"
+  # (layer 3 only) or "global.self_attn.k_proj" (full-attention layers; "local" for sliding).
+  # The GGUF conversion does not support such files yet.
   exclude: []
+  train_excluded: true     # linears left out by include or exclude keep training in full precision
 
 data:
   # Sampling weights are per document. Actual token shares vary by length.
