@@ -46,6 +46,8 @@ done
 set -- ${args[@]+"${args[@]}"}
 : "${SHARD:?set SHARD (or RANK, or --shard) to the shard index of this machine}"
 : "${NUM_SHARDS:?set NUM_SHARDS (or WORLD_SIZE, or --num-shards) to the number of shards}"
+case "$SHARD$NUM_SHARDS" in *[!0-9]*) echo "SHARD and NUM_SHARDS must be whole numbers" >&2; exit 2 ;; esac
+SHARD=$((10#$SHARD)) NUM_SHARDS=$((10#$NUM_SHARDS))  # "08" is eight, not a bad octal number
 KRATER="${KRATER_CHECKPOINT_DIR:+1}"
 if [ -n "$KRATER" ]; then
     : "${KRATER_OUTPUT_DIR:?KRATER_CHECKPOINT_DIR is set but KRATER_OUTPUT_DIR is not}"

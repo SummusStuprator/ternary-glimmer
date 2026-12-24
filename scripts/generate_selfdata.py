@@ -1048,15 +1048,17 @@ def split_answer(text: str):
     `to=...<|message|>` recipient blocks; those tokens are re-rendered by
     the template itself when the turn moves into the history, so only the
     plain content and the parsed tool calls survive."""
-    text = text.replace("<|start|>assistant", "").strip()
+    # a raw answer keeps the stop token it ended on: <|eot|>, or <|end_of_text|> (the
+    # tokenizer's eos, a stop token too); either ends the turn
+    text = re.sub(r"(?:\s*<\|(?:eot|end_of_text)\|>)+\s*$", "", text.replace("<|start|>assistant", "")).strip()
     if not text:
         return None
     reasoning = None
-    m = re.search(r"to=self<\|message\|>(.*?)(?:<\|eom\|>|$)", text, re.DOTALL)
+    m = re.search(r"to=self<\|message\|>(.*?)(?:<\|eom\|>|<\|end_of_text\|>|$)", text, re.DOTALL)
     if m:
         reasoning = m.group(1).strip()
         text = text[m.end():].strip()
-    blocks = list(re.finditer(r"to=([^\r\n<|]*?)<\|message\|>(.*?)(?:<\|eom\|>|<\|eot\|>|$)",
+    blocks = list(re.finditer(r"to=([^\r\n<|]*?)<\|message\|>(.*?)(?:<\|eom\|>|<\|eot\|>|<\|end_of_text\|>|$)",
                               text, re.DOTALL))
     if not blocks:
         if "<|" in text:
@@ -1280,6 +1282,7 @@ SELF_LANGS = (
     ("Hungarian", 1),
 )
 SELF_REQUEST_MAX = 1024  # low-effort reasoning plus the message; real ones end within a few hundred
+DOCTASK_LIST_MAX = 2048  # low-effort reasoning over a long document plus a JSON list of 3-5 tasks
 QUOTES = {'"': '"', "\u201c": "\u201d", "\u201e": "\u201c", "\u00ab": "\u00bb", "\u300c": "\u300d"}
 
 
@@ -1362,8 +1365,9 @@ def lang_name(code) -> str:
 
 def persona_flow(job, ctx, date, effort, sample_no):
     """persona: stage 1 has the teacher write the request the persona would
-    send (low effort, 400 tokens); stage 2 answers it as a fresh conversation.
-    The persona instruction is not part of the final row."""
+    send (low effort, room for its reasoning; a request cut off is dropped);
+    stage 2 answers it as a fresh conversation. The persona instruction is not
+    part of the final row."""
     persona, lang = job.get("persona"), job.get("lang")
     topic = job.get("topic") or (job.get("meta") or {}).get("topic")
     prompt = (f"Write one realistic request that the following person would send to an AI "
@@ -1374,8 +1378,8 @@ def persona_flow(job, ctx, date, effort, sample_no):
     if ids is None or len(ids) > ctx.room():
         ctx.notes["jobs unrenderable"] += 1
         return None
-    tokens, _t, _f = yield Ask(ids=ids, max_new=400, seed=ctx.seed_of(job["id"], sample_no, 0))
-    request = history_answer(_t)["content"].strip()
+    tokens, _t, finish = yield Ask(ids=ids, max_new=SELF_REQUEST_MAX, seed=ctx.seed_of(job["id"], sample_no, 0))
+    request = history_answer(_t)["content"].strip() if tokens and finish != "length" else ""
     if not request or len(request) < 12 or "<|" in request:
         ctx.notes["persona requests rejected"] += 1
         return None
@@ -1418,8 +1422,10 @@ def doctask_flow(job, ctx, date, effort, sample_no):
     if ids is None or len(ids) > ctx.room():
         ctx.notes["jobs unrenderable"] += 1
         return None
-    tokens, _t, _f = yield Ask(ids=ids, max_new=1024, seed=ctx.seed_of(job["id"], sample_no, 0))
-    tasks = [r for r in (task_request(t) for t in parse_json_list(history_answer(_t)["content"]) or []) if r]
+    tokens, _t, finish = yield Ask(ids=ids, max_new=min(DOCTASK_LIST_MAX, ctx.args.max_model_len - len(ids)),
+                                   seed=ctx.seed_of(job["id"], sample_no, 0))
+    listed = parse_json_list(history_answer(_t)["content"]) if tokens and finish != "length" else None
+    tasks = [r for r in (task_request(t) for t in listed or []) if r]
     if len(tasks) < 3:
         ctx.notes["doctask task lists rejected"] += 1
         return None

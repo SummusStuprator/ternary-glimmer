@@ -358,6 +358,34 @@ def test_persona_flow_two_stages_and_clean_row(tmp_path):
     assert "Which tomato varieties grow in pots?" in bytes(row.ids).decode()
 
 
+def test_persona_and_doctask_requests_cut_off_are_dropped(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    asks = []
+
+    def cut(ask, sampling):  # stage 1 runs out of tokens in the middle of the request
+        asks.append(ask.max_new)
+        return list(b"to=user<|message|>Which tomato varieties grow in"), "length"
+    j = job("a", "p9", kind="persona", job_type="persona", persona="a gardener", lang="en")
+    assert generate.drive_job(j, 1, ctx, cut) is None
+    assert asks == [generate.SELF_REQUEST_MAX] and ctx.notes["persona requests rejected"] == 1
+    j = job("a", "d9", kind="science", job_type="doctask", doc="A short document. " * 20, lang="en")
+    asks.clear()
+    assert generate.drive_job(j, 1, ctx, cut) is None
+    assert asks[0] == min(generate.DOCTASK_LIST_MAX, ctx.args.max_model_len - 1) or asks[0] > 1024
+    assert ctx.notes["doctask task lists rejected"] == 1
+
+
+def test_answers_that_end_on_the_tokenizers_eos_parse_like_eot():
+    for end in ("<|eot|>", "<|end_of_text|>", "<|eot|><|end_of_text|>", ""):
+        assert generate.split_answer(f"to=self<|message|>think<|eom|>to=user<|message|>Hi there{end}") == \
+            ("think", "Hi there", None)
+        assert generate.split_answer(f"Plain answer{end}") == (None, "Plain answer", None)
+    # nothing but reasoning: no content, as with <|eom|> (the flows drop it)
+    assert generate.split_answer("to=self<|message|>think<|end_of_text|>") == ("think", "", None)
+    assert generate.history_answer("to=user<|message|>Done.<|end_of_text|>")["content"] == "Done."
+
+
 def test_doctask_flow_builds_a_task_conversation(tmp_path):
     tok = TemplateTokenizer()
     ctx = make_ctx(tok, tmp_path)
