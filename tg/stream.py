@@ -131,7 +131,7 @@ class Stack:
         if tc._attn_implementation == "varlen":
             register_varlen()
         self.config = tc
-        # a batch with more tokens than long_tokens runs layer by layer in pieces (layer_forward)
+        # a batch of long_tokens tokens or more runs layer by layer in pieces (layer_forward)
         self.long_tokens, self.mlp_chunk = int(long_tokens), int(mlp_chunk)
         with torch.device("meta"):
             self.layers = nn.ModuleList(M.MuseGlimmerTextDecoderLayer(tc, i) for i in range(tc.num_hidden_layers))
@@ -183,7 +183,7 @@ class Stack:
     def run(self, i: int, params: dict, x: torch.Tensor, ctx: dict) -> torch.Tensor:
         """Decoder layer i with the given weights."""
         kw = self.layer_kwargs(i, ctx)
-        if x.shape[0] * x.shape[1] > self.long_tokens:
+        if x.shape[0] * x.shape[1] >= self.long_tokens:
             return layer_forward(self.layers[i], x, kw, params=params, chunk=self.mlp_chunk)
         return torch.func.functional_call(self.layers[i], params, (x,), kw, strict=True)
 

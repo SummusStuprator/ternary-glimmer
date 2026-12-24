@@ -239,7 +239,7 @@ def test_held_out_rows_are_disjoint_and_evaluation_spreads_over_files_and_kinds(
     ev = e2eqp.eval_rows(cfg)
     assert len(ev) == 8 and {k for k, _ in ev} == {"agent", "chat", "code", "math"}
     assert [ids for _k, ids in ev] == [ids for _k, ids in e2eqp.eval_rows(cfg)]  # every rank picks the same
-    chunked = [ids for buf, _a, _ in e2eqp.chunks({"e2eqp": {**cfg["e2eqp"], "chunk_tokens": 100}}, 0, 1, 0)
+    chunked = [ids for buf, _a, _c, _long in e2eqp.chunks({"e2eqp": {**cfg["e2eqp"], "chunk_tokens": 100}}, 0, 1, 0)
                for ids in buf]
     assert chunked == train
     # stage A skips the held-out rows and reads only a few times the tokens it needs

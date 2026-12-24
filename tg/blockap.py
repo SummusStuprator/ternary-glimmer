@@ -429,7 +429,7 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teach
             target = t_on_s if target_mode == "symmetric" else alpha * target.float() + (1 - alpha) * t_on_s.float()
         x_in, kw = x_s.float() if dev.type != "cuda" else x_s, stack.layer_kwargs(i, ctx)
         with amp, torch.set_grad_enabled(grad):
-            if x_s.shape[0] * x_s.shape[1] > stack.long_tokens:  # long: attention and FFN pieces recomputed
+            if x_s.shape[0] * x_s.shape[1] >= stack.long_tokens:  # long: attention and FFN pieces recomputed
                 out = layer_forward(layer, x_in, kw, chunk=stack.mlp_chunk)
             else:
                 out = layer(x_in, **kw)

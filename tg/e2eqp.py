@@ -62,8 +62,12 @@ KV = ("self_attn.k_proj", "self_attn.v_proj")  # kept in full precision (quant.e
 class Student:
     """All student layers: frozen packed codes (GPU), trainable scales and norms."""
 
-    def __init__(self, stack: Stack, state_dir: str, device, *, codes_on_gpu: bool = True, train_kv: bool = False):
-        self.stack, self.device = stack, device
+    def __init__(self, stack: Stack, state_dir: str, device, *, codes_on_gpu: bool = True, train_kv: bool = False,
+                 host_tokens: int | None = None):
+        # a batch of more than host_tokens tokens (default: the stack's long_tokens or more) keeps
+        # each layer's input in pinned host memory; stage B passes its micro-batch size, so every
+        # long-text row does, whatever its length
+        self.stack, self.device, self.host_tokens = stack, device, host_tokens
         self.codes, self.frozen = [], []
         self.scales = torch.nn.ParameterList()
         self.norms = torch.nn.ParameterList()
@@ -140,7 +144,8 @@ class Student:
         x = self.stack.embed(ids)
         ctx = batch_context(self.stack, x, attn.to(self.device))
         # a long batch keeps each layer's input in pinned host memory instead of on the GPU
-        long = ids.numel() > self.stack.long_tokens
+        long = (ids.numel() > self.host_tokens if self.host_tokens is not None
+                else ids.numel() >= self.stack.long_tokens)
         for i in range(self.stack.n_layers):
             def run(h, i=i):
                 return self.stack.run(i, self.layer_params(i), h, ctx)
@@ -242,21 +247,55 @@ def eval_rows(cfg: dict) -> list[tuple[str, list[int]]]:
 
 
 def chunks(cfg: dict, rank: int, world: int, cursor: int):
-    """This rank's chunks of training sequences and their answer lengths, skipping the first
-    `cursor` rows (resume)."""
+    """This rank's chunks of training sequences: (sequences, answer lengths, resume cursor, long).
+
+    Every rank reads every row from `cursor` on and makes the same decisions, so the ranks stay
+    in step. Rows of up to a micro-batch are dealt out in order, each to the rank that holds the
+    fewest tokens, until every rank has about chunk_tokens. Longer rows (long text) form chunks of
+    their own with the same number on every rank, so the ranks run their long rows side by side:
+    none waits on the other or drops batches the teacher has already run. The cursor is the first
+    row not yet in a chunk (a resumed run may see a few rows of the other kind twice)."""
     size = int(get(cfg, "e2eqp.chunk_tokens", 262144))
-    buf, answers, have, k = [], [], 0, 0
+    micro = int(get(cfg, "e2eqp.micro_tokens", 4096))
+    per_rank = max(1, size // int(get(cfg, "e2eqp.long_max_len", 32768)))
+    short, longs, short_tokens, k = [], [], 0, cursor - 1
+
+    def deal(items, by_tokens):
+        loads, buf, answers = [0] * world, [], []
+        for j, (_k, ids, answer) in enumerate(items):
+            r = min(range(world), key=lambda q: (loads[q], q)) if by_tokens else j % world
+            loads[r] += len(ids)
+            if r == rank:
+                buf.append(ids)
+                answers.append(answer)
+        return buf, answers
+
+    def first(items, default):
+        return min((k_ for k_, _ids, _a in items), default=default)
+
     for k, (_kind, ids, answer) in enumerate(rows(cfg, holdout=False)):
-        if k < cursor or k % world != rank:
+        if k < cursor:
             continue
-        buf.append(ids)
-        answers.append(answer)
-        have += len(ids)
-        if have >= size:
-            yield buf, answers, k + 1
-            buf, answers, have = [], [], 0
-    if buf:
-        yield buf, answers, k + 1
+        if len(ids) > micro:
+            longs.append((k, ids, answer))
+            if len(longs) >= world * per_rank:
+                buf, answers = deal(longs, False)
+                longs = []
+                yield buf, answers, first(short, k + 1), True
+        else:
+            short.append((k, ids, answer))
+            short_tokens += len(ids)
+            if short_tokens >= size * world:
+                buf, answers = deal(short, True)
+                short, short_tokens = [], 0
+                yield buf, answers, first(longs, k + 1), False
+    # what is left, where every rank gets some of it (long rows: the same number)
+    longs = longs[:len(longs) - len(longs) % world]
+    rest = [(items, is_long) for items, is_long in ((short, False), (longs, True)) if len(items) >= world]
+    for n, (items, is_long) in enumerate(rest):
+        buf, answers = deal(items, not is_long)
+        later = [r for items_, _ in rest[n + 1:] for r in items_]
+        yield buf, answers, first(later, k + 1), is_long
 
 
 def token_weights(mask: torch.Tensor, lengths: list[int], answers: list[int], answer_weight: float) -> torch.Tensor:
@@ -373,9 +412,9 @@ def evaluate_long(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict
     for ids in held[dist.rank::dist.world]:
         st = teacher_hidden(stack, [ids], dev, len(ids))
         x_ids, attn = pad(st, [0])
-        t_h, _ = st.gather(st.x_t, [0], dev)
         with torch.no_grad():
             s_h = student.forward(x_ids, attn, ckpt=False)
+            t_h, _ = st.gather(st.x_t, [0], dev)  # after the student's pass: 1.7 GB at 128K
             for k, (a, b) in enumerate(position_buckets(len(ids), edges)):
                 # the window [a, b] predicts tokens a+1 .. b
                 stats = losses.agreement_stats(s_h[:, a:b + 1], t_h[:, a:b + 1], x_ids[:, a:b + 1].to(dev),
@@ -407,7 +446,8 @@ def main(argv=None) -> int:
     stack = Stack(get(cfg, "paths.teacher"), dev, dtype=torch.float32 if get(cfg, "blockap.fp32", False)
                   else torch.bfloat16, **stack_options(cfg))
     student = Student(stack, state_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)),
-                      train_kv=bool(get(cfg, "e2eqp.train_kv", False)))
+                      train_kv=bool(get(cfg, "e2eqp.train_kv", False)),
+                      host_tokens=int(get(cfg, "e2eqp.micro_tokens", 4096)))
     lr = float(get(cfg, "e2eqp.lr", 1e-5))
     groups = [{"params": list(student.scales), "lr": lr},
               {"params": [*student.norms, student.final_norm], "lr": float(get(cfg, "e2eqp.lr_norms", lr))}]
@@ -441,7 +481,7 @@ def main(argv=None) -> int:
         # some rank has no rows left, or was told to stop: check before the long teacher pass
         if dist.min_int(0 if item is None or STOP["flag"] else 1) == 0:
             break
-        seqs, answers, next_cursor = item
+        seqs, answers, next_cursor, long_chunk = item
         st = teacher_hidden(stack, seqs, dev, micro)
         batches = length_batches(st.lengths, micro)
         n = dist.min_int(len(batches))
@@ -461,7 +501,9 @@ def main(argv=None) -> int:
             pending += 1
             local_tokens += int(mask.sum().item())
             local_weight += n_w
-            if pending < accum:  # every rank runs the same micro-batches, so they step together
+            # every rank runs the same micro-batches, so they step together; a long row (one per
+            # rank and micro-batch) is a step of its own
+            if pending < (1 if long_chunk else accum):
                 continue
             # summed over the ranks, so every rank sees the same count and stops at the same step
             step_tokens = int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())

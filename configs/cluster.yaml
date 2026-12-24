@@ -11,7 +11,7 @@ paths:
 
 stack:
   attention: auto                # varlen (FlashAttention-2, no masks, memory linear in length) on CUDA; sdpa elsewhere
-  long_tokens: 16384             # a batch with more tokens runs each layer in pieces (attention block, then FFN)
+  long_tokens: 16384             # a batch of this many tokens or more runs each layer in pieces (attention, then FFN)
   chunk_tokens: 8192             # tokens per piece; the pieces are recomputed in the backward pass
 
 quant:

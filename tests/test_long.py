@@ -157,6 +157,36 @@ def test_stage_b_rows_take_long_text_for_their_share_and_repeat_it(tmp_path):
     assert len(list(e2eqp.rows(cfg, holdout=False))) == 200
 
 
+def test_stage_b_chunks_pair_long_rows_across_ranks_and_balance_the_rest(tmp_path):
+    write_rows(tmp_path / "rows-00.jsonl", n=300)
+    write_long(tmp_path / "long-00.jsonl", n=7, length=300, holdout={0})
+    cfg = {"e2eqp": {"data": str(tmp_path / "rows-*.jsonl"), "max_len": 64, "micro_tokens": 64,
+                     "holdout_every": 0, "long_data": str(tmp_path / "long-*.jsonl"), "long_share": 0.25,
+                     "long_max_len": 120, "chunk_tokens": 500}}
+    every = list(e2eqp.rows(cfg, holdout=False))
+    ranks = [list(e2eqp.chunks(cfg, r, 2, 0)) for r in range(2)]
+    assert len(ranks[0]) == len(ranks[1]) > 3
+    assert any(c[3] for c in ranks[0]) and not all(c[3] for c in ranks[0])
+    seen = []
+    for a, b in zip(*ranks, strict=True):
+        assert a[2] == b[2] and a[3] == b[3]  # same cursor and kind of chunk on both ranks
+        if a[3]:  # long rows only, as many on each rank
+            assert 0 < len(a[0]) == len(b[0]) <= 500 // 120 and all(len(x) == 120 for x in a[0] + b[0])
+        else:  # short rows only, the ranks within one row of each other in tokens
+            assert all(len(x) <= 64 for x in a[0] + b[0])
+            assert abs(sum(map(len, a[0])) - sum(map(len, b[0]))) <= 64
+        seen += a[0] + b[0]
+    import collections
+    rows_once, got = collections.Counter(tuple(ids) for _k, ids, _a in every), collections.Counter(map(tuple, seen))
+    assert not got - rows_once and sum((rows_once - got).values()) <= 1  # each row once, but one unpaired
+    # resumed at a chunk's cursor: nothing after that row is lost
+    mid = ranks[0][2][2]
+    resumed = [x for c in e2eqp.chunks(cfg, 0, 2, mid) for x in c[0]] + \
+        [x for c in e2eqp.chunks(cfg, 1, 2, mid) for x in c[0]]
+    later = [tuple(ids) for k, (_kind, ids, _a) in enumerate(every) if k >= mid]
+    assert len(set(later) - {tuple(x) for x in resumed}) <= 2 * (500 // 120)
+
+
 def test_position_buckets():
     assert e2eqp.position_buckets(100_000, [4096, 32768, 131072]) == [(0, 4096), (4096, 32768), (32768, 100_000)]
     assert e2eqp.position_buckets(1000, [4096]) == [(0, 1000)]
@@ -210,6 +240,29 @@ def test_student_gradients_match_on_the_long_path(tiny, tmp_path):
         grads.append([p.grad.clone() for p in student.params()])
     for a, b in zip(*grads, strict=True):
         close(a, b, rel=4e-3)  # the scales act through bf16 dequantised weights
+
+
+def test_long_paths_start_at_long_tokens_and_past_the_micro_batch(tiny, tmp_path, monkeypatch):
+    """A batch of exactly long_tokens runs in pieces; in stage B every row longer than a
+    micro-batch keeps its layer inputs in host memory, whatever long_tokens is."""
+    from tg import stream
+    write_rows(tmp_path / "rows-00.jsonl")
+    assert blockap.main(["--config", cluster_cfg(tmp_path, tiny, epochs=1), "--layers", "8"]) == 0
+    stack = Stack(tiny, "cpu", dtype=torch.float32)
+    pieces, hosts = [], []
+    real_lf, real_hc = stream.layer_forward, e2eqp.host_checkpoint
+    monkeypatch.setattr(stream, "layer_forward", lambda *a, **k: pieces.append(1) or real_lf(*a, **k))
+    monkeypatch.setattr(e2eqp, "host_checkpoint", lambda *a, **k: hosts.append(1) or real_hc(*a, **k))
+    student = e2eqp.Student(stack, str(tmp_path / "state"), torch.device("cpu"), host_tokens=40)
+    stack.long_tokens = 48
+    ids = torch.randint(3, 256, (1, 48))
+    student.forward(ids, torch.ones_like(ids)).sum().backward()
+    assert len(pieces) >= stack.n_layers and len(hosts) == stack.n_layers  # 48 >= 48, and 48 > 40
+    pieces.clear(), hosts.clear()
+    stack.long_tokens = 49
+    ids = torch.randint(3, 256, (1, 40))
+    student.forward(ids, torch.ones_like(ids)).sum().backward()
+    assert not pieces and not hosts  # a micro-batch's worth: activation checkpoints on the GPU
 
 
 def test_token_weights_mark_the_positions_that_predict_the_answer():
