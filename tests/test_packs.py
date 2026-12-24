@@ -291,6 +291,11 @@ def test_fineweb2_instruction_templates_and_lang():
 def test_magicoder_reference():
     jobs = run_adapter("magicoder")
     assert len(jobs) == 1
+    # problems that share the dataset's index still get one id each
+    rows = [{"index": 7, "problem": "Write a parser for dates."}, {"index": 7, "problem": "Write a stack."}]
+    ids = [j["id"] for j in run_adapter("magicoder", rows)]
+    assert len(set(ids)) == 2 and all(x.startswith("t_magicoder:7:") for x in ids)
+    assert ids == [j["id"] for j in run_adapter("magicoder", rows)]  # stable
     assert jobs[0]["lang"] == "en"
     assert "fib" in jobs[0]["ref"]
     assert "###" not in jobs[0]["messages"][0]["content"]  # solution not in prompt

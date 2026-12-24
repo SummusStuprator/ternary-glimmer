@@ -849,7 +849,9 @@ def adap_magicoder(src, i, row):
     prompt = _user_prompt(row.get("problem"))
     if not prompt:
         return
-    yield str(row.get("index") if row.get("index") is not None else i), {
+    # `index` is shared by several problems (up to 8 in 30K jobs): the problem's hash makes it one id each
+    digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=6).hexdigest()
+    yield f"{row.get('index') if row.get('index') is not None else i}:{digest}", {
         "kind": "code", "lang": "en",
         "messages": [{"role": "user", "content": prompt}],
         "ref": clean_think(row.get("solution") or "") or None}
