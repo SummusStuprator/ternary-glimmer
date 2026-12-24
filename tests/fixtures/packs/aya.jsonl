@@ -1,0 +1,3 @@
+{"inputs": "Traduce esta frase al ingles", "targets": "Aqui esta la traduccion.", "language": "Spanish", "language_code": "spa", "annotation_type": "original-annotations", "user_id": "u1"}
+{"inputs": "  ", "targets": "empty input must be dropped", "language": "Somali", "language_code": "som", "annotation_type": "original-annotations", "user_id": "u2"}
+{"inputs": "Write a haiku about rivers", "targets": "Water slides over stones", "language": "English", "language_code": "eng", "annotation_type": "original-annotations", "user_id": "u3"}

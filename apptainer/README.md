@@ -15,7 +15,7 @@ From the repository root, with Apptainer 1.2 or later:
 apptainer build generate.sif apptainer/generate.def
 ```
 
-The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Three build options change these: `--build-arg CUDA_ARCH=89` for other cards, `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release, and `--build-arg JOBS=8` to compile with fewer parallel jobs when the build machine is short of memory.
+The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Whatever `scripts/build_packs.py` wrote to `packs/` is copied to `/opt/tg/packs`, so build the packs first (see "Prompt packs" below). Three build options change these: `--build-arg CUDA_ARCH=89` for other cards, `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release, and `--build-arg JOBS=8` to compile with fewer parallel jobs when the build machine is short of memory.
 
 ## Run one shard per machine
 
@@ -34,6 +34,22 @@ The launcher (`scripts/gen_node.sh`) does the following:
 
 Anything after the image name goes to `scripts/generate_selfdata.py`. For example, `--section generate_agentic` selects the agent steps of a phase 2 or 3 config, and `--max-hours` sets a time limit.
 
+## Prompt packs
+
+Instead of one prompt dataset, the generator can work through the prompt packs: about a hundred open datasets (chat and documents in about 40 languages, code, math, science, instruction following, safety, tool calls, agent runs from several harnesses, long documents, charts and scanned pages) turned into jobs by `scripts/build_packs.py`. Each source keeps its own licence, listed in the `MANIFEST.json` and `ATTRIBUTION.md` written next to the packs. Only the prompts are used: the teacher writes every answer, reasoning included, and recorded answers serve only to filter. Build them once, on Modal (streaming, nothing is stored locally but the packs) or on any machine with `datasets`:
+
+```bash
+modal run --detach scripts/modal_packs.py --tag full   # up to 1.1M jobs into ./packs
+modal run scripts/modal_packs.py --fetch --tag full     # if this machine slept or lost the connection
+python scripts/build_packs.py --registry configs/packs.yaml --out packs --workers 12 --cache .packs-cache
+```
+
+The build takes several hours. Each finished source is cached (on the Modal volume, or in `--cache`), so a build that was interrupted or preempted resumes where it stopped.
+
+`PACKS_DIR=/opt/tg/packs` turns on pack mode. Every source is weighted by its number of jobs, so the registry quotas set the proportions (`--mix source:weight,...` after the image name overrides this). Jobs differ widely in length, so there are two machine profiles. `PROFILE=short` (the default) serves 64 sequences of up to 32K tokens and takes every job of up to 55,000 characters; `PROFILE=long` serves 4 sequences of up to 128K tokens and takes the longer ones (long documents, late agent steps). The two profiles split every source between them, so run a few machines with `PROFILE=long` and number their shards separately (`SHARD` and `NUM_SHARDS` count within the profile); their files are called `selfgen-long-NN.jsonl`.
+
+The chart, document, math and table jobs carry an image. They need the teacher's vision projector, `MMPROJ_FILE=mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` from the same repository. It takes about 2 GB of the cards' memory, which comes out of the KV cache. In pack mode the short profile fetches it by default, because a shard without the projector skips its share of the image jobs and no other shard does them; `MMPROJ_FILE=none` turns it off.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHARD`, `NUM_SHARDS` | `RANK`, `WORLD_SIZE` | this machine's shard and the number of shards (or `--shard` and `--num-shards` after the image name) |
@@ -41,9 +57,13 @@ Anything after the image name goes to `scripts/generate_selfdata.py`. For exampl
 | `CACHE_DIR` | `~/.cache/ternary-glimmer` | local disk: model, Hugging Face cache, server logs |
 | `SHARED_DIR` | unset | shared storage: the model is downloaded there once, then copied to `CACHE_DIR` |
 | `GGUF_PATH` | unset | a model file already on the machine; nothing is downloaded |
-| `PARALLEL` | 64 | sequences generated at once |
-| `CTX_TOTAL` | 196608 | KV cache tokens shared by all sequences |
-| `SLOT_CTX` | 32768 | longest sequence (prompt plus answer) |
+| `PROFILE` | `short` | `short`: 64 sequences of up to 32K tokens; `long`: 4 of up to 128K (see "Prompt packs") |
+| `PARALLEL` | by profile | sequences generated at once |
+| `SLOT_CTX` | by profile | longest sequence (prompt plus answer) |
+| `CTX_TOTAL` | 524288 | KV cache tokens shared by all sequences; if the server does not start, it is retried once with `CTX_FALLBACK` (196608) |
+| `CACHE_RAM_MIB` | 32768 | host memory for the server's prompt cache, so agent steps of one run reuse their shared history |
+| `PACKS_DIR` | unset | prompt packs, e.g. `/opt/tg/packs`: pack mode |
+| `MMPROJ_FILE`, `MMPROJ_PATH` | the Q8_0 projector in short pack mode, else unset | the vision projector, fetched from the GGUF repository or already on the machine: image jobs (`none` for no projector) |
 | `SPLIT_MODE` | `layer` | how the model is split over the cards: `layer` (the cards take turns) or `tensor` (both work on every layer; experimental in llama.cpp). `row` does not work with this model |
 | `LLAMA_ARGS` | empty | extra `llama-server` flags |
 
@@ -110,6 +130,17 @@ Every shard keeps a lock file (`selfgen-NN.jsonl.lock`) that its run touches eve
 - A complete last row with no final newline is kept, and the newline is added.
 
 Without shared storage, each machine's shard stays in its own `OUT_DIR`. Copy all the `selfgen-*.jsonl` files to one place for training.
+
+## Training container
+
+`apptainer/train.def` builds the container for the two-GPU training pipeline (`tg.blockap`, then `tg.e2eqp`, described in the main README). Each stage is one job on one machine:
+
+```bash
+apptainer build train.sif apptainer/train.def
+apptainer run --nv --env STAGE=blockap,ROWS_DIR=/data/selfgen -B /data train.sif
+```
+
+On Krater the command is `/opt/tg/scripts/cluster_job.sh` with `STAGE` set to `blockap`, `e2eqp`, `eval` or `export`, in that order. The teacher (about 60 GB of safetensors) is downloaded into `MODEL_DIR` (`/tmp/teacher`), so ask for about 80 GB of disk. The state lives in `KRATER_CHECKPOINT_DIR/state`: about 0.13 GB per finished layer, 7 GB for the whole student (twice that once stage B has written its copy), and a job that is moved continues at the next unfinished layer. `STAGE=export` copies the student to `KRATER_OUTPUT_DIR/student`, and `scripts/cluster_export.py` turns it into a Hugging Face checkpoint on any machine with room for one. Stage A keeps about 80 GB of hidden states in pinned host memory, so it wants the whole machine.
 
 ## Without the container
 

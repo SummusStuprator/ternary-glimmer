@@ -16,13 +16,16 @@ import glob
 import json
 import math
 import os
+import queue
 import shutil
+import threading
 import time
 
 import torch
 import yaml
 
 from . import losses
+from .attention import register_varlen, resolve_attention
 from .capture import Capture
 from .data import packed_batches
 from .model import build, clip_grad, param_groups
@@ -50,6 +53,62 @@ def lr_at(step: int, total: int, cfg: dict, *, rewarm: tuple[int, int, float] | 
     return _base_lr_at(step, total, cfg)
 
 
+class _Raised:
+    def __init__(self, error: BaseException):
+        self.error = error
+
+
+def _prefetch(items, size: int):
+    """Yield items produced on a daemon thread, up to `size` ahead, so
+    reading and packing the next batch overlaps with the training step.
+    Order and content are unchanged; a producer error is raised here."""
+    q: queue.Queue = queue.Queue(maxsize=max(1, size))
+    end = object()
+
+    def work():
+        try:
+            for item in items:
+                q.put(item)
+        except BaseException as e:  # noqa: BLE001 - raised again in the consumer
+            q.put(_Raised(e))
+            return
+        q.put(end)
+
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is end:
+            return
+        if isinstance(item, _Raised):
+            raise item.error
+        yield item
+
+
+def _snapshot(obj):
+    """Copy a (nested) dict without racing the prefetch thread that mutates it."""
+    if isinstance(obj, dict):
+        return {k: _snapshot(v) for k, v in list(obj.items())}
+    return obj
+
+
+def hidden_weight_at(step: int, total: int, w_hid: float, frac: float) -> float:
+    """Hidden-state loss weight, annealed linearly to 0 at `frac` of the
+    token budget (loss.hidden_anneal_frac, default 0.6)."""
+    if w_hid <= 0:
+        return 0.0
+    return w_hid * max(0.0, 1.0 - (step / max(total, 1)) / frac)
+
+
+def _gather(dist: Dist, obj):
+    """All-gather a picklable object across ranks (single rank: [obj])."""
+    if not dist.enabled:
+        return [obj]
+    import torch.distributed as tdist
+    out = [None for _ in range(dist.world)]
+    tdist.all_gather_object(out, obj)
+    return out
+
+
 def load_tokenizer(cfg: dict):
     if all(s.get("type") == "random" for s in get(cfg, "data.sources", [])):
         return None
@@ -58,12 +117,12 @@ def load_tokenizer(cfg: dict):
                                          trust_remote_code=bool(get(cfg, "model.trust_remote_code", False)))
 
 
-def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+def load_eval_batches(cfg: dict, tok, dist: Dist, *, varlen: bool = False) -> list:
     count = int(get(cfg, "eval.batches", 16))
     batches = list(packed_batches(get(cfg, "data.sources"), tok, seq_len=int(get(cfg, "train.seq_len")),
                                   batch_size=1, rank=dist.rank, world=dist.world,
                                   seed=int(get(cfg, "seed", 0)), holdout=True, max_batches=count,
-                                  positions=True, return_mask=True))
+                                  positions=True, return_mask=True, varlen=varlen))
     # FSDP forward passes are collective. Every rank must have the full set.
     ready = torch.tensor(int(len(batches) == count), device=dist.device)
     if dist.sum(ready).item() != dist.world:
@@ -71,36 +130,47 @@ def load_eval_batches(cfg: dict, tok, dist: Dist) -> list[tuple[torch.Tensor, to
     return batches
 
 
+def _unpack_batch(batch, device, *, varlen: bool):
+    """Move one collator batch to the device; with varlen also build the
+    varlen attention kwargs (cu_seq_lens/max_lengths) for the model call."""
+    if varlen:
+        ids, pos, mask, cu_q, cu_k, max_q, max_k = batch
+        vkw = {"cu_seq_lens_q": cu_q.to(device), "cu_seq_lens_k": cu_k.to(device),
+               "max_length_q": max_q, "max_length_k": max_k}
+        return ids.to(device), pos.to(device), mask.to(device), vkw
+    if isinstance(batch, (tuple, list)) and len(batch) == 3:
+        ids, pos, mask = batch
+    elif isinstance(batch, (tuple, list)) and len(batch) == 2:
+        ids, pos, mask = batch[0], batch[1], None
+    else:
+        ids, pos, mask = batch, None, None
+    return (ids.to(device), None if pos is None else pos.to(device),
+            None if mask is None else mask.to(device), None)
+
+
 @torch.no_grad()
-def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list | None = None, heads=None) -> dict:
+def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list | None = None, heads=None,
+             varlen: bool = False) -> dict:
     """heads: optional (student Capture, teacher Capture, student head, teacher head)
     for chunked logits, as in training."""
     sums = torch.zeros(6, dtype=torch.float64, device=dist.device)
     if batches is None:
-        batches = load_eval_batches(cfg, tok, dist)
+        batches = load_eval_batches(cfg, tok, dist, varlen=varlen)
     loss_chunk = int(get(cfg, "loss.chunk_size", 512))
     was_training = student.training
     student.eval()
     for batch in batches:
-        if isinstance(batch, (tuple, list)) and len(batch) == 3:
-            ids, pos, mask = batch
-        elif isinstance(batch, (tuple, list)) and len(batch) == 2:
-            ids, pos, mask = batch[0], batch[1], None
-        else:
-            ids, pos, mask = batch, None, None
-        ids = ids.to(dist.device)
-        pos = None if pos is None else pos.to(dist.device)
-        mask = None if mask is None else mask.to(dist.device)
+        ids, pos, mask, vkw = _unpack_batch(batch, dist.device, varlen=varlen)
         if heads is None:
-            st = losses.agreement_stats(_forward(student, ids, None, pos).logits,
-                                        _forward(teacher, ids, None, pos).logits, ids,
+            st = losses.agreement_stats(_forward(student, ids, None, pos, varlen_kw=vkw).logits,
+                                        _forward(teacher, ids, None, pos, varlen_kw=vkw).logits, ids,
                                         chunk=loss_chunk, pos=pos, mask=mask)
         else:
             s_cap, t_cap, s_head, t_head = heads
             with s_cap.no_attention(), t_cap.no_attention():
-                _forward(teacher, ids, None, pos, t_cap)
+                _forward(teacher, ids, None, pos, t_cap, varlen_kw=vkw)
                 t_x = t_cap.values["final"]
-                _forward(student, ids, None, pos, s_cap)
+                _forward(student, ids, None, pos, s_cap, varlen_kw=vkw)
                 st = losses.agreement_stats(s_cap.values["final"], t_x, ids, chunk=loss_chunk,
                                             pos=pos, mask=mask, s_head=s_head, t_head=t_head)
             s_cap.reset()
@@ -118,13 +188,15 @@ def evaluate(student, teacher, cfg, tok, dist: Dist, *, batches: list | None = N
 
 
 def _forward(model, ids: torch.Tensor, hid_layers: list[int] | None, pos: torch.Tensor | None = None,
-             cap=None):
+             cap=None, varlen_kw: dict | None = None):
     """Run a model. With a Capture that records the final hidden state, the
     model computes logits for the last position only; the loss applies the
     head in chunks."""
     # Restarting position ids make transformers mask attention between packed
     # documents, but only when no KV cache is built.
     kw = {} if pos is None else {"position_ids": pos, "use_cache": False}
+    if varlen_kw:
+        kw.update(varlen_kw)
     if cap is not None:
         cap.reset()
         if cap.final:
@@ -305,63 +377,108 @@ def load_checkpoint(path, student, opt) -> dict:
         return json.load(f)
 
 
-def save_final(path, student, converted_keys: set[str], cfg, dist: Dist, *, step: int):
-    """Write trainable tensors in export form: ternary weights as bf16 codes*scale."""
+def save_final(path, student, converted_keys: set[str], cfg, dist: Dist, *, step: int, eval_fn=None):
+    """Write trainable tensors in export form: ternary weights as bf16 codes*scale.
+
+    Every rank runs `eval_fn` (validation) before any barrier. The weights are
+    then written shard by shard, one decoder layer (FSDP unit) at a time, so
+    rank 0 never materialises the full fp32 model."""
     from safetensors.torch import save_file
-    from torch.distributed.checkpoint.state_dict import (
-        StateDictOptions,
-        get_model_state_dict,
-    )
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-    from .model import unwrap
-    from .quant import export_from_tensors
+    from .model import find_decoder_layers, unwrap
+    from .quant import TernaryLinear, dequantize, export_from_tensors, resolve_group
 
-    trainable = {n.replace("_fsdp_wrapped_module.", "") for n, p in unwrap(student).named_parameters()
-                 if p.requires_grad}
-    # ignore_frozen_params breaks with rank-0-only full state dicts, so gather all and filter.
-    sd = get_model_state_dict(student, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
-    sd = {k: v for k, v in sd.items() if k in trainable}
-    if not dist.main:
-        dist.barrier()
-        return
-    if not converted_keys or not converted_keys.issubset(sd):
-        raise ValueError("trained state is missing ternary weights")
-    os.makedirs(path, exist_ok=True)
+    eval_res = eval_fn() if eval_fn is not None else None  # every rank, before any barrier
+    inner = unwrap(student)
+    layers_name, layers = find_decoder_layers(inner)
+    layers_name = layers_name.replace("_fsdp_wrapped_module.", "")
     mode = get(cfg, "quant.mode", "absmean")
-    out, ternary, zeros, total = {}, [], 0, 0
-    for k, v in sd.items():
-        if k.endswith(".scale"):
-            continue
-        if k in converted_keys:
-            scale = sd.get(k[: -len("weight")] + "scale")
-            # FSDP gathers fp32 master weights, but the forward pass rounds
-            # bf16 parameters. Round in the same order near code boundaries.
-            if dist.enabled:
-                v = v.bfloat16()
-                if scale is not None:
-                    scale = scale.bfloat16()
-            q, s = export_from_tensors(v, scale, mode)
-            zeros += (q == 0).sum().item()
-            total += q.numel()
-            out[k] = (q.float() * s).to(torch.bfloat16).contiguous()
-            ternary.append(k)
-        else:
-            out[k] = v.to(torch.bfloat16).contiguous()
+    group_size = next((m.group_size for m in inner.modules() if isinstance(m, TernaryLinear)), None)
+    trainable = {n.replace("_fsdp_wrapped_module.", "") for n, p in inner.named_parameters()
+                 if p.requires_grad}
+    if not converted_keys or not converted_keys.issubset(trainable):
+        raise ValueError("trained state is missing ternary weights")
+    if dist.main:
+        os.makedirs(path, exist_ok=True)
     shard, size, idx, index = {}, 0, 0, {}
-    names = sorted(out)
-    for i, k in enumerate(names):
-        shard[k] = out[k]
-        size += out[k].numel() * 2
-        if size > 4e9 or i == len(names) - 1:
-            fname = f"trained-{idx:05d}.safetensors"
-            save_file(shard, os.path.join(path, fname))
-            index.update({n: fname for n in shard})
-            shard, size, idx = {}, 0, idx + 1
-    with open(os.path.join(path, "trained_index.json"), "w") as f:
-        json.dump({"weight_map": index, "ternary": ternary, "quant_mode": mode, "step": step,
-                   "rotate_vo": bool(get(cfg, "quant.rotate_vo", False)),
-                   "zero_fraction": zeros / max(total, 1), "ternary_params": total}, f, indent=2)
-    log(f"final tensors written to {path} ({len(ternary)} ternary, zero fraction {zeros / max(total, 1):.3f})")
+    ternary, zeros, total = [], 0, 0
+
+    def flush():
+        nonlocal shard, size, idx
+        if not shard:
+            return
+        fname = f"trained-{idx:05d}.safetensors"
+        save_file(shard, os.path.join(path, fname))
+        index.update({n: fname for n in shard})
+        shard, size, idx = {}, 0, idx + 1
+
+    def emit(params: dict[str, torch.Tensor]) -> None:
+        """Export one group of full-precision params (state-dict name -> tensor)."""
+        nonlocal size, zeros, total
+        for k, w in params.items():
+            if k.endswith(".scale") or k not in trainable:
+                continue  # scales are exported inside the ternary weight as codes*scale
+            if k in converted_keys:
+                scale = params.get(k[: -len("weight")] + "scale")
+                # FSDP gathers fp32 master weights, but the forward pass rounds
+                # bf16 parameters. Round in the same order near code boundaries.
+                if dist.enabled:
+                    w = w.bfloat16()
+                    if scale is not None:
+                        scale = scale.bfloat16()
+                # lsq: the stored scale's width gives the groups; absmean: the config, where it tiles
+                q, s = export_from_tensors(w, scale, mode, group_size=resolve_group(w.shape[1], group_size))
+                zeros += (q == 0).sum().item()
+                total += q.numel()
+                shard[k] = dequantize(q.float(), s).to(torch.bfloat16).contiguous()
+                ternary.append(k)
+            else:
+                shard[k] = w.to(torch.bfloat16).contiguous()
+            size += shard[k].numel() * 2
+        if size > 4e9:
+            flush()
+
+    def unit_params(unit) -> dict[str, torch.Tensor]:
+        mod = unit.module if isinstance(unit, FSDP) else unit
+        return {n: p.detach() for n, p in mod.named_parameters()}
+
+    layer_param_ids = {id(p) for layer in layers for p in layer.parameters()}
+    if dist.enabled:
+        # One FSDP unit at a time; every rank enters the summon (it is
+        # collective), only rank 0 holds the full params and exports them.
+        unit_names = {id(m): n.replace("_fsdp_wrapped_module.", "") for n, m in student.named_modules()}
+        rest = [m for m in student.modules() if isinstance(m, FSDP) and m not in set(layers)]
+        rest.sort(key=lambda m: m is student)  # the root unit (if any) last
+        for i, layer in enumerate(layers):
+            if isinstance(layer, FSDP):
+                with FSDP.summon_full_params(layer, recurse=False, writeback=False,
+                                             rank0_only=True, offload_to_cpu=True):
+                    if dist.main:
+                        emit({f"{layers_name}.{i}.{n}": p for n, p in unit_params(layer).items()})
+            elif dist.main:
+                emit({f"{layers_name}.{i}.{n}": p for n, p in unit_params(layer).items()})
+        for unit in rest:
+            with FSDP.summon_full_params(unit, recurse=False, writeback=False,
+                                         rank0_only=True, offload_to_cpu=True):
+                if dist.main:
+                    prefix = unit_names[id(unit)]
+                    emit({f"{prefix}.{n}" if prefix else n: p
+                          for n, p in unit_params(unit).items()
+                          if id(p) not in layer_param_ids})
+    else:
+        for i, layer in enumerate(layers):
+            emit({f"{layers_name}.{i}.{n}": p for n, p in unit_params(layer).items()})
+        emit({n.replace("_fsdp_wrapped_module.", ""): p for n, p in inner.named_parameters()
+              if id(p) not in layer_param_ids})
+    if dist.main:
+        flush()
+        with open(os.path.join(path, "trained_index.json"), "w") as f:
+            json.dump({"weight_map": index, "ternary": ternary, "quant_mode": mode, "step": step,
+                       "rotate_vo": bool(get(cfg, "quant.rotate_vo", False)),
+                       "zero_fraction": zeros / max(total, 1), "ternary_params": total,
+                       "eval": eval_res}, f, indent=2)
+        log(f"final tensors written to {path} ({len(ternary)} ternary, zero fraction {zeros / max(total, 1):.3f})")
     dist.barrier()
 
 
@@ -381,9 +498,17 @@ def main(argv=None):
         raise ValueError("train.tokens must be positive and finite")
     if int(get(cfg, "train.log_every", 10)) < 1:
         raise ValueError("train.log_every must be positive")
+    if int(get(cfg, "train.prefetch_batches", 2)) < 1:
+        raise ValueError("train.prefetch_batches must be positive")
+    if str(get(cfg, "train.attention", "auto")).lower() not in ("auto", "varlen", "sdpa"):
+        raise ValueError("train.attention must be auto|varlen|sdpa")
     temperature = float(get(cfg, "loss.temperature", 1.0))
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("loss.temperature must be positive and finite")
+    hid_anneal_frac = float(get(cfg, "loss.hidden_anneal_frac", 0.6))
+    if (float(get(cfg, "loss.hidden_weight", 0.0)) > 0
+            and (not math.isfinite(hid_anneal_frac) or hid_anneal_frac <= 0)):
+        raise ValueError("loss.hidden_anneal_frac must be positive when loss.hidden_weight > 0")
     for source in get(cfg, "data.sources", []):
         if source.get("type") == "jsonl" and not glob.glob(source["path"]):
             raise FileNotFoundError(f"no files match {source['path']}. Generate or locate the training shards first")
@@ -401,6 +526,7 @@ def main(argv=None):
         os.replace(ckpt + ".previous", ckpt)
     dist.barrier()
     resume = os.path.exists(os.path.join(ckpt, "meta.json"))
+    prior: dict = {}
     if resume:
         with open(os.path.join(ckpt, "meta.json")) as f:
             prior = json.load(f)
@@ -416,7 +542,7 @@ def main(argv=None):
                 return
             log("GPU-hour budget already exhausted, writing final tensors from checkpoint", rank=dist.rank)
         old = load_config(os.path.join(run_dir, "config.yaml"))
-        for key in ("model", "quant", "train.train_norms"):
+        for key in ("model", "quant", "train.train_norms", "train.attention"):
             a, b = get(old, key), get(cfg, key)
             if key == "quant":
                 a, b = _norm_quant(a), _norm_quant(b)
@@ -439,10 +565,18 @@ def main(argv=None):
     student, converted = build(student_path, cfg, dist, student=True, resume=resume)
 
     # Map converted module names to state-dict keys ("<layers path>.<i>.<leaf>.weight").
-    from .model import find_decoder_layers, unwrap
+    from .model import find_decoder_layers, text_config, unwrap
     layers_name, _ = find_decoder_layers(unwrap(student))
     layers_name = layers_name.replace("_fsdp_wrapped_module.", "")
     converted_keys = {f"{layers_name}.{c}.weight" for c in converted}
+
+    # Packed batches use varlen attention on CUDA (dense SDPA masks otherwise).
+    attn_mode = resolve_attention(get(cfg, "train.attention", "auto"), dist.device)
+    if attn_mode == "varlen":
+        register_varlen()
+        for m in (teacher, student):
+            text_config(unwrap(m).config)._attn_implementation = "varlen"
+    log(f"attention: {attn_mode}", rank=dist.rank)
 
     tokens_per_step = seq_len * micro * accum * dist.world
     resolve_token_schedule(cfg, tokens_per_step)
@@ -521,8 +655,9 @@ def main(argv=None):
     def run_eval() -> dict:
         nonlocal eval_batches
         if eval_batches is None:
-            eval_batches = load_eval_batches(cfg, tok, dist)
-        return evaluate(student, teacher, cfg, tok, dist, batches=eval_batches, heads=heads)
+            eval_batches = load_eval_batches(cfg, tok, dist, varlen=attn_mode == "varlen")
+        return evaluate(student, teacher, cfg, tok, dist, batches=eval_batches, heads=heads,
+                        varlen=attn_mode == "varlen")
 
     if step == 0 and get(cfg, "quant.rotate_vo", False) and get(cfg, "quant.preflight", True) and gpu_hours() < limit:
         with quant_disabled(student):
@@ -542,27 +677,44 @@ def main(argv=None):
             with open(os.path.join(run_dir, "eval_step000000.json"), "w") as f:
                 json.dump(res, f, indent=2)
 
-    data = packed_batches(get(cfg, "data.sources"), tok, seq_len=seq_len, batch_size=micro,
-                          rank=dist.rank, world=dist.world, seed=int(get(cfg, "seed", 0)) + step,
-                          positions=True, return_mask=True)
+    data_cursor: dict = {}
+    data_counters: dict = {}
+    if resume:
+        # Continue mid-file instead of restarting every source at line 1.
+        saved = (prior.get("data_cursors") or {}).get(str(dist.rank)) or {}
+        data_cursor = _snapshot(saved)
+        data_counters = dict((prior.get("data_counters") or {}).get(str(dist.rank)) or {})
+    data = _prefetch(packed_batches(get(cfg, "data.sources"), tok, seq_len=seq_len, batch_size=micro,
+                                    rank=dist.rank, world=dist.world, seed=int(get(cfg, "seed", 0)) + step,
+                                    positions=True, return_mask=True,
+                                    cursor=data_cursor, counters=data_counters,
+                                    varlen=attn_mode == "varlen"),
+                     size=int(get(cfg, "train.prefetch_batches", 2)))
     t_log, last_log = time.monotonic(), step
     hours = gpu_hours()
     student.train()
+    # Losses accumulate on device across the whole log window; the only host
+    # syncs in the loop happen when logging (or at eval/save decision points).
+    win_keys = ["loss", "kl", "ce", "hid"] + (["attn"] if w_attn else [])
+    wacc = {k: torch.zeros((), dtype=torch.float32, device=dist.device) for k in win_keys}
+    wgnorm = torch.zeros((), dtype=torch.float32, device=dist.device)
+    wsteps = 0
 
     while step < total_steps and hours < limit:
         last_lr = lr_at(step, schedule_steps, cfg, rewarm=rewarm)
         for g in opt.param_groups:
             g["lr"] = last_lr
-        acc = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "hid": 0.0, **({"attn": 0.0} if w_attn else {})}
+        w_hid_step = hidden_weight_at(step, total_steps, w_hid, hid_anneal_frac)
+        acc = {k: torch.zeros((), dtype=torch.float32, device=dist.device) for k in win_keys}
         for _ in range(accum):
-            ids, pos, mask = (x.to(dist.device) for x in next(data))
+            ids, pos, mask, vkw = _unpack_batch(next(data), dist.device, varlen=attn_mode == "varlen")
             with torch.no_grad():
-                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None, pos, t_cap)
+                t_out = _forward(teacher, ids, hid_layers if w_hid > 0 else None, pos, t_cap, varlen_kw=vkw)
                 t_logits = t_cap.values["final"] if heads else t_out.logits
                 t_hid = {i: t_out.hidden_states[i].detach() for i in hid_layers} if w_hid else None
                 t_attn = t_cap.attention(attn_idx) if w_attn else None
                 del t_out
-            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None, pos, s_cap)
+            s_out = _forward(student, ids, hid_layers if w_hid > 0 else None, pos, s_cap, varlen_kw=vkw)
             # With the chunked head these are final hidden states, not logits.
             s_logits = s_cap.values["final"] if heads else s_out.logits
             hk = {"s_head": heads[2], "t_head": heads[3]} if heads else {}
@@ -574,50 +726,73 @@ def main(argv=None):
                 # output. The loss reads the final hidden state instead, so
                 # tie the one-token output in with weight zero.
                 loss = loss + 0.0 * s_out.logits.float().sum()
-            acc["kl"] += kl.item() / accum
+            acc["kl"] += kl.detach()
             if w_ce:
                 ce = losses.next_token_ce(s_logits, ids, chunk=loss_chunk, pos=pos, mask=mask,
                                           head=heads[2] if heads else None)
                 loss = loss + w_ce * ce
-                acc["ce"] += ce.item() / accum
+                acc["ce"] += ce.detach()
             if w_hid:
                 hid = losses.hidden_cosine(s_out.hidden_states, t_hid, hid_layers, mask=mask)
-                loss = loss + w_hid * hid
-                acc["hid"] += hid.item() / accum
+                loss = loss + w_hid_step * hid
+                acc["hid"] += hid.detach()
             if w_attn:
                 att = losses.attention_cosine(s_cap.attention(attn_idx), t_attn, mask=mask)
                 loss = loss + w_attn * att
-                acc["attn"] += att.item() / accum
+                acc["attn"] += att.detach()
             del t_logits, t_hid, t_attn, s_out, s_logits
             (loss / accum).backward()
-            acc["loss"] += loss.item() / accum
+            acc["loss"] += loss.detach()
             del loss
             for cap in (s_cap, t_cap):
                 if cap is not None:
                     cap.reset()
         gnorm = clip_grad(student, float(get(cfg, "train.max_grad_norm", 1.0)))
-        if not torch.isfinite(gnorm):
-            raise FloatingPointError(f"non-finite gradient norm at step {step}")
         opt.step()
         opt.zero_grad(set_to_none=True)
         step += 1
+        for k in win_keys:
+            wacc[k] += acc[k] / accum
+        wgnorm += gnorm.detach().float()
+        wsteps += 1
 
-        hours = gpu_hours()
+        # Host syncs only at decision points; with distributed enabled every
+        # rank evaluates these step-based conditions identically.
+        if (not dist.enabled or step % log_every == 0 or step == total_steps
+                or (eval_every and (step % eval_every == 0 or step == total_steps))
+                or (save_every and step % save_every == 0)):
+            hours = gpu_hours()
         if step % log_every == 0 or step == total_steps:
+            n = max(wsteps, 1)
+            vals = {k: wacc[k] / n for k in win_keys}
+            gmean = wgnorm / n
             if dist.enabled:
                 # All ranks contribute the same number of tokens to the step.
-                totals = dist.sum(torch.tensor(list(acc.values()), dtype=torch.float64, device=dist.device))
-                acc = dict(zip(acc, (totals / dist.world).tolist(), strict=True))
+                t = torch.stack([*vals.values(), gmean]).to(torch.float64)
+                totals = dist.sum(t) / dist.world
+                vals = dict(zip(win_keys, totals[:-1].tolist(), strict=True))
+                gmean_f = float(totals[-1].item())
+            else:
+                vals = {k: float(v.item()) for k, v in vals.items()}
+                gmean_f = float(gmean.item())
+            if not math.isfinite(gmean_f):
+                raise FloatingPointError(f"non-finite gradient norm in the log window ending at step {step}")
             dt = time.monotonic() - t_log
             t_log = time.monotonic()
-            rec = {"step": step, **acc, "grad_norm": float(gnorm), "lr": opt.param_groups[0]["lr"],
-                   "tok_per_s": tokens_per_step * (step - last_log) / max(dt, 1e-9), "gpu_hours": hours}
+            rec = {"step": step, **vals, "grad_norm": gmean_f, "lr": opt.param_groups[0]["lr"],
+                   "tok_per_s": tokens_per_step * (step - last_log) / max(dt, 1e-9), "gpu_hours": hours,
+                   **data_counters}
+            if w_hid:
+                rec["hid_w"] = w_hid_step
             last_log = step
             log(" ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in rec.items()),
                 rank=dist.rank)
             if dist.main:
                 with open(os.path.join(run_dir, "metrics.jsonl"), "a") as metrics_f:
                     metrics_f.write(json.dumps(rec) + "\n")
+            wacc = {k: torch.zeros_like(v) for k, v in wacc.items()}
+            wgnorm = torch.zeros_like(wgnorm)
+            wsteps = 0
 
         if hours < limit and eval_every and (step % eval_every == 0 or step == total_steps):
             res = run_eval()
@@ -631,15 +806,19 @@ def main(argv=None):
                     json.dump(res, f, indent=2)
         if (save_every and step % save_every == 0) or hours >= limit or step == total_steps:
             active_rewarm = list(rewarm) if rewarm and step < rewarm[0] + rewarm[1] else None
-            save_checkpoint(ckpt, student, opt,
-                            {"step": step, "total_steps": schedule_steps, "lr": last_lr, "rewarm": active_rewarm,
-                             "tokens_per_step": tokens_per_step, "world_size": dist.world},
-                            dist, clock=gpu_hours)
+            meta = {"step": step, "total_steps": schedule_steps, "lr": last_lr, "rewarm": active_rewarm,
+                    "tokens_per_step": tokens_per_step, "world_size": dist.world,
+                    # Per-rank data cursors and drop counters, so a resume
+                    # continues mid-file instead of restarting at line 1.
+                    "data_cursors": {str(r): c for r, c in enumerate(_gather(dist, _snapshot(data_cursor)))},
+                    "data_counters": {str(r): c for r, c in enumerate(_gather(dist, dict(data_counters)))}}
+            save_checkpoint(ckpt, student, opt, meta, dist, clock=gpu_hours)
             hours = gpu_hours()
 
     stop_reason = "done" if step >= total_steps else "GPU-hour budget reached" if hours >= budget else "session limit reached"
     if step and (step >= total_steps or hours >= budget):
-        save_final(os.path.join(run_dir, "final"), student, converted_keys, cfg, dist, step=step)
+        save_final(os.path.join(run_dir, "final"), student, converted_keys, cfg, dist, step=step,
+                   eval_fn=run_eval)
     log(f"finished at step {step}: {stop_reason}", rank=dist.rank)
     dist.close()
 

@@ -2,7 +2,7 @@ import json
 
 import torch
 
-from tg.data import packed_batches
+from tg.data import _token_docs, packed_batches
 
 
 def _write_shards(tmp_path, n_files=2, rows=40):
@@ -127,3 +127,99 @@ def test_length_band_selects_documents(tmp_path):
         assert "no usable training rows" in str(e)
     else:
         raise AssertionError("a band no row falls into must fail")
+
+
+def test_band_is_applied_after_the_eos_append(tmp_path):
+    path = tmp_path / "selfgen-00.jsonl"
+    # 9 real tokens + the appended EOS (id 0 without a tokenizer) = a 10-token doc
+    path.write_text(json.dumps({"input_ids": [5] * 9}) + "\n")
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0, "min_tokens": 10, "max_tokens": 10}]
+    ids, mask = next(packed_batches(src, None, seq_len=16, batch_size=1, return_mask=True, max_batches=1))
+    assert set(ids[0][mask[0]].tolist()) == {5, 0}, "the band must count the appended EOS"
+    dropped = [{**src[0], "min_tokens": 11}]
+    counters = {}
+    try:
+        next(packed_batches(dropped, None, seq_len=16, batch_size=1, max_batches=1, counters=counters))
+    except ValueError:
+        pass
+    assert counters.get("short") == 1
+
+
+def test_image_rows_are_skipped_and_counted(tmp_path):
+    path = tmp_path / "selfgen-00.jsonl"
+    rows = [{"input_ids": [1, 2, 3], "images": ["a" * 64]},
+            {"input_ids": [4, 5, 6]},
+            {"input_ids": [7, 8, 9], "images": []}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0}]
+    counters = {}
+    docs = [d for d, _ in _token_docs(src[0], None, 0, 1, 0, True, with_meta=True, counters=counters)]
+    assert sorted(d[0] for d in docs) == [4, 7]
+    assert counters == {"images": 1}, "only rows with a nonempty images list are skipped"
+
+
+def test_overlong_band_drops_are_counted(tmp_path):
+    path = tmp_path / "selfgen-00.jsonl"
+    path.write_text("".join(json.dumps({"input_ids": [n] * n}) + "\n" for n in (5, 50)))
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0, "max_tokens": 10}]
+    counters = {}
+    docs = list(_token_docs(src[0], None, 0, 1, 0, True, counters=counters))
+    assert [len(d) for d in docs] == [6]  # 5 tokens + EOS
+    assert counters.get("overlong") == 1
+
+
+def test_jsonl_rows_shuffle_globally_within_a_buffer(tmp_path):
+    from tg.data import _rows
+
+    path = tmp_path / "selfgen-00.jsonl"
+    n = 300
+    path.write_text("".join(json.dumps({"input_ids": [i + 1], "id": str(i)}) + "\n" for i in range(n)))
+    src = {"type": "jsonl", "path": str(path), "shuffle_buffer": 50}
+    got = [r["id"] for r in _rows(src, 0, 1, 7, False)]
+    assert sorted(got, key=int) == [str(i) for i in range(n)], "the buffer must not drop rows"
+    assert got != [str(i) for i in range(n)], "rows must leave the buffer in shuffled order"
+    # a small buffer still yields every row exactly once
+    src2 = {**src, "shuffle_buffer": 3}
+    got2 = [r["id"] for r in _rows(src2, 0, 1, 7, False)]
+    assert sorted(got2, key=int) == [str(i) for i in range(n)]
+    # holdout streams stay in file order
+    assert [r["id"] for r in _rows(src, 0, 1, 7, True)] == [str(i) for i in range(n)]
+
+
+def test_cursor_continues_mid_file_without_repeats(tmp_path):
+    from tg.data import _rows
+
+    path = tmp_path / "selfgen-00.jsonl"
+    n = 120
+    path.write_text("".join(json.dumps({"input_ids": [i + 1], "id": str(i)}) + "\n" for i in range(n)))
+    src = {"type": "jsonl", "path": str(path), "shuffle_buffer": 20}
+    cursor = {}
+    it = _rows(src, 0, 1, 3, False, cursor=cursor)
+    first = [next(it)["id"] for _ in range(30)]
+    del it  # simulate a stop mid-epoch; the cursor keeps the consumed lines
+    assert cursor and sum(cursor.values()) >= 30
+    rest = [r["id"] for r in _rows(src, 0, 1, 3, False, cursor=cursor)]
+    assert not (set(first) & set(rest)), "resumed rows must not repeat before the epoch ends"
+    assert set(first) | set(rest) <= {str(i) for i in range(n)}
+    assert cursor == {"_epoch": 1}, "the cursor marks the finished epoch"
+    again = [r["id"] for r in _rows(src, 0, 1, 3, False, cursor=cursor)]
+    assert sorted(again, key=int) == [str(i) for i in range(n)], "a different epoch restarts at line 1"
+    assert cursor == {"_epoch": 1}
+
+
+def test_packed_batches_cursor_and_counters(tmp_path):
+    path = tmp_path / "selfgen-00.jsonl"
+    n = 60
+    path.write_text("".join(json.dumps({"input_ids": [i + 1] * 5, "id": str(i)}) + "\n" for i in range(n)))
+    src = [{"type": "jsonl", "path": str(path), "weight": 1.0, "shuffle_buffer": 10}]
+    cursor, counters = {}, {"images": 0}
+    first = [int(b[0][0, 0]) for b in packed_batches(src, None, seq_len=8, batch_size=1, max_batches=3,
+                                                  positions=True, return_mask=True,
+                                                  cursor=cursor, counters=counters)]
+    assert len(first) == 3 and cursor and "0" in cursor
+    rest = [int(b[0][0, 0]) for b in packed_batches(src, None, seq_len=8, batch_size=1, max_batches=5,
+                                                positions=True, return_mask=True, cursor=cursor)]
+    assert not (set(first) & set(rest)), "a resumed stream must not repeat documents"
+    assert set(first) | set(rest) <= set(range(1, n + 1))
+    assert "0" in cursor and any(k != "_epoch" for k in cursor["0"]), "mid-epoch cursor tracks lines per file"
+

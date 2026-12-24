@@ -208,3 +208,33 @@ def test_gen_node_saves_while_running_and_finishes_without_a_race(tmp_path):
     assert not [n for n in os.listdir(ckpt) if n.endswith(".tmp")]
     assert (job / "selfgen-work" / "selfgen-06.jsonl").exists()  # the default working folder
     assert (job / "ternary-glimmer" / "logs").is_dir()  # the default cache, beside Krater's folders
+
+
+@pytest.mark.skipif(_bash() is None, reason="needs bash")
+def test_gen_node_retries_with_a_smaller_kv_pool(tmp_path):
+    tg = tmp_path / "tg"
+    (tg / "scripts").mkdir(parents=True)
+    shutil.copy(os.path.join(ROOT, "scripts", "krater_sync.py"), tg / "scripts")
+    (tg / "scripts" / "generate_selfdata.py").write_text("import time\ntime.sleep(3)\n")
+    calls = str(tmp_path / "calls.txt").replace("\\", "/")
+    server = tmp_path / "llama-server"  # fails at once with the big pool, runs with the small one
+    server.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\n'
+                      'case " $* " in *" -c 524288 "*) exit 1 ;; esac\nexec sleep 30\n')
+    server.chmod(0o755)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KRATER_", "SHARD", "NUM_SHARDS"))}
+    env.update(OUT_DIR=str(tmp_path / "out").replace("\\", "/"),
+               CACHE_DIR=str(tmp_path / "cache").replace("\\", "/"),
+               GGUF_PATH=str(model).replace("\\", "/"), TG_DIR=str(tg).replace("\\", "/"),
+               LLAMA_SERVER=str(server).replace("\\", "/"), PYTHON=sys.executable.replace("\\", "/"),
+               PATH=os.environ["PATH"])
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    r = subprocess.run([_bash(), os.path.join(ROOT, "scripts", "gen_node.sh").replace("\\", "/"),
+                        "--shard", "0", "--num-shards", "1"],
+                       env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "did not start with 524288 KV tokens" in r.stdout
+    started = (tmp_path / "calls.txt").read_text().splitlines()
+    assert " -c 524288 " in f" {started[0]} " and " -c 196608 " in f" {started[1]} "
+    assert "--metrics" in started[1] and "-cram 32768" in started[1]

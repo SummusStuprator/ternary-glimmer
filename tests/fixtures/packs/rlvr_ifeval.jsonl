@@ -1,0 +1,1 @@
+{"messages": [{"content": "Describe IPv6.\n\n Your entire response should be in English and in all lowercase letters.", "role": "user"}], "ground_truth": "{\"func_name\": \"validate_lowercase\", \"N\": null}", "dataset": "ifeval", "constraint_type": "All Lowercase", "constraint": "in all lowercase letters"}

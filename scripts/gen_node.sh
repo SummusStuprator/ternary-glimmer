@@ -61,9 +61,21 @@ SYNC_SECONDS="${SYNC_SECONDS:-$((SYNC_MINUTES * 60))}"  # seconds only for tests
 SHARED_DIR="${SHARED_DIR:-}"
 GGUF_REPO="${GGUF_REPO:-ggml-org/Muse-Glimmer-1.5-30B-GGUF}"
 GGUF_FILE="${GGUF_FILE:-Muse-Glimmer-1.5-30B-Q8_0.gguf}"
-PARALLEL="${PARALLEL:-64}"
-CTX_TOTAL="${CTX_TOTAL:-196608}"
-SLOT_CTX="${SLOT_CTX:-32768}"
+PROFILE="${PROFILE:-short}"  # short: many slots for chat/code/agent packs; long: few big slots
+case "$PROFILE" in
+    short) PARALLEL="${PARALLEL:-64}"; SLOT_CTX="${SLOT_CTX:-32768}" ;;
+    long) PARALLEL="${PARALLEL:-4}"; SLOT_CTX="${SLOT_CTX:-131072}" ;;
+    *) echo "PROFILE must be short or long, not $PROFILE" >&2; exit 2 ;;
+esac
+# The KV pool is shared by all slots; 512K tokens fit two 24 GB GPUs next to the Q8_0 weights.
+# If the server cannot start with it, the run retries once with CTX_FALLBACK.
+CTX_TOTAL="${CTX_TOTAL:-524288}"
+CTX_FALLBACK="${CTX_FALLBACK:-196608}"
+CACHE_RAM_MIB="${CACHE_RAM_MIB:-32768}"  # host RAM for llama-server's prompt cache
+MMPROJ_PATH="${MMPROJ_PATH:-}"  # vision projector GGUF: enables image jobs
+MMPROJ_FILE="${MMPROJ_FILE:-}"  # or a projector file in GGUF_REPO to fetch
+PACKS_DIR="${PACKS_DIR:-}"  # prompt packs (e.g. /opt/tg/packs): pack mode
+export LLAMA_MEDIA_MARKER="${LLAMA_MEDIA_MARKER:-<__media__>}"  # fixed, so rendered prompts can use it
 SPLIT_MODE="${SPLIT_MODE:-layer}"
 PORT="${PORT:-8080}"
 MIN_DRIVER="${MIN_DRIVER:-570}"  # CUDA 12.8
@@ -104,8 +116,8 @@ else
 fi
 mkdir -p "$CACHE_DIR/models" "$CACHE_DIR/logs" "$OUT_DIR"
 
-fetch() {  # download the GGUF into $1 unless it is already there
-    "$PYTHON" - "$GGUF_REPO" "$GGUF_FILE" "$1" <<'PY'
+fetch() {  # download a GGUF ($2, default the model) into $1 unless it is already there
+    "$PYTHON" - "$GGUF_REPO" "${2:-$GGUF_FILE}" "$1" <<'PY'
 import sys
 from huggingface_hub import hf_hub_download
 hf_hub_download(sys.argv[1], sys.argv[2], local_dir=sys.argv[3])
@@ -131,6 +143,34 @@ else
     ( flock 9; fetch "$CACHE_DIR/models" ) 9>"$CACHE_DIR/models/.download.lock"
 fi
 
+# Pack mode on the short profile serves the image jobs, so it fetches the projector by default
+# (a shard without one skips its share of them for good). MMPROJ_FILE=none turns it off.
+if [ -z "$MMPROJ_PATH" ] && [ -z "$MMPROJ_FILE" ] && [ -n "$PACKS_DIR" ] && [ "$PROFILE" = short ]; then
+    MMPROJ_FILE="mmproj-${GGUF_FILE%-*.gguf}-Q8_0.gguf"  # Muse-...-30B-Q8_0.gguf -> mmproj-Muse-...-30B-Q8_0.gguf
+fi
+if [ "$MMPROJ_FILE" = none ]; then MMPROJ_FILE=""; fi
+if [ -z "$MMPROJ_PATH" ] && [ -n "$MMPROJ_FILE" ]; then
+    MMPROJ_PATH="$CACHE_DIR/models/$MMPROJ_FILE"
+    if [ ! -f "$MMPROJ_PATH" ]; then
+        log "fetching the vision projector $MMPROJ_FILE"
+        ( flock 9; fetch "$CACHE_DIR/models" "$MMPROJ_FILE" ) 9>"$CACHE_DIR/models/.download.lock"
+    fi
+fi
+server_extra=()
+if [ -n "$MMPROJ_PATH" ]; then
+    [ -f "$MMPROJ_PATH" ] || { log "MMPROJ_PATH=$MMPROJ_PATH does not exist"; exit 2; }
+    server_extra+=(--mmproj "$MMPROJ_PATH" --image-max-tokens 4096)
+fi
+gen_extra=()
+if [ -n "$PACKS_DIR" ]; then
+    [ -d "$PACKS_DIR" ] || { log "PACKS_DIR=$PACKS_DIR does not exist"; exit 2; }
+    # each profile takes its own length band of every source; the long machines are a
+    # separate set of shards (SHARD/NUM_SHARDS count within the profile) with their own files
+    gen_extra+=(--packs "$PACKS_DIR" --band "$PROFILE")
+    if [ "$PROFILE" = long ]; then gen_extra+=(--name selfgen-long); fi
+fi
+# string prompts (image jobs) can hit deep regex recursion in the server's tokenizer
+ulimit -s 65536 2>/dev/null || true
 shard_sync() { "$PYTHON" "$TG_DIR/scripts/krater_sync.py" "$1" "$KRATER_CHECKPOINT_DIR" "$OUT_DIR" "$SHARD" "${@:2}"; }
 if [ -n "$KRATER" ]; then
     log "restoring shard $SHARD from $KRATER_CHECKPOINT_DIR"
@@ -138,12 +178,17 @@ if [ -n "$KRATER" ]; then
 fi
 
 server_log="$CACHE_DIR/logs/llama-server-$(printf %02d "$SHARD").log"
-log "starting llama-server: $PARALLEL sequences at once, $CTX_TOTAL KV tokens, split mode $SPLIT_MODE; log in $server_log"
-# shellcheck disable=SC2086  # LLAMA_ARGS holds extra flags
-"$LLAMA_SERVER" -m "$gguf" --host 127.0.0.1 --port "$PORT" -ngl all -sm "$SPLIT_MODE" -fa on \
-    -np "$PARALLEL" -c "$CTX_TOTAL" -kvu --kv-unified-per-slot "$SLOT_CTX" --no-webui \
-    $LLAMA_ARGS >"$server_log" 2>&1 &
-server=$!
+start_server() {
+    log "starting llama-server ($PROFILE profile): $PARALLEL sequences at once, $CTX_TOTAL KV tokens," \
+        "split mode $SPLIT_MODE; log in $server_log"
+    # shellcheck disable=SC2086  # LLAMA_ARGS holds extra flags
+    "$LLAMA_SERVER" -m "$gguf" --host 127.0.0.1 --port "$PORT" -ngl all -sm "$SPLIT_MODE" -fa on \
+        -np "$PARALLEL" -c "$CTX_TOTAL" -kvu --kv-unified-per-slot "$SLOT_CTX" --no-webui \
+        --metrics -cram "$CACHE_RAM_MIB" ${server_extra[@]+"${server_extra[@]}"} \
+        $LLAMA_ARGS >"$server_log" 2>&1 &
+    server=$!
+}
+start_server
 gen=""
 syncer=""
 stop_syncer() {  # a save in progress finishes first, so two saves never write the same piece
@@ -177,18 +222,30 @@ if [ -n "$KRATER" ]; then
 fi
 
 "$PYTHON" "$TG_DIR/scripts/generate_selfdata.py" --backend llama-server --server-url "http://127.0.0.1:$PORT" \
-    --shard "$SHARD" --num-shards "$NUM_SHARDS" --out-dir "$OUT_DIR" "$@" &
+    --shard "$SHARD" --num-shards "$NUM_SHARDS" --out-dir "$OUT_DIR" ${gen_extra[@]+"${gen_extra[@]}"} "$@" &
 gen=$!
 
-set +e
-wait -n "$server" "$gen"
-code=$?
-set -e
-if kill -0 "$gen" 2>/dev/null; then
+while :; do
+    set +e
+    wait -n "$server" "$gen"
+    code=$?
+    set -e
+    if ! kill -0 "$gen" 2>/dev/null; then
+        break
+    fi
+    # the server ended first: if it never came up with the big pool, retry once with the smaller one
+    if [ "$CTX_TOTAL" -gt "$CTX_FALLBACK" ] && ! grep -q "server is listening" "$server_log"; then
+        log "llama-server did not start with $CTX_TOTAL KV tokens (exit $code); the end of its log:"
+        tail -n 20 "$server_log"
+        CTX_TOTAL="$CTX_FALLBACK"
+        mv "$server_log" "$server_log.failed"
+        start_server
+        continue
+    fi
     log "llama-server stopped (exit $code); the end of its log:"
     tail -n 40 "$server_log"
     exit 1
-fi
+done
 gen=""
 grep -E "EOG token|n_ctx_slot" "$server_log" | sed 's/^/    llama-server: /' || true
 if [ -n "$KRATER" ] && [ "$code" -eq 0 ]; then

@@ -1,0 +1,2 @@
+{"query": "Create a nested loop to print every combination of numbers 0-9", "answer": "for i in range(10): ...", "resource": "evolinstruct", "lang": "python"}
+{"query": "Fix this SQL query to join two tables on user_id", "answer": "SELECT ...", "resource": "so", "lang": "sql"}

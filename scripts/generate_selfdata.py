@@ -35,6 +35,14 @@ Two backends produce the same rows:
                 (see apptainer/README.md). Prompts go in and answers come back as
                 token ids, with the same samplers and stop tokens as the vLLM path
 
+With --packs the prompts come from prompt-pack files (packs/<source>.jsonl.gz,
+built by scripts/build_packs.py) instead of a Hugging Face dataset: every node
+reads all pack files but keeps only the jobs whose crc32(id) lands on its
+shard, the sources are interleaved by weight in a deterministic shuffled
+order, and each job gets the date, the reasoning effort and the output cap of
+its kind before it is answered (job types: single, chain, agentcut, self,
+persona, doctask, image).
+
     python scripts/generate_selfdata.py --config configs/pilot.yaml \
         --backend llama-server --out-dir /data/selfgen --shard 3 --num-shards 15
 
@@ -49,8 +57,12 @@ from __future__ import annotations
 import argparse
 import ast
 import atexit
+import base64
+import binascii
 import collections
 import concurrent.futures
+import datetime
+import gzip
 import hashlib
 import itertools
 import json
@@ -88,13 +100,22 @@ def _tools(row: dict) -> list | None:
 
 
 def prompts(dataset: str, split: str, shard: int, num_shards: int, passes: int = 1):
-    """Yield (messages, tools): the system and first user turn of each row, `passes` times over."""
+    """Yield (messages, tools): the system and first user turn of each row, `passes` times over.
+
+    When the dataset has at least as many data files as shards, each shard
+    reads whole files by index instead of streaming everything and dropping
+    rows modulo the shard count; otherwise rows are assigned modulo as before."""
     from datasets import load_dataset
     ds = load_dataset(dataset, split=split, streaming=True)
+    if num_shards and _has_files(ds, num_shards):
+        ds = ds.shard(num_shards, shard, contiguous=True)
+        row_filter = lambda i: True
+    else:
+        row_filter = lambda i: i % num_shards == shard
     for _ in range(passes):
         found = False
         for i, row in enumerate(ds):
-            if i % num_shards != shard:
+            if not row_filter(i):
                 continue
             msgs = row.get("messages") or row.get("conversations") or []
             out = []
@@ -111,6 +132,16 @@ def prompts(dataset: str, split: str, shard: int, num_shards: int, passes: int =
                 yield out, _tools(row)
         if not found:
             return
+
+
+def _has_files(ds, num_shards: int) -> bool:
+    """True when the dataset has at least one data file per shard, so whole
+    files can be assigned instead of streaming every row on every node."""
+    try:
+        n = ds.n_shards
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return isinstance(n, int) and n >= num_shards > 1
 
 
 def _text(content) -> str:
@@ -570,6 +601,908 @@ def parse_mix(spec: str) -> list[tuple[str, float]]:
     return [(k, float(v)) for k, v in pairs]
 
 
+# ---------------------------------------------------------------- pack jobs
+
+# Effort distributions per kind (low, medium, high, xhigh) and per-effort
+# output caps. A job's own `effort` and `max_new` fields win.
+EFFORTS = ("low", "medium", "high", "xhigh")
+DEFAULT_EFFORTS_BY_KIND = {
+    "chat": ".40/.35/.20/.05", "self": ".40/.35/.20/.05", "persona": ".40/.35/.20/.05",
+    "translate": ".40/.35/.20/.05", "code": ".15/.35/.35/.15", "math": ".10/.30/.35/.25",
+    "science": ".10/.30/.35/.25", "tool": ".25/.40/.30/.05", "agent": ".25/.40/.30/.05",
+    "long": ".35/.35/.20/.10", "longwrite": ".50/.50/0/0", "if": ".30/.40/.30/0",
+    "safety": ".30/.40/.30/0", "image": ".30/.40/.25/.05",
+}
+DEFAULT_MAX_NEW_BY_EFFORT = {"low": 4096, "medium": 8192, "high": 16384, "xhigh": 24576}
+JOB_TYPES = ("single", "chain", "agentcut", "self", "persona", "doctask", "image")
+
+# Dates spread over the window the teacher is expected to know about, starting
+# the month after its knowledge cutoff.
+DATE_FIRST = datetime.date(2026, 3, 1)
+DATE_DAYS = (datetime.date(2027, 12, 31) - DATE_FIRST).days + 1
+
+
+def sample_date(job_id: str) -> str:
+    """The current_date of a job, drawn deterministically from its id: uniform
+    over the date window rendered YYYY-MM-DD, and "" for 5% of jobs (the chat
+    template then drops the current-date line)."""
+    rng = random.Random(f"date:{job_id}")
+    if rng.random() < 0.05:
+        return ""
+    return (DATE_FIRST + datetime.timedelta(days=rng.randrange(DATE_DAYS))).isoformat()
+
+
+def parse_efforts(spec: str) -> tuple[float, float, float, float]:
+    """A kind's low/medium/high/xhigh weights, e.g. ".40/.35/.20/.05"."""
+    try:
+        weights = tuple(float(x) for x in spec.split("/"))
+    except ValueError:
+        raise ValueError(f"effort weights {spec!r} must be four numbers") from None
+    if len(weights) != len(EFFORTS) or min(weights) < 0 or sum(weights) <= 0:
+        raise ValueError(f"effort weights {spec!r} must be four nonnegative numbers, one of them positive")
+    return weights
+
+
+def efforts_by_kind(spec) -> dict[str, tuple]:
+    """Effort weights per kind from a config mapping (or a JSON string of one),
+    with the defaults for kinds it does not name. Values may themselves be a
+    slash string."""
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except json.JSONDecodeError:
+            raise ValueError(f"effort weights must be a JSON object of kind weights, got {spec!r}") from None
+    out = {kind: parse_efforts(spec_str) for kind, spec_str in DEFAULT_EFFORTS_BY_KIND.items()}
+    for kind, weights in (spec or {}).items():
+        out[kind] = weights if isinstance(weights, tuple) else parse_efforts(str(weights))
+    return out
+
+
+def draw_effort(weights_per_kind: dict, kind: str, rng: random.Random) -> str:
+    weights = weights_per_kind.get(kind) or weights_per_kind.get("chat")
+    return rng.choices(EFFORTS, weights=weights)[0]
+
+
+def caps_of(args) -> dict[str, int]:
+    """Per-effort output caps: the config mapping `generate.max_new_by_effort`
+    or the built-in defaults; a job's own max_new wins at request time."""
+    raw = getattr(args, "max_new_by_effort", None) or DEFAULT_MAX_NEW_BY_EFFORT
+    return {eff: int(v) for eff, v in raw.items()}
+
+
+def caps_of_json(args) -> dict[str, int]:
+    """caps_of with the JSON flag folded in: CLI/config values win over the
+    defaults."""
+    raw = getattr(args, "max_new_by_effort", None)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            raise SystemExit("--max-new-by-effort must be a JSON object of positive integers") from None
+    raw = raw or {}
+    if not isinstance(raw, dict) or not all(isinstance(v, int) and v > 0 for v in raw.values()):
+        raise SystemExit("--max-new-by-effort must be a JSON object of positive integers")
+    return {**DEFAULT_MAX_NEW_BY_EFFORT, **{str(k): int(v) for k, v in raw.items()}}
+
+
+def mine(job_id, shard: int, num_shards: int) -> bool:
+    """Whether a pack job belongs to this shard: crc32(id) % num_shards."""
+    return isinstance(job_id, str) and bool(job_id) and \
+        binascii.crc32(job_id.encode("utf-8")) % max(num_shards, 1) == shard
+
+
+class PackSource:
+    """One pack source (its jsonl[.gz] files) read in a deterministic
+    per-shard shuffled order, shuffling within a bounded buffer so memory
+    stays small no matter how large the pack is.
+
+    Every node reads all pack files but yields only the jobs whose crc32(id)
+    lands on its shard. `alive` turns False when the source runs out, so the
+    mixture can drop it. The shuffle of each window depends only on the file
+    contents, the shard and the seed, so a rebuilt stream reads the same jobs
+    in the same order."""
+
+    def __init__(self, name: str, files: list[str], shard: int, num_shards: int, seed: str,
+                 buffer_jobs: int = 50000):
+        self.name, self.files = name, files
+        self.shard, self.num_shards, self.rng_seed = shard, num_shards, seed
+        self.buffer = max(1, buffer_jobs)
+        self.alive = bool(files)
+        self.handed = 0  # jobs handed out so far, for deterministic window seeds
+        self._window: list[dict] = []
+        self._at = 0  # index of the next job to hand out in _window
+        self._stream_gen = None  # one pass over the files, shared by all windows
+
+    def _stream(self):
+        """All this shard's jobs, in pack file order. A file that cannot be
+        read stops the run (a half-present pack would skip work silently);
+        a line that is not valid JSON is skipped."""
+        for path in self.files:
+            opener = gzip.open if path.endswith(".gz") else open
+            try:
+                with opener(path, "rt", encoding="utf-8", errors="replace") as fp:
+                    for line in fp:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            job = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(job, dict) and mine(job.get("id"), self.shard, self.num_shards):
+                            yield job
+            except (OSError, EOFError, gzip.BadGzipFile, UnicodeDecodeError, ValueError) as e:
+                raise SystemExit(f"pack source {self.name}: cannot read {path}: {e}") from None
+
+    def _next_window(self) -> bool:
+        """Fill _window with the next `buffer` jobs of the pack, shuffled."""
+        if self._stream_gen is None:
+            self._stream_gen = self._stream()
+        batch = list(itertools.islice(self._stream_gen, self.buffer))
+        if not batch:
+            self.alive = False
+            return False
+        random.Random(f"{self.rng_seed}:{self.shard}:{self.handed // self.buffer}").shuffle(batch)
+        self._window, self._at = batch, 0
+        return True
+
+    def next_job(self) -> dict | None:
+        if self._at >= len(self._window) and not self._next_window():
+            return None
+        job = self._window[self._at]
+        self._at += 1
+        self.handed += 1
+        return job
+
+
+def pack_files(packs_dir: str, source: str) -> list[str]:
+    """A source's pack files, e.g. packs/wildchat.jsonl.gz, in sorted order."""
+    found = []
+    for name in (f"{source}.jsonl.gz", f"{source}.jsonl"):
+        path = os.path.join(packs_dir, name)
+        if os.path.isfile(path):
+            found.append(path)
+    for name in sorted(os.listdir(packs_dir)) if os.path.isdir(packs_dir) else []:
+        if re.fullmatch(rf"{re.escape(source)}\.\d+\.(jsonl\.gz|jsonl)", name):
+            found.append(os.path.join(packs_dir, name))
+    if not found:
+        raise SystemExit(f"no pack files for source {source!r} in {packs_dir}")
+    return sorted(set(found))
+
+
+def parse_pack_mix(spec: str) -> list[tuple[str, float]]:
+    """generate.mix as "source:weight,source:weight"; every weight needed."""
+    out = []
+    for part in (x.strip() for x in spec.split(",")):
+        if not part:
+            continue
+        name, sep, weight = part.rpartition(":")
+        try:
+            out.append((name or part, float(weight) if sep else 1.0))
+        except ValueError:
+            raise ValueError(f"pack mix {part!r} is not source:weight") from None
+    if not out:
+        raise ValueError("pack mix is empty")
+    return out
+
+
+def auto_pack_mix(packs_dir: str) -> list[tuple[str, float]]:
+    """The mix from the packs' MANIFEST.json: each source weighted by its
+    `weight`, or by the jobs it kept, so every source runs dry at about the
+    same time and the registry quotas set the proportions."""
+    path = os.path.join(packs_dir, "MANIFEST.json")
+    if not os.path.isfile(path):
+        raise SystemExit(f"--mix auto needs {path}; give --mix source:weight,... instead")
+    with open(path, encoding="utf-8") as f:
+        manifest = json.load(f)
+    out = []
+    for src in manifest.get("sources") or []:
+        weight = src.get("weight") if src.get("weight") is not None else src.get("kept") or 0
+        if weight > 0 and not src.get("error"):
+            out.append((src["name"], float(weight)))
+    if not out:
+        raise SystemExit(f"no usable sources in {path}")
+    return out
+
+
+def pack_mix_stream(sources: list[PackSource], weights: list[float], rng: random.Random):
+    """Interleave pack sources by weight, deterministically on each shard.
+
+    A source that runs out drops out of the mix; when all are exhausted the
+    stream ends (the shard then finishes cleanly). Draws are made per job with
+    the reserved-weights shortcut: when only one source is left, it is dripped
+    without further RNG calls until it, too, runs dry."""
+    alive = list(zip(sources, weights, strict=True))
+
+    def take_one():
+        while alive:
+            src, _w = alive[rng.choices(range(len(alive)), weights=[w for _, w in alive])[0]]
+            job = src.next_job()
+            if job is not None:
+                return job
+            alive[:] = [(s, w) for s, w in alive if s is not src]
+        return None
+
+    while True:
+        job = take_one()
+        if job is None:
+            return
+        yield job
+
+
+def finished_ids(path: str) -> set[tuple[str, int]]:
+    """The (pack id, sample) pairs a shard has already written, so a resumed
+    run skips finished jobs and finished samples of multi-sample jobs. Rows
+    without pack_id (the Hugging Face mode) are ignored."""
+    done = set()
+    if not os.path.exists(path):
+        return done
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            pid = row.get("pack_id")
+            if isinstance(pid, str) and pid:
+                done.add((pid, int(row.get("sample") or 1)))
+    return done
+
+
+def row_meta(job: dict, date: str, effort: str, sample: int | None, prompt_index: int | None,
+             **extra) -> dict:
+    """The generated-row fields a pack job adds to its row (section 1.2).
+    `date` may be "" and `lang` None; both are kept, all other missing
+    values (e.g. tools-only rows without a licence field) are dropped."""
+    row = {"source": job.get("source"), "licence": job.get("licence"), "kind": job.get("kind"),
+           "lang": job.get("lang"), "pack_id": job.get("id"), "effort": effort, "date": date,
+           "job": job.get("job") or "single", "prompt_index": prompt_index,
+           "primary_id": job.get("id") or prompt_id(job.get("messages") or "")}
+    if sample is not None and sample != 1:
+        row["sample"] = sample
+    row.update(extra)
+    return {k: v for k, v in row.items() if v is not None or k in ("lang", "date")}
+
+
+# ------------------------------------------------------- pack job execution
+
+SENTINEL = "SENTINEL"  # marks the user turn while sampling a self-instruct user message
+SELF_MAX_TRIES = 8      # rejected self samples before the job is dropped
+SELF_WINDOW = 20000     # accepted self prompts kept for near-duplicate checks
+ANSWER_MARKERS = ("sure,", "the answer is", "here is", "here's", "i cannot", "i'm sorry",
+                  "as an ai", "to answer", "of course")
+# The fixed media marker llama-server replaces with each image (LLAMA_MEDIA_MARKER when set).
+MEDIA_MARKER = os.environ.get("LLAMA_MEDIA_MARKER", "<__media__>")
+IMAGE_RE = re.compile(r"<\|patch\|>")
+ATEM_CALLS = re.compile(r"<atem:function_calls>\s*(.*?)\s*</atem:function_calls>", re.DOTALL)
+ATEM_INVOKE = re.compile(r'<atem:invoke name="([^"]*)"\s*>\s*(.*?)\s*</atem:invoke>', re.DOTALL)
+ATEM_PARAM = re.compile(r'<atem:parameter name="([^"]*)"\s*>\s*(.*?)\s*</atem:parameter>', re.DOTALL)
+
+
+class Ask:
+    """One teacher request. `ids` is a token-id prompt; `text` a string prompt
+    (self sampling, image jobs) with optional `images` (base64) and `stop_strs`."""
+
+    def __init__(self, ids=None, text=None, images=(), max_new=4096, sampling=None,
+                 stop_strs=(), seed=0, tag=""):
+        self.ids, self.text, self.images = ids, text, list(images)
+        self.max_new, self.sampling = max_new, dict(sampling or {})
+        self.stop_strs, self.seed, self.tag = list(stop_strs), seed, tag
+
+
+class Row:
+    """A finished row: prompt `ids` (None for image rows, which carry `prompt`
+    and `answer` text instead), pack metadata, the generated `new` tokens."""
+
+    def __init__(self, ids, meta, new, finish="stop", answer=None, prompt=None):
+        self.ids, self.meta, self.new, self.finish = ids, meta, list(new), finish
+        self.answer, self.prompt = answer, prompt
+
+
+class Ctx:
+    """Rendered-prompt context shared by all jobs of one shard."""
+
+    def __init__(self, args, tok, notes, weights, caps, sample, stop_ids):
+        self.args, self.tok, self.notes = args, tok, notes
+        self.weights, self.caps, self.sample = weights, caps, sample
+        self.stop_ids = stop_ids
+        self.rng = random.Random(f"{args.seed}:{args.shard}:pack")
+        self.self_prompts: collections.deque = collections.deque()
+        self.self_grams: collections.Counter = collections.Counter()
+
+    def render(self, msgs, tools=None, effort=None, date=None, tokenize=True):
+        tkw = dict(json.loads(self.args.template_kwargs))
+        if date is not None:
+            tkw["current_date"] = date
+        if effort is not None and self.args.strength_key:
+            tkw[self.args.strength_key] = effort
+        if tools:
+            tkw["tools"] = tools
+        try:
+            out = self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=tokenize, **tkw)
+        except Exception:  # noqa: BLE001 - the pack row cannot be rendered
+            return None
+        if tokenize and not isinstance(out, str) and hasattr(out, "input_ids"):
+            out = out["input_ids"]
+        return out
+
+    def room(self) -> int:
+        return self.args.max_model_len - 1024  # every pack prompt must leave room to answer
+
+    def cap(self, job, effort, prompt_len=None):
+        """The job's own cap wins; otherwise the per-effort cap, and never more
+        than the slot leaves below the prompt."""
+        cap = int(job.get("max_new") or self.caps.get(effort) or self.args.max_new)
+        if prompt_len is not None:
+            cap = min(cap, self.args.max_model_len - prompt_len)
+        return max(1, cap)
+
+    def effort(self, job, sample_no=1):
+        """The job's own effort, or one drawn from its kind's weights with an
+        RNG keyed by the job, so a resumed run gives every job the same effort."""
+        if job.get("effort") not in (None, ""):
+            return job["effort"]
+        rng = random.Random(f"{self.args.seed}:effort:{job.get('id')}:{sample_no}")
+        return draw_effort(self.weights, job.get("kind") or "chat", rng)
+
+    def seed_of(self, job_id, sample_no, stage):
+        return binascii.crc32(f"{self.args.seed}:{job_id}:{sample_no}:{stage}".encode()) % 2 ** 31
+
+    def remember(self, text: str):
+        grams = ngrams_w8(text)
+        self.self_prompts.append(grams)
+        self.self_grams.update(grams)
+        while len(self.self_prompts) > SELF_WINDOW:
+            self.self_grams.subtract(self.self_prompts.popleft())
+
+    def near_duplicate(self, text: str) -> bool:
+        grams = ngrams_w8(text)
+        if not grams:
+            return False
+        hits = sum(1 for g in grams if self.self_grams[g] > 0)
+        return hits / len(grams) > 0.5
+
+    def images(self, job):
+        """Base64 payloads of a job's images, or None when one is missing."""
+        out = []
+        for sha in job.get("images") or ():
+            hits = sorted(glob_images(self.args.packs, sha))
+            if not hits:
+                self.notes["images missing"] += 1
+                return None
+            with open(hits[0], "rb") as f:
+                out.append(base64.b64encode(f.read()).decode("ascii"))
+        return out
+
+
+def ngrams_w8(text: str) -> set:
+    words = re.findall(r"\w+", text.lower())
+    return {hash(tuple(words[i:i + 8])) for i in range(len(words) - 7)}
+
+
+def glob_images(packs_dir: str, sha: str) -> list[str]:
+    import glob
+    return glob.glob(os.path.join(packs_dir, "images", f"{sha}.*"))
+
+
+def split_answer(text: str):
+    """(reasoning, content, tool_calls) or None when the answer text is
+    structural. The generated text holds the reasoning block and one or more
+    `to=...<|message|>` recipient blocks; those tokens are re-rendered by
+    the template itself when the turn moves into the history, so only the
+    plain content and the parsed tool calls survive."""
+    text = text.replace("<|start|>assistant", "").strip()
+    if not text:
+        return None
+    reasoning = None
+    m = re.search(r"to=self<\|message\|>(.*?)(?:<\|eom\|>|$)", text, re.DOTALL)
+    if m:
+        reasoning = m.group(1).strip()
+        text = text[m.end():].strip()
+    blocks = list(re.finditer(r"to=([^\r\n<|]*?)<\|message\|>(.*?)(?:<\|eom\|>|<\|eot\|>|$)",
+                              text, re.DOTALL))
+    if not blocks:
+        if "<|" in text:
+            return None  # structure the template cannot have produced
+        return reasoning, text, None  # plain answer with no recipient header
+    calls, content = [], []
+    pos = 0
+    for block in blocks:
+        if text[pos:block.start()].strip():
+            return None  # text the recipient structure does not account for
+        pos = block.end()
+        body = block.group(2).strip()
+        hit = ATEM_CALLS.search(body)
+        if hit:
+            parsed = parse_tool_calls(hit.group(1))
+            if parsed is None:
+                return None
+            calls += parsed
+            body = (body[:hit.start()] + body[hit.end():]).strip()
+        if body:
+            content.append(body)
+        elif block.group(1).strip() not in ("user", "commentary", "tool", "self", ""):
+            return None
+    if text[pos:].strip():
+        return None
+    if not content and not calls:
+        return None
+    return reasoning, "\n\n".join(content), calls or None
+
+
+def parse_tool_calls(block: str):
+    """OpenAI tool_calls from the template's <atem:function_calls> text."""
+    out = []
+    for i, invoke in enumerate(ATEM_INVOKE.finditer(block)):
+        arguments = {}
+        for param in ATEM_PARAM.finditer(invoke.group(2)):
+            raw = param.group(2)
+            try:
+                arguments[param.group(1)] = json.loads(raw)
+            except json.JSONDecodeError:
+                arguments[param.group(1)] = raw
+        if not invoke.group(1):
+            return None
+        out.append({"id": f"call_{i}", "type": "function",
+                    "function": {"name": invoke.group(1), "arguments": arguments}})
+    return out or None
+
+
+class LiveJob:
+    """A pack job being advanced by a backend: its flow generator yields Ask
+    objects and returns the final Row on StopIteration."""
+
+    def __init__(self, flow):
+        self.flow, self.ask, self.row = flow, None, None
+        self._advance(None)
+
+    def _advance(self, response):
+        try:
+            self.ask = self.flow.send(response)
+        except StopIteration as e:
+            self.ask = None
+            self.row = e.value
+
+    def deliver(self, tokens, text, finish):
+        """Feed one answer in; returns the next Ask, or None when the job
+        ended (take .row)."""
+        self._advance((tokens, text, finish))
+        return self.ask
+
+
+def single_flow(job, ctx, date, effort, sample_no):
+    """single (and agentcut): answer the given conversation once."""
+    msgs, tools = job["messages"], job.get("tools")
+    ids = ctx.render(msgs, tools, effort=effort, date=date)
+    if ids is None:
+        ctx.notes["jobs unrenderable"] += 1
+        return None
+    if len(ids) > ctx.room():
+        ctx.notes["prompts skipped as overlong"] += 1
+        return None
+    tokens, _text, finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
+                                     seed=ctx.seed_of(job["id"], sample_no, 0))
+    if not tokens:
+        ctx.notes["empty answers"] += 1
+        return None
+    ids = list(ids)
+    return Row(ids, row_meta(job, date, effort, sample_no, None), tokens, finish)
+
+
+def chain_flow(job, ctx, date, effort, sample_no):
+    """chain: answer each user turn in order, appending the answers with their
+    reasoning stripped exactly as the template renders history."""
+    system = [m for m in job["messages"] if m["role"] in ("system", "developer")]
+    turns = job.get("turns") or []
+    if not turns:
+        ctx.notes["chain jobs without turns"] += 1
+        return None
+    tools, history, prompt_ids = job.get("tools"), [], None
+    for turn in turns:
+        conv = [*system, *history, {"role": "user", "content": turn}]
+        ids = ctx.render(conv, tools, effort=effort, date=date)
+        if ids is None or len(ids) > ctx.room():
+            ctx.notes["chain conversations unrenderable"] += 1
+            return None
+        prompt_ids = list(ids)
+        tokens, _text, _finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
+                                          seed=ctx.seed_of(job["id"], sample_no, len(history)))
+        answer = history_answer(_text)
+        if not answer["content"] and not answer.get("tool_calls"):
+            ctx.notes["empty answers"] += 1
+            return None
+        history += [conv[-1], answer]
+    # the final row is the last rendered prompt plus the teacher's last answer
+    return Row(prompt_ids, row_meta(job, date, effort, sample_no, None), tokens, _finish)
+
+
+def answer_text(ctx, tokens) -> str:
+    """The teacher's answer as text, with its stop tokens removed."""
+    while tokens and tokens[-1] in ctx.stop_ids:
+        tokens = tokens[:-1]
+    return ctx.tok.decode(tokens).strip()
+
+
+def history_answer(text: str) -> dict:
+    """An assistant history message built from a raw answer: its reasoning is
+    kept as `reasoning_content` and its tool calls as `tool_calls`, exactly as
+    the template renders history. `content` is empty for a structural answer
+    (nothing the template could re-render)."""
+    parts = split_answer(text)
+    if parts is None:
+        return {"role": "assistant", "content": ""}
+    reasoning, content, calls = parts
+    msg = {"role": "assistant", "content": content or ""}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    if calls:
+        msg["tool_calls"] = calls
+    return msg
+
+
+def answer_text_from_tokens(tok, tokens) -> str:
+    """Raw decode of a server answer (stop tokens stay: the flow decides)."""
+    return tok.decode(tokens) if tokens else ""
+
+
+def _self_system(rng) -> str:
+    """One domain x language instruction for Magpie-style user-message sampling.
+    Drawn from a config list (`generate.self_prompts`) when set; otherwise from
+    the built-in instruction list."""
+    prompts = getattr(_self_system, "list", None)
+    if prompts is None:
+        loaded = json.loads(os.environ.get("TG_SELF_PROMPTS", "null"))
+        if isinstance(loaded, list) and loaded:
+            prompts = loaded
+        elif isinstance(getattr(_self_system, "file", None), str):
+            with open(_self_system.file, encoding="utf-8") as f:
+                prompts = [line.strip() for line in f if line.strip()]
+            if not prompts:
+                raise SystemExit(f"no self-sampling instructions in {_self_system.file}")
+        else:
+            _self_system.list = []
+            return _builtin_self_system(rng)
+        _self_system.list = prompts
+    return rng.choice(prompts) if prompts else _builtin_self_system(rng)
+
+
+# Built-in Magpie system prompts: an assistant-directed domain x language
+# instruction, so the teacher's sampled user turns cover many fields and
+# languages. A config list (generate.self_prompts) replaces them.
+SELF_DOMAINS = (
+    "everyday cooking and nutrition", "travel planning", "home repair and maintenance",
+    "personal finance and budgeting", "gardening", "pets and animal care", "health and fitness",
+    "mental wellbeing and habits", "parenting", "relationships and etiquette",
+    "writing emails, letters and messages", "creative writing and storytelling", "poetry",
+    "grammar, style and editing", "learning languages", "translation between languages",
+    "school mathematics", "university mathematics", "statistics and data analysis", "physics",
+    "chemistry", "biology and medicine", "earth science and climate", "astronomy",
+    "history", "geography and cultures", "philosophy and ethics", "law and everyday legal questions",
+    "economics and business", "marketing and sales", "careers, job applications and interviews",
+    "Python programming", "web development", "systems programming in C, C++ or Rust",
+    "databases and SQL", "shell scripting and Linux administration", "debugging code",
+    "machine learning", "computer hardware and troubleshooting", "spreadsheets and office software",
+    "music and instruments", "film, books and games", "sports", "puzzles, riddles and logic",
+    "product comparisons and shopping decisions", "DIY crafts and making things",
+)
+SELF_LANGS = (
+    ("English", 30), ("Chinese", 6), ("Spanish", 5), ("French", 4), ("German", 4), ("Portuguese", 3),
+    ("Russian", 3), ("Japanese", 3), ("Arabic", 3), ("Hindi", 3), ("Korean", 2), ("Italian", 2),
+    ("Indonesian", 2), ("Turkish", 2), ("Vietnamese", 2), ("Polish", 2), ("Dutch", 2),
+    ("Ukrainian", 1), ("Croatian", 1), ("Serbian", 1), ("Czech", 1), ("Swedish", 1), ("Greek", 1),
+    ("Hebrew", 1), ("Persian", 1), ("Thai", 1), ("Bengali", 1), ("Swahili", 1), ("Romanian", 1),
+    ("Hungarian", 1),
+)
+
+
+def _builtin_self_system(rng) -> str:
+    lang = rng.choices([name for name, _ in SELF_LANGS], weights=[w for _, w in SELF_LANGS])[0]
+    return (f"You are a helpful assistant. Most people who write to you need help with "
+            f"{rng.choice(SELF_DOMAINS)}, and they usually write in {lang}.")
+
+
+def self_flow(job, ctx, date, effort, sample_no):
+    """self (Magpie): sample a user message from the teacher itself, then
+    answer it as a fresh conversation. The sampled user text is kept in the
+    row (it is the teacher's own output). The pre-query prefix is sent as
+    token ids, so the server adds no second BOS and stops at the end-of-message
+    token like any other request."""
+    rng = random.Random(f"{ctx.args.seed}:self:{job['id']}:{sample_no}")
+    system = _self_system(rng)
+    prefix = ctx.render([{"role": "system", "content": system},
+                         {"role": "user", "content": SENTINEL}], date=date, tokenize=False)
+    if not isinstance(prefix, str) or SENTINEL not in prefix:
+        ctx.notes["self templates unusable"] += 1
+        return None
+    head, tail = prefix.split(SENTINEL, 1)
+    stop_str = tail.split("<|start|>", 1)[0] or "<|eot|>"
+    head_ids = ctx.tok.encode(head, add_special_tokens=False)
+    for attempt in range(SELF_MAX_TRIES):
+        tokens, text, finish = yield Ask(ids=head_ids, max_new=512, tag="sample",
+                                         seed=ctx.seed_of(job["id"], sample_no, 100 + attempt),
+                                         sampling={"temperature": 1.0, "top_p": 1.0, "top_k": 0})
+        question = (text or "").split(stop_str, 1)[0].strip()
+        low = question.lower()
+        if (finish == "length" or len(question) < 12 or "<|" in question
+                or any(low.startswith(m) for m in ANSWER_MARKERS) or ctx.near_duplicate(question)):
+            ctx.notes["self samples rejected"] += 1
+            continue
+        ctx.remember(question)
+        conv = [{"role": "system", "content": system}, {"role": "user", "content": question}]
+        ids = ctx.render(conv, effort=effort, date=date)
+        if ids is None:
+            ctx.notes["jobs unrenderable"] += 1
+            return None
+        if len(ids) > ctx.room():
+            ctx.notes["prompts skipped as overlong"] += 1
+            return None
+        tokens, _t, finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
+                                       seed=ctx.seed_of(job["id"], sample_no, 1))
+        if not tokens:
+            ctx.notes["empty answers"] += 1
+            return None
+        meta = row_meta(job, date, effort, sample_no, None, user=question)
+        return Row(list(ids), meta, tokens, finish)
+    ctx.notes["self jobs dropped after rejected samples"] += 1
+    return None
+
+
+def persona_flow(job, ctx, date, effort, sample_no):
+    """persona: stage 1 has the teacher write the request the persona would
+    send (low effort, 400 tokens); stage 2 answers it as a fresh conversation.
+    The persona instruction is not part of the final row."""
+    persona, topic, lang = job.get("persona"), job.get("topic"), job.get("lang")
+    prompt = (f"Write one realistic request that the following person would send to an AI "
+              f"assistant about the topic given. Return only the request text, nothing else.\n\n"
+              f"Person: {persona}\nTopic: {topic}\n"
+              + (f"Write the request in {lang}.\n" if lang else ""))
+    ids = ctx.render([{"role": "user", "content": prompt}], effort="low", date=date)
+    if ids is None or len(ids) > ctx.room():
+        ctx.notes["jobs unrenderable"] += 1
+        return None
+    tokens, _t, _f = yield Ask(ids=ids, max_new=400, seed=ctx.seed_of(job["id"], sample_no, 0))
+    request = history_answer(_t)["content"].strip()
+    if not request or len(request) < 12 or "<|" in request:
+        ctx.notes["persona requests rejected"] += 1
+        return None
+    conv = [{"role": "user", "content": request}]
+    ids = ctx.render(conv, effort=effort, date=date)
+    if ids is None:
+        ctx.notes["jobs unrenderable"] += 1
+        return None
+    if len(ids) > ctx.room():
+        ctx.notes["prompts skipped as overlong"] += 1
+        return None
+    tokens, _t, finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
+                                  seed=ctx.seed_of(job["id"], sample_no, 1))
+    if not tokens:
+        ctx.notes["empty answers"] += 1
+        return None
+    return Row(list(ids), row_meta(job, date, effort, sample_no, None), tokens, finish)
+
+
+def doctask_flow(job, ctx, date, effort, sample_no):
+    """doctask: stage 1 asks for 3-5 diverse tasks on the document (low effort,
+    JSON list of {request, type}); stage 2 asks and answers them in order in a
+    conversation whose document placement follows one of four layout variants:
+    70% the document joins its task in the user turn, 15% it is a tool result,
+    10% the question is asked before and after the document, 5% it is in the
+    system message."""
+    doc = job.get("doc")
+    if not isinstance(doc, str) or not doc.strip():
+        ctx.notes["doctask jobs without a document"] += 1
+        return None
+    lang = job.get("lang")
+    ask = ("Below is a document. Write 3 to 5 diverse tasks that can be answered from it: "
+           "a question needing evidence from far-apart parts, a summary of a given length, "
+           "an extraction into a table or JSON, a comparison, a critique, a timeline, or a "
+           "quote location. "
+           + (f"Write at least one task in {lang}. " if lang else "")
+           + 'Return only a JSON list of objects with the keys "request" and "type".')
+    ids = ctx.render([{"role": "user", "content": f"{ask}\n\n<Document>\n{doc}\n</Document>"}],
+                    effort="low", date=date)
+    if ids is None or len(ids) > ctx.room():
+        ctx.notes["jobs unrenderable"] += 1
+        return None
+    tokens, _t, _f = yield Ask(ids=ids, max_new=1024, seed=ctx.seed_of(job["id"], sample_no, 0))
+    tasks = parse_json_list(history_answer(_t)["content"])
+    if not tasks or len(tasks) < 3:
+        ctx.notes["doctask task lists rejected"] += 1
+        return None
+    variant = random.Random(f"{ctx.args.seed}:layout:{job['id']}:{sample_no}").choices(
+        ("in_turn", "tool", "around", "system"), weights=(0.70, 0.15, 0.10, 0.05))[0]
+    history, system, tools = [], [], None
+    if variant == "system":
+        system = [{"role": "system", "content": f"Use this document:\n\n{doc}"}]
+    if variant == "tool":
+        tools = [{"type": "function", "function": {
+            "name": "get_document", "description": "Return the document the tasks refer to.",
+            "parameters": {"type": "object", "properties": {}}}}]
+    prompt_ids, tokens, finish = None, [], "length"
+    for i, task in enumerate(tasks):
+        request = task if isinstance(task, str) else task.get("request")
+        if not isinstance(request, str) or not request.strip():
+            continue
+        if variant == "tool" and not history:
+            # the first task is asked first; the assistant fetches the document once
+            history = [{"role": "user", "content": request},
+                       {"role": "assistant", "tool_calls": [
+                           {"id": "call_0", "type": "function",
+                            "function": {"name": "get_document", "arguments": {}}}]},
+                       {"role": "tool", "name": "get_document", "tool_call_id": "call_0",
+                        "content": doc}]
+            conv = list(history)
+        elif variant == "tool":
+            conv = [*history, {"role": "user", "content": request}]
+        elif variant == "system":
+            conv = [*system, *history, {"role": "user", "content": request}]
+        elif variant == "around":
+            conv = [*history,
+                    {"role": "user",
+                     "content": f"{request}\n\n<Document>\n{doc}\n</Document>\n\n{request}"}
+                    if i == 0 else {"role": "user", "content": request}]
+        else:  # in_turn: the document travels with the first task only
+            conv = [*history,
+                    {"role": "user", "content": f"{request}\n\n<Document>\n{doc}\n</Document>"}
+                    if i == 0 else {"role": "user", "content": request}]
+        ids = ctx.render(conv, tools, effort=effort, date=date)
+        if ids is None or len(ids) > ctx.room():
+            ctx.notes["chain conversations unrenderable"] += 1
+            return None
+        prompt_ids = list(ids)
+        tokens, _text, finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
+                                          seed=ctx.seed_of(job["id"], sample_no, i))
+        answer = history_answer(_text)
+        if not answer["content"]:
+            ctx.notes["empty answers"] += 1
+            return None
+        if conv[-1]["role"] == "user":  # the tool layout's first turn is already in history
+            history.append(conv[-1])
+        history.append(answer)
+    if prompt_ids is None:
+        ctx.notes["doctask task lists rejected"] += 1
+        return None
+    return Row(prompt_ids, row_meta(job, date, effort, sample_no, None), tokens, finish)
+
+
+def image_flow(job, ctx, date, effort, sample_no):
+    """image: render the conversation as text, replace each image block the
+    template emits by the server's media marker and send the images as base64
+    (llama-server only; the vllm path refuses image jobs). The row carries no
+    token ids: the server inserts its own image tokens, so the row keeps the
+    rendered prompt and the answer text instead."""
+    if ctx.vllm:
+        ctx.notes["image jobs need llama-server"] += 1
+        return None
+    if getattr(ctx, "vision", True) is False:
+        ctx.notes["image jobs skipped: no projector"] += 1
+        return None
+    images = ctx.images(job)
+    if images is None:
+        return None
+    text = ctx.render(job.get("messages") or [], job.get("tools"), effort=effort, date=date,
+                      tokenize=False)
+    if not isinstance(text, str):
+        ctx.notes["jobs unrenderable"] += 1
+        return None
+    parts = IMAGE_RE.split(text)
+    if len(parts) - 1 != len(images):
+        ctx.notes["image blocks missing"] += 1
+        return None
+    prompt = MEDIA_MARKER.join(parts)
+    tokens, _t, finish = yield Ask(text=prompt, images=images,
+                                   max_new=ctx.cap(job, effort),
+                                   seed=ctx.seed_of(job["id"], sample_no, 0))
+    if not tokens:
+        ctx.notes["empty answers"] += 1
+        return None
+    meta = row_meta(job, date, effort, sample_no, None, images=job.get("images"))
+    row = Row(None, meta, tokens, finish)
+    row.prompt, row.answer = prompt, answer_text(ctx, tokens)
+    return row
+
+
+def parse_json_list(text: str):
+    """A JSON list an LLM was asked for, tolerating code fences and surrounding prose."""
+    text = text.strip()
+    if "```" in text:
+        block = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+        if block:
+            text = block.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("["), text.rfind("]")
+        if start < 0 or end <= start:
+            return None
+        try:
+            parsed = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+    return parsed if isinstance(parsed, list) else None
+
+
+JOB_FLOWS = {"single": single_flow, "chain": chain_flow, "agentcut": single_flow,
+             "self": self_flow, "persona": persona_flow, "doctask": doctask_flow,
+             "image": image_flow}
+
+
+# Pack jobs longer than this many characters go to the long machine profile (few 128K slots),
+# shorter ones to the short profile (many 32K slots): about 22K tokens at a conservative
+# 2.5 characters per token, which leaves a short slot room for a long reasoning answer.
+BAND_CHARS = 55_000
+
+
+def job_band(job: dict) -> str:
+    """short or long, from the job's own text only, so every machine classifies it alike."""
+    n = len(job.get("doc") or "") + sum(len(t) for t in job.get("turns") or [])
+    for m in job.get("messages") or []:
+        c = m.get("content")
+        if isinstance(c, str):
+            n += len(c)
+        elif isinstance(c, list):
+            n += sum(len(str(part.get("text") or "")) for part in c if isinstance(part, dict))
+        n += len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0
+    n += len(json.dumps(job["tools"])) if job.get("tools") else 0
+    return "long" if n > BAND_CHARS else "short"
+
+
+def pack_jobs(args, rng, done_samples, packs_dir=None):
+    """The shard's pack jobs in mixture order, skipping work already written.
+
+    Sources are interleaved by weight with a deterministic per-shard RNG; each
+    source's jobs come in a deterministic per-shard shuffled order. A job with
+    `samples` > 1 repeats with a fresh date and effort per sample; finished
+    samples (any of a multi-sample job, the only one otherwise) are skipped
+    on resume."""
+    packs = packs_dir or args.packs
+    sources, weights = [], []
+    mix = auto_pack_mix(packs) if args.mix in ("", "auto") else parse_pack_mix(args.mix)
+    for name, weight in mix:
+        sources.append(PackSource(name, pack_files(packs, name), args.shard, args.num_shards,
+                                  f"{args.seed}:{args.shard}"))
+        weights.append(weight)
+    jobs = pack_mix_stream(sources, weights, rng)
+    band = getattr(args, "band", "all")
+    for job in jobs:
+        if band != "all" and job_band(job) != band:
+            continue  # another machine profile takes it
+        samples = max(1, int(job.get("samples") or 1))
+        for sample_no in range(1, samples + 1):
+            if (job["id"], sample_no) in done_samples:
+                continue
+            yield job, sample_no, samples
+
+
+def flow_of(job, sample_no, ctx):
+    """The job's flow generator (see JOB_FLOWS); a None flow (skipped job)
+    becomes an empty generator that ends immediately. Samples beyond the
+    first draw their own date so a rerun with more samples never repeats one."""
+    date_id = job["id"] if sample_no <= 1 else f"{job['id']}:{sample_no}"
+    flow = JOB_FLOWS[job.get("job") or "single"](job, ctx, sample_date(date_id),
+                                                ctx.effort(job, sample_no), sample_no)
+    return flow if flow is not None else _skip()
+
+
+def drive_job(job, sample_no, ctx, complete):
+    """Run one pack job to completion. `complete(ask, sampling) -> (tokens, finish)`
+    performs the request. Returns its Row, or None when the job is skipped or
+    its answers were all empty."""
+    flow = flow_of(job, sample_no, ctx)
+    live = LiveJob(flow)
+    while live.ask is not None:
+        ask = live.ask
+        sampling = dict(ctx.sample)
+        sampling.update(ask.sampling or {})
+        tokens, finish = complete(ask, sampling)
+        text = answer_text(ctx, tokens) if tokens else ""
+        if live.deliver(tokens, text, finish) is None:
+            break
+    return live.row
+
+
+
+
 def _resume_shard(path: str) -> tuple[int, int]:
     """Return (written_tokens, next_prompt_index), dropping a partial trailing line if present."""
     written, answered = 0, 0
@@ -731,27 +1664,59 @@ class ShardWriter:
     def done(self) -> bool:
         return self.written >= self.target
 
-    def add(self, ids: list[int], meta: tuple, new: list[int], finish: str) -> bool:
-        kind, strength, prompt_index, pid = meta
+    def add(self, ids, meta, new: list[int], finish: str) -> bool:
+        """Append one row. `meta` is either the row dict as prepared by
+        make_items (written as is, minus internal keys), or the legacy
+        4-tuple (kind, effort, prompt_index, primary_id)."""
         if self.lock:
             self.lock.check()
         if not new:
             self.notes["empty"] += 1
             return False
-        row = {"input_ids": list(ids) + list(new), "new_tokens": len(new), "kind": kind, "finish": finish}
-        if strength:
-            row["strength"] = strength
-        if kind != "free":
-            row["prompt_index"] = prompt_index
-            row["primary_id"] = pid
-        self.out.write(json.dumps(row) + "\n")
-        self.out.flush()
+        row = dict(meta) if isinstance(meta, dict) else {}
+        if not isinstance(meta, dict):  # legacy tuple: kind, effort, index, id
+            kind, strength, prompt_index, pid = meta
+            row.update(kind=kind, prompt_index=prompt_index, primary_id=pid)
+            if strength:
+                row["strength"] = strength
+        for key in [k for k in row if k.startswith("_")]:
+            del row[key]  # internal fields never reach the shard file
+        if row.get("kind") != "free":
+            row.setdefault("prompt_index", None)
+            row.setdefault("primary_id", None)
+        row["input_ids"] = list(ids) + list(new)
+        row["new_tokens"] = len(new)
+        row["finish"] = finish
+        self._write(row)
         self.written += len(new)
         self.new += len(new)
         self.prompt += len(ids)
         self.rows += 1
         self.history.append((time.monotonic(), self.new, self.prompt))
         return True
+
+    def add_text(self, meta: dict, prompt: str, answer: str, new: list[int], finish: str) -> bool:
+        """Append one text row (image jobs: the rendered prompt and the answer
+        as text, since the server inserts its own image tokens and never
+        reports ids). Meta keys only matter for counting and resume here."""
+        if self.lock:
+            self.lock.check()
+        if not new or not answer:
+            self.notes["empty"] += 1
+            return False
+        row = {k: v for k, v in meta.items() if not str(k).startswith("_")}
+        row["prompt"], row["answer"] = prompt, answer
+        row["new_tokens"], row["finish"] = len(new), finish
+        self._write(row)
+        self.written += len(new)
+        self.new += len(new)
+        self.rows += 1
+        self.history.append((time.monotonic(), self.new, self.prompt))
+        return True
+
+    def _write(self, row: dict) -> None:
+        self.out.write(json.dumps(row) + "\n")
+        self.out.flush()
 
     def progress(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -776,6 +1741,149 @@ class ShardWriter:
         print(line, flush=True)
 
 
+# ---------------------------------------------------------------- pack mode
+
+
+def run_dry(args, tok, writer, sample, stop_ids, out_of_time):
+    """Dry run: render `dry_run` jobs of each job type to stdout without a
+    server, answering with an empty completion, and write nothing. Prints the
+    notes a live run would collect, so pack files and chat-template rendering
+    can be checked on a node before the real run."""
+    done = finished_ids(writer.path)
+    ctx = Ctx(args, tok, writer.notes, efforts_by_kind(json.loads(args.efforts_by_kind)),
+              caps_of_json(args), sample, stop_ids)
+    ctx.vllm = args.backend == "vllm"
+    ctx.dry = True
+    jobs = pack_jobs(args, random.Random(f"{args.seed}:{args.shard}:mix"), done)
+    wanted = {jt: int(args.dry_run) for jt in JOB_TYPES}
+    seen = collections.Counter()
+    for job, sample_no, _samples in jobs:
+        if out_of_time() or all(seen[jt] >= n for jt, n in wanted.items()):
+            break
+        jt = job.get("job") or "single"
+        if seen[jt] < wanted[jt]:
+            seen[jt] += 1
+            drive_job(job, sample_no, ctx, lambda ask, sampling: ([], "stop"))
+    if seen:
+        print("dry run rendered: " + ", ".join(f"{n} {jt}" for jt, n in sorted(seen.items())), flush=True)
+    unrendered = [jt for jt, n in wanted.items() if n > 0 and seen[jt] < n]
+    if unrendered:
+        print(f"dry run: no jobs of these types found: {', '.join(unrendered)}", flush=True)
+    print(f"shard {args.shard}: dry run walked {sum(seen.values())} jobs; nothing written", flush=True)
+    if writer.notes:
+        print("notes: " + ", ".join(f"{n} {k}" for k, n in sorted(writer.notes.items())), flush=True)
+    return True  # the dry run ends as a finished run, whatever the shard holds
+
+
+def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
+    """Pack mode: run this shard's pack jobs to completion through the backend.
+
+    Jobs come from the pack directory, sources interleaved by weight, and are
+    run concurrently: every job's current Ask occupies one server slot until
+    its flow ends and its row is written. Returns True when the token target
+    is reached, False on the time limit and None when no jobs are left."""
+    if args.dry_run:
+        return run_dry(args, tok, writer, sample, stop_ids, out_of_time)
+    done = finished_ids(writer.path)
+    ctx = Ctx(args, tok, writer.notes, efforts_by_kind(json.loads(args.efforts_by_kind)),
+              caps_of_json(args), sample, stop_ids)
+    ctx.vllm = args.backend == "vllm"
+    jobs = pack_jobs(args, random.Random(f"{args.seed}:{args.shard}:mix"), done)
+    props = wait_for_server(args.server_url, args.server_wait)
+    slots = int(props.get("total_slots") or 1)
+    workers = max(1, args.concurrency or slots)
+    vision = bool((props.get("modalities") or {}).get("vision"))
+    ctx.vision = vision
+
+    writer.start_clock()
+    print(f"shard {args.shard}: llama-server at {args.server_url} with {slots} slots, "
+          f"{workers} requests at a time", flush=True)
+    sampling = server_sampling(sample)
+    seeds = random.Random(f"{args.seed}:{args.shard}:{writer.written}:seeds")
+    pool = _RequestPool(workers)
+
+    def complete(ask, sampling_):
+        """One Ask through llama-server: token-id prompts as before, string
+        prompts (with or without image data) as a text completion; returns
+        (tokens, answer text, finish reason). The answer text is decoded here
+        with the stop tokens left in (the flow owns them)."""
+        if ask.text is not None:
+            tokens, finish = server_complete_text(
+                args.server_url, ask.text, ask.images, ask.max_new,
+                server_sampling(dict(sample, **(ask.sampling or {}))), ask.stop_strs,
+                seeds.getrandbits(31), args.request_timeout)
+            return tokens, answer_text_from_tokens(tok, tokens), finish
+        tokens, finish, _resumes = server_complete(args.server_url, ask.ids, ask.max_new,
+                                                   server_sampling(dict(sample, **(ask.sampling or {}))),
+                                                   stop_ids, seeds.getrandbits(31), args.request_timeout)
+        return tokens, answer_text_from_tokens(tok, tokens), finish
+
+    def submit(ask):
+        return pool.submit(complete, ask, sampling)
+
+    finished, active = None, collections.deque()
+    try:
+        while True:
+            while finished is None and len(active) < workers * 4:
+                if writer.done:
+                    finished = True
+                elif out_of_time():
+                    finished = False
+                else:
+                    job = next(jobs, None)
+                    if job is None:
+                        break
+                    live = LiveJob(flow_of(job[0], job[1], ctx))
+                    if live.ask is not None:
+                        live.fut = submit(live.ask)
+                        active.append(live)
+                    elif live.row is not None:
+                        write_row(writer, live.row)
+            if finished is not None:
+                for live in active:
+                    live.fut.cancel()
+                return finished
+            if not active:
+                return None
+            done, _ = concurrent.futures.wait([live.fut for live in active],
+                                              timeout=min(args.progress_every, 30),
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            if not done:
+                writer.progress()
+                continue
+            live = next(fut_live for fut_live in active if fut_live.fut in done)
+            tokens, text, finish = live.fut.result()
+            active.remove(live)
+            if live.deliver(tokens, text, finish) is not None:
+                live.fut = submit(live.ask)
+                active.append(live)
+            else:
+                write_row(writer, live.row)
+                if writer.done:
+                    return True
+            if not writer.rows and writer.notes["empty"] >= 64:
+                raise RuntimeError("teacher returned only empty completions")
+            writer.progress()
+    finally:
+        writer.progress(force=True)
+
+
+def write_row(writer, row) -> None:
+    """One finished Row: token ids for normal jobs, prompt/answer text for
+    image rows (whose token ids the server never reports)."""
+    if row is None:
+        return
+    if row.ids is None:
+        writer.add_text(row.meta, row.prompt, row.answer, row.new, row.finish)
+    else:
+        writer.add(row.ids, row.meta, row.new, row.finish)
+
+
+def _skip():
+    return None
+    yield  # pragma: no cover - makes this a generator
+
+
 # ---------------------------------------------------------------- llama-server backend
 
 # vLLM applies the temperature before top-p; top-k does not depend on the order.
@@ -798,6 +1906,24 @@ def server_sampling(sample: dict) -> dict:
             "dry_multiplier": 0.0, "xtc_probability": 0.0, "mirostat": 0,
             "samplers": SERVER_SAMPLERS, "logit_bias": [], "stop": [], "ignore_eos": False, "n_probs": 0,
             "return_tokens": True, "cache_prompt": True, "stream": False}
+
+
+def server_complete_text(url: str, prompt: str, images: list[str], max_tokens: int, sampling: dict,
+                         stop_strs: list[str] = (), seed: int = 0, timeout: float = 3600.0,
+                         retries: int = 5) -> tuple[list[int], str]:
+    """One multimodal answer from llama-server as (new token ids, finish reason).
+
+    String prompts with base64 image payloads follow the chat-template path:
+    the rendered prompt carries the model's image block, which the caller has
+    replaced by the marker the server rewrites into its own image tokens, and
+    the images are sent alongside in `image_data`. The answer-cost headers
+    around a stop string are stripped by the caller via answer_text()."""
+    body = {**sampling, "n_predict": max_tokens, "seed": seed % 2 ** 31, "stop": list(stop_strs),
+            "prompt": {"prompt_string": prompt, "multimodal_data": list(images)} if images else prompt}
+    res = _post_retrying(f"{url}/completion", body, timeout, retries)
+    tokens = [int(t) for t in res.get("tokens") or ()]
+    finish = "stop" if res.get("stop_type") in ("eos", "stop") or res.get("stopped_eos") else "length"
+    return tokens, finish if tokens else "length"
 
 
 # The server is local: never route it through an http_proxy set for the cluster.
@@ -869,9 +1995,11 @@ def server_complete(url: str, ids: list[int], max_tokens: int, sampling: dict, s
 
 # ---------------------------------------------------------------- config
 
-CONFIG_KEYS = ("source", "prompts", "prompts_split", "passes", "out_dir", "name", "free_ratio", "max_new",
-               "max_model_len", "min_room", "strength_key", "strengths", "temperature", "top_p", "top_k",
-               "exclude_repos", "decontaminate", "resolved_only", "max_per_task", "cut_budgets")
+CONFIG_KEYS = ("source", "prompts", "prompts_split", "passes", "out_dir", "name", "free_ratio",
+               "max_new", "max_model_len", "min_room", "strength_key", "strengths", "temperature",
+               "top_p", "top_k", "exclude_repos", "decontaminate", "resolved_only", "max_per_task",
+               "cut_budgets", "packs", "mix", "samples", "self_prompts", "efforts_by_kind",
+               "max_new_by_effort", "dry_run")
 
 
 def config_defaults(path: str, section: str, num_shards: int) -> dict:
@@ -901,8 +2029,9 @@ def config_defaults(path: str, section: str, num_shards: int) -> dict:
 def prompt_length(tok, base_kwargs: dict, msgs: list[dict], tools) -> int | None:
     """Rendered length of an agent prompt, or None if the template rejects it.
     Reasoning effort is left at the template default: it moves the length by
-    a few tokens only."""
-    tkw = dict(base_kwargs, **({"tools": tools} if tools else {}))
+    a few tokens only; the date line always has the same length."""
+    tkw = dict(base_kwargs, current_date=sample_date(prompt_id(msgs)),
+               **({"tools": tools} if tools else {}))
     try:
         ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, **tkw)
     except Exception:  # noqa: BLE001 - any template failure: the cut cannot be used
@@ -911,24 +2040,32 @@ def prompt_length(tok, base_kwargs: dict, msgs: list[dict], tools) -> int | None
 
 
 def make_items(args, tok, stream, rng, specials, strengths, base_kwargs, notes):
-    """Yield (prompt ids, row metadata) in the order rows are written."""
+    """Yield (prompt ids, row meta dict) in the order rows are written.
+
+    Every prompt gets a current_date drawn from its own hash, and a reasoning
+    effort drawn from the configured mix; both go into the template kwargs and
+    the row. Prompts longer than the context leaves room for are counted in
+    the notes and skipped."""
     while True:
         if rng.random() < args.free_ratio:
             first = rng.randrange(tok.vocab_size)
             while first in specials:
                 first = rng.randrange(tok.vocab_size)
             ids = ([tok.bos_token_id] if tok.bos_token_id is not None else []) + [first]
-            yield ids, ("free", None, None, None)
+            yield ids, {"kind": "free", "date": ""}
             continue
         prompt_index, item = next(stream, (None, None))
         if item is None:
             return
         msgs, tools, *key = item
-        strength = None
-        tkw = dict(base_kwargs)
+        date = sample_date(prompt_id(key[0] if key else msgs))
+        strength, meta = None, {"kind": args.source, "prompt_index": prompt_index,
+                                "primary_id": prompt_id(key[0] if key else msgs), "date": date}
+        tkw = dict(base_kwargs, current_date=date)
         if args.strength_key:
             strength = rng.choices([s for s, _ in strengths], weights=[w for _, w in strengths])[0]
             tkw[args.strength_key] = strength
+            meta["strength"] = strength
         if tools:
             tkw["tools"] = tools
         try:
@@ -941,8 +2078,9 @@ def make_items(args, tok, stream, rng, specials, strengths, base_kwargs, notes):
         if hasattr(ids, "input_ids"):
             ids = ids["input_ids"]
         if len(ids) > args.max_model_len - args.min_room:
+            notes["prompts skipped as overlong"] += 1
             continue
-        yield list(ids), (args.source, strength, prompt_index, prompt_id(key[0] if key else msgs))
+        yield list(ids), meta
 
 
 class _Raised:
@@ -1109,6 +2247,24 @@ def main():
     ap.add_argument("--server-wait", type=float, default=30.0, help="minutes to wait for llama-server to load")
     ap.add_argument("--request-timeout", type=float, default=3600.0, help="seconds per llama-server request")
     ap.add_argument("--source", choices=("chat", "agent"), default="chat")
+    ap.add_argument("--packs", default=None,
+                    help="pack mode: directory holding the <source>.jsonl[.gz] pack files")
+    ap.add_argument("--mix", default="auto",
+                    help="pack mode: sources and weights as source:weight,...; auto (default) "
+                         "weights every source in the packs' MANIFEST.json by its jobs")
+    ap.add_argument("--samples", type=int, default=1, help="pack mode: answers per prompt, CLI/config")
+    ap.add_argument("--band", choices=("all", "short", "long"), default="all",
+                    help=f"pack mode: only jobs up to (short) or over (long) {BAND_CHARS:,} characters, "
+                         "so machines with short and long slots split every source between them")
+    ap.add_argument("--self-prompts", default=None,
+                    help="pack mode: file holding one Magpie sampling instruction per line")
+    ap.add_argument("--efforts-by-kind", default="{}",
+                    help='pack mode: per-kind effort weights as JSON, e.g. {"code": ".15/.35/.35/.15"}')
+    ap.add_argument("--max-new-by-effort", default="{}",
+                    help='pack mode: per-effort output caps as JSON, e.g. {"low": 4096}')
+    ap.add_argument("--dry-run", type=int, default=0, metavar="N",
+                    help="pack mode: render N jobs of each type to stdout without a "
+                         "server and write nothing; 0 = generate for real")
     ap.add_argument("--prompts", default="mlabonne/open-perfectblend",
                     help="agent: comma-separated dataset|config|split trajectory sets")
     ap.add_argument("--prompts-split", default="train")
@@ -1156,6 +2312,8 @@ def main():
         ap.error("--model, --out-dir and --tokens are required unless a --config provides them")
     if not 0 <= args.shard < args.num_shards or not 0 <= args.free_ratio <= 1 or args.passes < 1:
         ap.error("invalid shard, free ratio or pass count")
+    if args.packs and args.backend != "llama-server" and not args.dry_run:
+        ap.error("pack mode needs --backend llama-server (image jobs and string prompts)")
     if min(args.max_new, args.batch, int(args.tokens), args.min_room) < 1 or args.max_model_len <= args.min_room:
         ap.error("positive batch, generation length and token target required")
     if args.max_hours is not None and args.max_hours <= 0:
@@ -1183,9 +2341,11 @@ def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
 
     written, answered = _resume_shard(path)
     target = int(args.tokens)
-    if written >= target:
+    if written >= target and not args.dry_run:
         print(f"{path}: already has {written} tokens")
         return
+    if getattr(args, "self_prompts", None):
+        _self_system.file = args.self_prompts
 
     tok = AutoTokenizer.from_pretrained(args.model)
     rng = random.Random(f"{args.seed}:{args.shard}:{written}")
@@ -1199,35 +2359,43 @@ def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
     stop_ids = list(sample.pop("stop_token_ids", []))
     print(f"shard {args.shard}: {args.backend}, sampling {sample}, stop tokens {stop_ids}", flush=True)
 
-    if args.source == "agent":
-        exclude = tuple(r.strip() for r in args.exclude_repos.split(",") if r.strip())
-        stream = trajectories(args.prompts, args.shard, args.num_shards, args.passes, args.seed,
-                              exclude, load_banned(args.decontaminate),
-                              resolved_only=bool(args.resolved_only),
-                              max_per_task=int(args.max_per_task),
-                              budgets=parse_budgets(args.cut_budgets),
-                              measure=partial(prompt_length, tok, base_kwargs))
-    else:
-        stream = prompts(args.prompts, args.prompts_split, args.shard, args.num_shards, args.passes)
-    for _ in range(answered):
-        next(stream, None)
-    stream = enumerate(stream, start=answered)
-
     def out_of_time() -> bool:
         return args.max_hours is not None and (time.monotonic() - start_time) / 3600 >= args.max_hours
 
     with open(path, "a", encoding="utf-8") as out:
         writer = ShardWriter(out, path, written, target, args.shard, lock, args.progress_every)
-        items = prefetch(make_items(args, tok, stream, rng, specials, strengths, base_kwargs, writer.notes),
-                         args.batch)
-        run = run_server if args.backend == "llama-server" else run_vllm
-        finished = run(args, writer, items, sample, stop_ids, out_of_time)
+        if args.packs:
+            finished = run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time)
+        else:
+            if args.samples > 1:
+                raise SystemExit("--samples needs --packs")
+            if args.source == "agent":
+                exclude = tuple(r.strip() for r in args.exclude_repos.split(",") if r.strip())
+                stream = trajectories(args.prompts, args.shard, args.num_shards, args.passes, args.seed,
+                                      exclude, load_banned(args.decontaminate),
+                                      resolved_only=bool(args.resolved_only),
+                                      max_per_task=int(args.max_per_task),
+                                      budgets=parse_budgets(args.cut_budgets),
+                                      measure=partial(prompt_length, tok, base_kwargs))
+            else:
+                stream = prompts(args.prompts, args.prompts_split, args.shard, args.num_shards, args.passes)
+            for _ in range(answered):
+                next(stream, None)
+            stream = enumerate(stream, start=answered)
+            items = prefetch(make_items(args, tok, stream, rng, specials, strengths, base_kwargs,
+                                         writer.notes), args.batch)
+            run = run_server if args.backend == "llama-server" else run_vllm
+            finished = run(args, writer, items, sample, stop_ids, out_of_time)
         writer.progress(force=True)
     if finished is False:
         print(f"shard {args.shard}: time limit reached at {writer.written / 1e6:.1f}M / {target / 1e6:.1f}M tokens; "
               "rerun to resume", flush=True)
     elif finished is None and writer.written < target:
-        raise SystemExit(f"prompts exhausted at {writer.written} of {target} tokens in {path}")
+        # Every prompt has been used up but the target is not met: the run is
+        # done. Raising would mark a finished shard as failed, and a rerun
+        # would immediately exhaust again; only say what happened.
+        print(f"shard {args.shard}: prompts exhausted at {writer.written} of {target} tokens in {path}",
+              flush=True)
 
 
 def exit_now(code: int) -> None:

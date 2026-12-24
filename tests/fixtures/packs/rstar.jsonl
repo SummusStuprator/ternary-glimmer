@@ -1,0 +1,4 @@
+{"question_id": "synthetic_0", "question": "**Problem Description**:\nHow many food stalls are needed?", "seed_question": "seed alpha", "seed_source": "codeforces"}
+{"question_id": "synthetic_1", "question": "**Problem Description**:\nA second synthetic problem.", "seed_question": "seed alpha", "seed_source": "codeforces"}
+{"question_id": "synthetic_2", "question": "**Problem Description**:\nA third one from the same seed.", "seed_question": "seed alpha", "seed_source": "codeforces"}
+{"question_id": "synthetic_3", "question": "**Problem Description**:\nDifferent seed.", "seed_question": "seed beta", "seed_source": "other"}

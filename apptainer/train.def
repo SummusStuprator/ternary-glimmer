@@ -1,0 +1,46 @@
+# Training container for the single-machine pipeline (tg.blockap, tg.e2eqp; CUDA 12.8, RTX 3090).
+# Build from the repository root:
+#
+#   apptainer build train.sif apptainer/train.def
+#
+# and run one stage per job (see apptainer/README.md):
+#
+#   apptainer run --nv --env STAGE=blockap,ROWS_DIR=/data/selfgen train.sif
+Bootstrap: docker
+From: nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+%files
+    tg /opt/tg/tg
+    scripts/cluster_job.sh /opt/tg/scripts/cluster_job.sh
+    scripts/cluster_export.py /opt/tg/scripts/cluster_export.py
+    configs/cluster.yaml /opt/tg/configs/cluster.yaml
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends python3 python3-venv ca-certificates
+    rm -rf /var/lib/apt/lists/*
+    python3 -m venv /opt/venv
+    /opt/venv/bin/pip install --no-cache-dir torch==2.16.0 --index-url https://download.pytorch.org/whl/cu128
+    /opt/venv/bin/pip install --no-cache-dir transformers==5.27.1 safetensors==0.8.0 huggingface_hub==2.8.0 \
+        pyyaml==6.0.5 numpy==2.5.5
+    find /opt/tg -name __pycache__ -prune -exec rm -rf {} +
+    chmod 755 /opt/tg/scripts/cluster_job.sh
+
+%environment
+    export PATH=/opt/venv/bin:$PATH
+    export PYTHONPATH=/opt/tg
+    export TG_DIR=/opt/tg
+    export PYTHON=/opt/venv/bin/python
+
+%runscript
+    cd /opt/tg
+    exec /opt/tg/scripts/cluster_job.sh "$@"
+
+%test
+    /opt/venv/bin/python -c "import torch, transformers, safetensors, yaml; from tg import blockap, e2eqp, stream; print('python ok')"
+
+%help
+    Trains the ternary student of Muse Glimmer 1.5 30B on one machine: STAGE=blockap, e2eqp, eval or export.
+    See apptainer/README.md in the repository.

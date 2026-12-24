@@ -4,15 +4,22 @@ Two scale modes are supported:
 
 * ``absmean``: the BitNet b1.58 rule. Per output row, scale = mean(|W|),
   codes = clamp(round(W / scale), -1, 1). The scale is recomputed every step.
-* ``lsq``: the scale is a learned per-row parameter (initialised with the
-  absmean rule) trained with the LSQ gradient, as in ParetoQ's 1.58-bit setting.
+* ``lsq``: the scale is a learned parameter (initialised with the absmean or
+  the fitted rule) trained with the LSQ gradient, as in ParetoQ's 1.58-bit
+  setting.
+
+Scales cover one output row, or contiguous groups of ``group_size`` inputs
+along the row when ``group_size`` is given. Grouped scales match llama.cpp's
+TQ1_0/TQ2_0 256-weight blocks, so they export at no extra size.
 
 Both modes keep full-precision latent weights for the optimizer and expose
-``ternary_codes()`` for export. Scales are per output row, so every block of
-weights inside a row shares one scale. llama.cpp's Q2_0, TQ2_0 and TQ1_0
-formats store a code per weight and an fp16 scale per block; fp16 holds any
-bf16 scale in the trained range exactly, so the GGUF files reproduce these
-weights bit for bit (scripts/to_gguf.py checks it).
+``export()`` for export. ``ste_window`` widens the straight-through window of
+the learned-scale path beyond the code range: the latent weight takes
+gradient wherever |w / s| <= ste_window (1.0 is the plain clamp window).
+llama.cpp's Q2_0, TQ2_0 and TQ1_0 formats store a code per weight and an
+fp16 scale per block; fp16 holds any bf16 scale in the trained range exactly,
+so the GGUF files reproduce these weights bit for bit (scripts/to_gguf.py
+checks it).
 """
 
 from __future__ import annotations
@@ -35,26 +42,72 @@ def grad_scale(x: torch.Tensor, g: float) -> torch.Tensor:
     return x.detach() + (x - x.detach()) * g
 
 
-def absmean_scale(w: torch.Tensor) -> torch.Tensor:
-    return w.abs().mean(dim=1, keepdim=True).clamp_min(EPS)
+def _check_group(in_features: int, group_size) -> int:
+    """Validate a group_size setting, mapping null and 0 to one scale per row."""
+    if group_size is None or group_size == 0:
+        return 0
+    if not isinstance(group_size, int) or isinstance(group_size, bool) or group_size < 0:
+        raise ValueError(f"group_size must be a nonnegative integer or null, got {group_size!r}")
+    if in_features % group_size:
+        raise ValueError(f"in_features {in_features} is not divisible by group_size {group_size}")
+    return group_size
+
+
+def resolve_group(in_features: int, group_size) -> int | None:
+    """The group size to use for one linear, or None for one scale per row.
+
+    A group setting that does not tile this linear's input exactly falls back
+    to per-row scales rather than rejecting the whole model, so small test
+    models can run under a production config.
+    """
+    if not group_size:
+        return None
+    return group_size if in_features % group_size == 0 else None
+
+
+def absmean_scale(w: torch.Tensor, group_size: int | None = None) -> torch.Tensor:
+    """Per-row scale ([out, 1]), or one per contiguous input group ([out, in//g])."""
+    if not group_size:
+        return w.abs().mean(dim=1, keepdim=True).clamp_min(EPS)
+    _check_group(w.shape[1], group_size)
+    n = w.shape[1] // group_size
+    return w.unflatten(1, (n, group_size)).abs().mean(2).clamp_min(EPS)
+
+
+def quotient(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """w / scale for per-row ([out, 1]) or grouped ([out, in//g]) scales."""
+    if scale.shape[1] == 1:
+        return w / scale
+    n = scale.shape[1]
+    if w.shape[1] % n:
+        raise ValueError(f"weight width {w.shape[1]} is not divisible by {n} scale groups")
+    return (w.unflatten(1, (n, -1)) / scale.unsqueeze(-1)).reshape(w.shape)
 
 
 def ternary_codes(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    return torch.clamp(torch.round(w / scale), -1, 1)
+    return torch.clamp(quotient(w, scale).round(), -1, 1)
 
 
 @torch.no_grad()
 def fitted_scale(w: torch.Tensor, *, iters: int = 12, chunk_rows: int = 4096,
-                 device: torch.device | str | None = None) -> torch.Tensor:
-    """Per-row ternary scale fitted by alternating least squares, with every
-    candidate rounded to bf16 as the export stores it. Codes are computed in
-    fp32, as in the training forward pass.
+                 device: torch.device | str | None = None,
+                 group_size: int | None = None) -> torch.Tensor:
+    """Ternary scale fitted by alternating least squares, with every candidate
+    rounded to bf16 as the export stores it. Codes are computed in fp32, as in
+    the training forward pass.
 
-    Starts from the absmean rule and keeps the lowest-error candidate per row,
-    so the initial reconstruction error never exceeds absmean on any row.
+    The scale covers one output row, or one input group when `group_size` is
+    given. Starts from the absmean rule and keeps the lowest-error candidate
+    per scale, so the initial reconstruction error never exceeds absmean.
     The fit runs on `device` (default: the current GPU if any), chunk by chunk,
     because rank 0 converts the whole model from a CPU copy.
     """
+    if group_size:
+        _check_group(w.shape[1], group_size)
+        n = w.shape[1] // group_size
+        flat = w.unflatten(1, (n, group_size)).reshape(-1, group_size)
+        return fitted_scale(flat, iters=iters, chunk_rows=chunk_rows,
+                             device=device).view(w.shape[0], n)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else w.device
     out = torch.empty((w.shape[0], 1), device=w.device, dtype=torch.float32)
@@ -78,6 +131,32 @@ def fitted_scale(w: torch.Tensor, *, iters: int = 12, chunk_rows: int = 4096,
             s, q = cand, q_next
         out[start:start + chunk_rows] = best_s.to(out.device)
     return out
+
+
+def _windowed_ste(x: torch.Tensor, window: float) -> torch.Tensor:
+    """Ternary codes in value, with straight-through gradient inside |x| <= window.
+
+    The clamped window keeps the gradient of the latent quotient alive past the
+    code range (ParetoQ uses 1.5); with window 1.0 this is exactly the
+    gradient of the plain clamp path.
+    """
+    codes = x.detach().round().clamp(-1, 1)
+    lat = x.clamp(-window, window)
+    return codes + (lat - lat.detach())
+
+
+def _quantized_weight_graph(weight: torch.Tensor, scale: torch.Tensor | None, mode: str,
+                            window: float, group_size: int | None, grad_g: float) -> torch.Tensor:
+    """The quantized weight with its training gradient, from raw tensors.
+
+    Used both by TernaryLinear's unfused forward and by the fused matmul's
+    backward recomputation, so the two paths cannot drift apart.
+    """
+    if mode == "absmean":
+        s = absmean_scale(weight.detach(), group_size)
+        return dequantize(ternary_codes(weight, s), s) + (weight - weight.detach())
+    s = grad_scale(scale, grad_g).abs().clamp_min(EPS).to(weight.dtype)
+    return dequantize(_windowed_ste(quotient(weight, s), window), s)
 
 
 class RMSNorm(nn.Module):
@@ -104,7 +183,8 @@ class TernaryLinear(nn.Linear):
     """Drop-in nn.Linear whose forward pass uses ternary weights."""
 
     def __init__(self, in_features, out_features, bias=True, *, mode="absmean",
-                 scale_init="absmean", act_bits=None, sub_norm=False, device=None, dtype=None):
+                 scale_init="absmean", act_bits=None, sub_norm=False,
+                 group_size=None, ste_window=1.0, fused=True, device=None, dtype=None):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         if mode not in ("absmean", "lsq"):
             raise ValueError(f"unknown ternary mode {mode!r}")
@@ -112,37 +192,52 @@ class TernaryLinear(nn.Linear):
             raise ValueError(f"unknown scale_init {scale_init!r}")
         self.mode = mode
         self.scale_init = scale_init
+        self.group_size = _check_group(in_features, group_size) or None
+        n_groups = 1 if self.group_size is None else in_features // self.group_size
+        if not isinstance(ste_window, (int, float)) or not float(ste_window) > 0:
+            raise ValueError(f"ste_window must be a positive number, got {ste_window!r}")
+        self.ste_window = float(ste_window)
+        self.fused = bool(fused)
         if act_bits is not None and (not isinstance(act_bits, int) or act_bits < 2):
             raise ValueError("act_bits must be an integer >= 2 or null")
         self.act_bits = act_bits
         self.quant_enabled = True
         self.aliases: tuple[str, ...] = ()  # e.g. ("3.self_attn.k_proj", "global.self_attn.k_proj")
         if mode == "lsq":
-            self.scale = nn.Parameter(torch.ones(out_features, 1, device=device, dtype=torch.float32))
+            self.scale = nn.Parameter(torch.ones(out_features, n_groups, device=device, dtype=torch.float32))
         self.sub_norm = RMSNorm(in_features).to(device=device) if sub_norm else None
+
+    def _lsq_grad_g(self) -> float:
+        """LSQ gradient scale: one over the sqrt of the weights a scale covers."""
+        span = self.in_features if self.group_size is None else self.group_size
+        return 1.0 / (span ** 0.5)
 
     @classmethod
     def from_linear(cls, lin: nn.Linear, **kw) -> TernaryLinear:
         dev = lin.weight.device
+        # Construct on meta so no throwaway full weight is ever Kaiming-
+        # initialised; the real parameters are assigned (or emptied onto dev)
+        # below.
         m = cls(lin.in_features, lin.out_features, lin.bias is not None,
-                device=dev, dtype=lin.weight.dtype, **kw)
+                device="meta", dtype=lin.weight.dtype, **kw)
+        if dev.type != "meta":
+            m.to_empty(device=dev)  # uninitialised params on the real device
         m.weight = lin.weight
         if lin.bias is not None:
             m.bias = lin.bias
-        if m.mode == "lsq" and dev.type != "meta":
-            with torch.no_grad():
-                init = fitted_scale if m.scale_init == "fitted" else absmean_scale
-                m.scale.copy_(init(lin.weight.detach().float()))
+        if dev.type != "meta":
+            if m.sub_norm is not None:
+                with torch.no_grad():
+                    m.sub_norm.weight.fill_(1.0)  # to_empty leaves garbage
+            if m.mode == "lsq":
+                with torch.no_grad():
+                    init = fitted_scale if m.scale_init == "fitted" else absmean_scale
+                    m.scale.copy_(init(lin.weight.detach().float(), group_size=m.group_size))
         return m
 
     def quantized_weight(self) -> torch.Tensor:
-        w = self.weight
-        if self.mode == "absmean":
-            s = absmean_scale(w.detach())
-            return ternary_codes(w.detach(), s) * s + (w - w.detach())
-        g = 1.0 / (self.in_features ** 0.5)
-        s = grad_scale(self.scale, g).abs().clamp_min(EPS).to(w.dtype)
-        return round_ste((w / s).clamp(-1, 1)) * s
+        return _quantized_weight_graph(self.weight, getattr(self, "scale", None), self.mode,
+                                       self.ste_window, self.group_size, self._lsq_grad_g())
 
     def forward(self, x):
         if not self.quant_enabled:
@@ -151,26 +246,89 @@ class TernaryLinear(nn.Linear):
             x = self.sub_norm(x)
         if self.act_bits:
             x = act_quant(x, self.act_bits)
+        if self.fused:
+            return _TernaryMatmul.apply(x, self.weight, getattr(self, "scale", None), self.bias,
+                                        self.mode, self.ste_window, self.group_size, self._lsq_grad_g())
         return F.linear(x, self.quantized_weight(), self.bias)
 
     @torch.no_grad()
     def export(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (int8 codes in {-1,0,1}, float32 per-row scale)."""
-        return export_from_tensors(self.weight, getattr(self, "scale", None), self.mode)
+        """Return (int8 codes in {-1,0,1}, float32 scale [out, in//group])."""
+        return export_from_tensors(self.weight, getattr(self, "scale", None), self.mode,
+                                   group_size=self.group_size)
 
     def extra_repr(self):
-        return super().extra_repr() + f", mode={self.mode}, act_bits={self.act_bits}"
+        return super().extra_repr() + (f", mode={self.mode}, act_bits={self.act_bits}"
+                                        + (f", group_size={self.group_size}" if self.group_size else "")
+                                        + (f", ste_window={self.ste_window:g}" if self.ste_window != 1.0 else ""))
 
 
-def export_from_tensors(weight: torch.Tensor, scale: torch.Tensor | None, mode: str):
-    """Same as TernaryLinear.export, from raw checkpoint tensors."""
+class _TernaryMatmul(torch.autograd.Function):
+    """F.linear against the ternary weight, recomputed in the backward pass.
+
+    Instead of keeping the materialized ternary weight in the autograd graph,
+    the forward saves the input and the latent weight and scale, and backward
+    recomputes the same quantized-weight expression on a fresh graph. The
+    fused and unfused paths therefore share one implementation and give
+    bit-identical codes and gradients that differ only by GEMM reduction order.
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, scale, bias, mode, window, group_size, grad_g):
+        qw = _quantized_weight_graph(weight, scale, mode, window, group_size, grad_g)
+        ctx.save_for_backward(x, weight, scale, bias)
+        ctx.meta = (mode, window, group_size, grad_g)
+        # the backward recomputes under the same autocast state, so it casts exactly as here
+        dev = x.device.type
+        ctx.amp = (dev, torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev))
+        return F.linear(x, qw, bias)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, weight, scale, bias = ctx.saved_tensors
+        mode, window, group_size, grad_g = ctx.meta
+        if not any(ctx.needs_input_grad[:4]):
+            return (None,) * 8
+        dev, amp_on, amp_dtype = ctx.amp
+        with torch.enable_grad(), torch.autocast(dev, dtype=amp_dtype, enabled=amp_on):
+            leaves = [t.detach().requires_grad_(True) if t is not None and need else None
+                      for t, need in zip((x, weight, scale, bias), ctx.needs_input_grad[:4])]
+            if leaves[1] is None and leaves[2] is None:
+                qw = weight  # only the input and bias train; no quantized-weight graph needed
+            else:
+                qw = _quantized_weight_graph(leaves[1] if leaves[1] is not None else weight,
+                                             leaves[2], mode, window, group_size, grad_g)
+            redone = F.linear(leaves[0] if leaves[0] is not None else x, qw,
+                              leaves[3] if leaves[3] is not None else bias)
+            targets = [t for t in leaves if t is not None]
+            grads = torch.autograd.grad(redone, targets, grad_out, allow_unused=True)
+        by_id = {id(t): g for t, g in zip(targets, grads)}
+        out = tuple(by_id.get(id(t)) for t in leaves)
+        return (*out, None, None, None, None)
+
+
+def export_from_tensors(weight: torch.Tensor, scale: torch.Tensor | None, mode: str,
+                        group_size: int | None = None):
+    """Same as TernaryLinear.export, from raw checkpoint tensors.
+
+    A grouped export needs the group setting in absmean mode (the scale is
+    recomputed); in lsq mode the stored scale's own width decides the groups.
+    """
     if mode == "absmean":
-        s = absmean_scale(weight)
+        s = absmean_scale(weight, group_size)
     elif mode == "lsq" and scale is not None:
         s = scale.abs().clamp_min(EPS).to(weight.dtype)
     else:
         raise ValueError(f"invalid quantization mode or missing scale for {mode!r}")
     return ternary_codes(weight, s).to(torch.int8), s.float()
+
+
+def dequantize(codes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """codes * scale, honouring grouped ([out, in//g]) scales."""
+    if scale.shape[1] == 1:
+        return codes * scale
+    n = scale.shape[1]
+    return (codes.unflatten(1, (n, -1)) * scale.unsqueeze(-1)).reshape(codes.shape)
 
 
 @contextlib.contextmanager
@@ -212,7 +370,10 @@ def convert_linears(root: nn.Module, *, include=None, exclude=(), prefixes=("",)
     include: optional list of leaf names (e.g. ["q_proj", "down_proj"]).
     exclude: dotted patterns (see name_matches), checked against each name
     with every one of `prefixes` in front, e.g. ("3.", "global.") for a layer.
-    Returns the dotted names of the converted modules, relative to `root`."""
+    Returns the dotted names of the converted modules, relative to `root`.
+
+    A `group_size` in `kw` applies only to linears whose inputs it tiles
+    exactly; the rest keep one scale per row (see `resolve_group`)."""
     if isinstance(exclude, str):
         raise TypeError("exclude must be a sequence of patterns, not a string")
     converted = []
@@ -228,7 +389,10 @@ def convert_linears(root: nn.Module, *, include=None, exclude=(), prefixes=("",)
                 if matched is not None:
                     matched.update(hits)
                 continue
-            new = TernaryLinear.from_linear(child, **kw)
+            child_kw = dict(kw)
+            if child_kw.get("group_size"):
+                child_kw["group_size"] = resolve_group(child.in_features, child_kw["group_size"])
+            new = TernaryLinear.from_linear(child, **child_kw)
             new.aliases = tuple(p + full for p in prefixes if p)
             setattr(module, child_name, new)
             converted.append(full)

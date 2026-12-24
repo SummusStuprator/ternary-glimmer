@@ -1,0 +1,1 @@
+{"metadata": {"uuid": "lt-1", "dataset": "long-transduction", "task_type": "unnumbered_streaming_sum", "target_tokens": 2048}, "messages": [{"role": "user", "content": "You are a calculator. Evaluate each.\n\n1+1=2\n2+2=4\n3+3=6\n"}, {"role": "assistant", "content": "4+4=8\n5+5=10\n"}]}

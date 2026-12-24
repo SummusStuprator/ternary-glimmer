@@ -1,0 +1,2 @@
+{"lang": "python", "raw_index": 1, "index": 42, "openai_fingerprint": "fp", "problem": "Write a function that returns the n-th Fibonacci number", "solution": "```python\ndef fib(n):\n    ...\n```", "seed": "seed code"}
+{"lang": "cpp", "raw_index": 2, "index": 43, "openai_fingerprint": "fp", "problem": "  ", "solution": "```cpp\nint x;\n```", "seed": "seed"}

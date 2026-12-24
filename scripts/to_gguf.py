@@ -11,8 +11,9 @@ type in llama.cpp b13548:
 
 CUDA kernels for TQ1_0 and TQ2_0 landed on 18 December 2026 and Metal TQ1_0 on
 20 December 2026; older builds need Q2_0. All three store a code per weight and
-one fp16 scale per block. Every exported row is s x {-1, 0, 1} with a bf16
-scale s. Exact storage requires s to be representable in fp16. The script
+one fp16 scale per block. Every exported weight is s x {-1, 0, 1} with a bf16
+scale s per row or per 256 inputs (quant.group_size), which lines up with the
+blocks of all three types. Exact storage requires s to be representable in fp16. The script
 decodes every ternary tensor with llama.cpp's gguf-py and compares it with
 the BF16 file (skip with --no-verify), then removes the intermediate BF16 file
 unless --keep-bf16 is set. Token embeddings and the output layer
@@ -68,8 +69,9 @@ def is_matrix(x) -> bool:
 
 
 def kept_matrices(llama_cpp: str, reference: str) -> list[str]:
-    """Decoder matrices of the BF16 GGUF that are not ternary. Every row of a
-    ternary matrix holds only 0 and +-s for its own scale s."""
+    """Decoder matrices of the BF16 GGUF that are not ternary. Every 256-weight
+    block of a ternary matrix (its whole row if rows are shorter or do not tile)
+    holds only 0 and +-s for its own scale s."""
     sys.path.insert(0, os.path.join(llama_cpp, "gguf-py"))
     import numpy as np
     from gguf import GGUFReader
@@ -79,7 +81,8 @@ def kept_matrices(llama_cpp: str, reference: str) -> list[str]:
     for x in GGUFReader(reference).tensors:
         if is_matrix(x):
             w = np.abs(dequantize(x.data, x.tensor_type))
-            w = w.reshape(-1, w.shape[-1])
+            row = w.shape[-1]
+            w = w.reshape(-1, 256 if row % 256 == 0 else row)
             if not np.all((w == 0) | (w == w.max(axis=1, keepdims=True))):
                 kept.append(x.name)
     return kept

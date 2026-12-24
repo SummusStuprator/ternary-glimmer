@@ -1,0 +1,1 @@
+{"data_source": "arc_agi", "prompt": [{"role": "user", "content": "Solve the following puzzle. Response format: please put your answer within \\boxed{}.\n\nWhich house is the tallest?"}], "ability": "reasoning", "reward_model": {"answer": "the blue house", "solution": "", "style": ""}, "extra_info": {"game_data_str": "..."}}

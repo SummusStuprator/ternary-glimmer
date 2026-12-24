@@ -10,6 +10,8 @@ model:
 quant:
   mode: absmean            # absmean (BitNet b1.58) | lsq (learned per-row scale)
   scale_init: fitted       # absmean | fitted (alternating least squares; used in lsq mode)
+  group_size: 256         # one scale per 256 input weights (llama.cpp TQ1_0/TQ2_0 blocks); null = per-row
+  ste_window: 1.5          # STE window (ParetoQ); 1.0 reproduces the plain clamp gradients
   act_bits: null           # null keeps bf16 activations; llama.cpp uses 8-bit blocks anyway
   sub_norm: false          # BitDistill SubLN; not representable in GGUF, keep off for release runs
   rotate_vo: false         # Muse gates attention channels before o_proj
@@ -20,7 +22,7 @@ quant:
   # name parts with shell wildcards: "self_attn.k_proj" (every layer), "3.self_attn.k_proj"
   # (layer 3 only) or "global.self_attn.k_proj" (full-attention layers; "local" for sliding).
   # The GGUF conversion does not support such files yet.
-  exclude: []
+  exclude: [k_proj, v_proj]  # kept 8-bit, +0.15 GB
   train_excluded: true     # linears left out by include or exclude keep training in full precision
 
 data:
@@ -73,6 +75,7 @@ train:
   seq_len: 2048
   micro_batch: 1
   grad_accum: 8
+  attention: auto          # auto | varlen (packed batches, CUDA only) | sdpa (dense masks)
   lr: 2.0e-5
   min_lr_ratio: 0.1
   warmup_tokens: 6.5e6     # schedules count tokens, so they hold for any batch size

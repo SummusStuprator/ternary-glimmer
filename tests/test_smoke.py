@@ -81,3 +81,26 @@ def test_resume_continues(tiny_model, tmp_path):
     assert json.loads((runs / "smoke" / "ckpt" / "meta.json").read_text()) == meta
     with pytest.raises(ValueError, match="quant changed"):
         train.main(args + ["--override", "quant.mode=lsq"])
+
+
+def test_train_persists_cursor_counters_and_final_eval(tiny_model, tmp_path, monkeypatch):
+    from tg import train
+
+    monkeypatch.setattr(train, "load_tokenizer", lambda cfg: None)  # rows are pretokenized
+    shard = tmp_path / "train.jsonl"
+    rows = [{"input_ids": [5] * 20}] * 40 + [{"input_ids": [1, 2, 3, 4]}] * 2000
+    shard.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    runs = tmp_path / "runs"
+    src = (f"data.sources=[{{type: jsonl, path: '{shard}', weight: 1.0, max_tokens: 10, shuffle_buffer: 0}}, "
+           "{type: random, vocab: 256, eval_only: true}]")
+    train.main(["--config", SMOKE, "--override", f"model.teacher={tiny_model}",
+                "--override", f"save.root={runs}", "--override", src,
+                "--override", "train.tokens=512"])
+    run = runs / "smoke"
+    meta = json.loads((run / "ckpt" / "meta.json").read_text())
+    assert meta["data_cursors"].get("0"), "the per-rank data cursor is saved in checkpoint meta"
+    assert meta["data_counters"]["0"].get("overlong") == 40, "band drops are counted per rank"
+    metrics = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert metrics[-1].get("overlong") == 40, "counters are logged in the metrics record"
+    index = json.loads((run / "final" / "trained_index.json").read_text())
+    assert index["eval"]["tokens"] > 0, "save_final validates (every rank) before writing weights"

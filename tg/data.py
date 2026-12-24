@@ -22,6 +22,8 @@ from collections.abc import Iterator
 
 import torch
 
+from .attention import cu_seqlens_from_positions
+
 ROLE_MAP = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant",
             "model": "assistant", "system": "system", "tool": "tool"}
 
@@ -72,8 +74,18 @@ def _is_holdout(row: dict, mod: int) -> bool:
     return zlib.crc32(str(key).encode("utf-8")) % mod == 0
 
 
-def _rows(src: dict, rank: int, world: int, seed: int, holdout: bool) -> Iterator[dict]:
-    """Iterate one source once. Only the training token stream repeats."""
+def _rows(src: dict, rank: int, world: int, seed: int, holdout: bool, *,
+          cursor: dict | None = None, counters: dict | None = None, epoch: int = 0) -> Iterator[dict]:
+    """Iterate one source once. Only the training token stream repeats.
+
+    jsonl training rows are shuffled globally across all files of the source
+    within a buffer of `shuffle_buffer` rows. `cursor` (a mutable dict) tracks
+    the epoch in "_epoch" and, per file, the lines already consumed in that
+    epoch, so a resumed run continues where it stopped instead of restarting
+    at line 1; when a pass over the files ends the line counts reset, so rows
+    only repeat once an epoch is over. Rows still in the shuffle buffer (or
+    prefetched) when a run stops are skipped on resume, never repeated. Holdout
+    streams stay deterministic (no shuffle, no cursor)."""
     kind = src.get("type", "hf")
     mod = int(src.get("holdout_mod", 0) or 0)
     if mod < 0 or mod == 1:
@@ -94,19 +106,40 @@ def _rows(src: dict, rank: int, world: int, seed: int, holdout: bool) -> Iterato
         files = sorted(glob.glob(src["path"]))  # one file or a glob of shards
         if not files:
             raise FileNotFoundError(f"no files match {src['path']}")
+        rng = random.Random(seed)
         if not holdout:
-            random.Random(seed).shuffle(files)
-        i = 0
+            rng.shuffle(files)
+        buf_size = 0 if holdout else int(src.get("shuffle_buffer", 10_000))
+        if buf_size < 0:
+            raise ValueError("shuffle_buffer must be nonnegative")
+        if cursor is not None and not holdout and int(cursor.get("_epoch", 0)) != epoch:
+            cursor.clear()
+            cursor["_epoch"] = epoch  # a new epoch starts every file at line 1
+        buf: list[dict] = []
         for path in files:
+            start = 0 if holdout or cursor is None else int(cursor.get(path, 0))
             with open(path, encoding="utf-8") as f:
-                for line in f:
+                for i, line in enumerate(f):
+                    if i < start:
+                        continue
+                    if cursor is not None and not holdout:
+                        cursor[path] = i + 1
                     if not line.strip():
                         continue
                     if i % world == rank:
                         row = json.loads(line)
                         if keep(row):
-                            yield row
-                    i += 1
+                            if buf_size:
+                                buf.append(row)
+                                if len(buf) >= buf_size:
+                                    yield buf.pop(rng.randrange(len(buf)))
+                            else:
+                                yield row
+        while buf:
+            yield buf.pop(rng.randrange(len(buf)))
+        if cursor is not None and not holdout:
+            cursor.clear()
+            cursor["_epoch"] = epoch + 1  # the epoch is over; the next pass restarts at line 1
     elif kind == "random":
         g = random.Random(f"{seed}:{rank}:{holdout}")
         for _ in range(int(src.get("rows", 10**9)) if not holdout else 64):
@@ -116,14 +149,22 @@ def _rows(src: dict, rank: int, world: int, seed: int, holdout: bool) -> Iterato
 
 
 def _token_docs(src: dict, tokenizer, rank, world, seed, holdout, *,
-                with_meta: bool = False) -> Iterator:
+                with_meta: bool = False, cursor: dict | None = None,
+                counters: dict | None = None, epoch: int = 0) -> Iterator:
     eos = tokenizer.eos_token_id if tokenizer is not None else 0
     # Optional length band, e.g. a late long-context stage that reads only the
-    # long agent cuts: {..., min_tokens: 8193, max_tokens: 16384}.
+    # long agent cuts: {..., min_tokens: 8193, max_tokens: 16384}. The band is
+    # applied to the document after the EOS append, so it counts the EOS.
     lo, hi = int(src.get("min_tokens") or 0), int(src.get("max_tokens") or 0)
     while True:
         emitted = False
-        for row in _rows(src, rank, world, seed, holdout):
+        for row in _rows(src, rank, world, seed, holdout, cursor=cursor, counters=counters,
+                         epoch=epoch):
+            if row.get("images"):
+                # Multimodal training has not landed yet; skip and count.
+                if counters is not None:
+                    counters["images"] = counters.get("images", 0) + 1
+                continue
             ids = row.get("input_ids", row.get("ids"))
             pretok = ids is not None
             if ids is None:
@@ -133,14 +174,17 @@ def _token_docs(src: dict, tokenizer, rank, world, seed, holdout, *,
                 ids = tokenizer(text, add_special_tokens=not templated)["input_ids"]
             if not ids:
                 continue
-            if len(ids) < lo or (hi and len(ids) > hi):
-                continue  # before `emitted`, so a band nothing falls into fails loudly
-            emitted = True
             finish = row.get("finish") if pretok else None
             # Generated rows keep their real stop token when finish=="stop", and
             # should not get a fabricated EOS when cut off by finish=="length".
             append_eos = (finish is None) and (eos is not None and ids[-1] != eos)
             doc = list(ids) + ([eos] if append_eos else [])
+            if len(doc) < lo or (hi and len(doc) > hi):
+                if counters is not None:
+                    key = "short" if len(doc) < lo else "overlong"
+                    counters[key] = counters.get(key, 0) + 1
+                continue  # before `emitted`, so a band nothing falls into fails loudly
+            emitted = True
             if with_meta:
                 nt = row.get("new_tokens") if pretok else None
                 yield doc, (int(nt) if isinstance(nt, int) and nt > 0 else None)
@@ -191,7 +235,9 @@ def _generated_window(length: int, new_tokens: int, seq_len: int) -> int:
 def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: int,
                    rank: int = 0, world: int = 1, seed: int = 0, holdout: bool = False,
                    max_batches: int | None = None, positions: bool = False,
-                   return_mask: bool = False, pack_bins: int = 16) -> Iterator:
+                   return_mask: bool = False, pack_bins: int = 16,
+                   cursor: dict | None = None, counters: dict | None = None,
+                   epoch: int = 0, varlen: bool = False) -> Iterator:
     """Yield packed token batches of shape [batch_size, seq_len].
 
     Documents of length <= seq_len are placed intact via best-fit bin packing so
@@ -203,6 +249,15 @@ def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: 
     Pieces shorter than a row are bin-packed like documents.
     With positions=True, yield (ids, position_ids) — or (ids, position_ids, mask)
     when return_mask=True — with position_ids restarting at 0 for each document.
+    With varlen=True, instead yield (ids, position_ids, mask, cu_seq_lens_q,
+    cu_seq_lens_k, max_length_q, max_length_k) with the batch flattened to
+    [1, batch_size * seq_len] and the cu_seq_lens/max_lengths precomputed on
+    CPU from position_ids (no device syncs in the step).
+    `cursor` (mutated in place) records per source and file how many lines of the
+    current `epoch` were consumed, so a resumed run continues instead of repeating
+    rows (pass the same `epoch` on resume; a cursor from a different epoch resets
+    to line 1); `counters` (mutated in place) counts skipped image rows and band
+    drops.
     """
     if holdout:
         srcs = [s for s in sources if (s.get("eval_only") or s.get("holdout_mod")) and _source_weight(s, True) > 0]
@@ -210,7 +265,9 @@ def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: 
         srcs = [s for s in sources if not s.get("eval_only") and _source_weight(s, False) > 0]
     if min(seq_len, batch_size, world, pack_bins) < 1 or (max_batches is not None and max_batches < 1):
         raise ValueError("batch counts, sequence length, pack_bins and world size must be positive")
-    iters = [_token_docs(s, tokenizer, rank, world, seed + i, holdout, with_meta=True)
+    iters = [_token_docs(s, tokenizer, rank, world, seed + i, holdout, with_meta=True,
+                         cursor=None if cursor is None else cursor.setdefault(str(i), {}),
+                         counters=counters, epoch=epoch)
              for i, s in enumerate(srcs)]
     weights = [_source_weight(s, holdout) for s in srcs]
     rng = random.Random(seed + 17 * rank)
@@ -252,6 +309,11 @@ def packed_batches(sources: list[dict], tokenizer, *, seq_len: int, batch_size: 
 
     def emit(batch):
         ids = torch.tensor([r[0] for r in batch], dtype=torch.long)
+        if varlen:
+            pos = torch.tensor([r[1] for r in batch], dtype=torch.long).reshape(1, -1)
+            mask = torch.tensor([r[2] for r in batch], dtype=torch.bool).reshape(1, -1)
+            cu, max_len = cu_seqlens_from_positions(pos)
+            return (ids.reshape(1, -1), pos, mask, cu, cu.clone(), max_len, max_len)
         if not positions and not return_mask:
             return ids
         pos = torch.tensor([r[1] for r in batch], dtype=torch.long)

@@ -7,6 +7,7 @@ model:
 
 quant:
   rotate_vo: true          # the smoke tests use an ungated Llama
+  exclude: []              # keep every linear ternary so the export test sees all 7 per layer
 
 data:
   sources:

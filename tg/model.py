@@ -199,7 +199,10 @@ def build(path: str, cfg: dict, dist: Dist, *, student: bool,
         kw = {"mode": get(cfg, "quant.mode", "absmean"),
               "scale_init": "absmean" if resume else get(cfg, "quant.scale_init", "absmean"),
               "act_bits": get(cfg, "quant.act_bits"),
-              "sub_norm": bool(get(cfg, "quant.sub_norm", False))}
+              "sub_norm": bool(get(cfg, "quant.sub_norm", False)),
+              "group_size": get(cfg, "quant.group_size"),
+              "ste_window": float(get(cfg, "quant.ste_window", 1.0)),
+              "fused": bool(get(cfg, "quant.fused", True))}
         matched_excludes: set[str] = set()
         for i, layer in enumerate(layers):
             kind = attention_kind(layer)

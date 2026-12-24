@@ -1,0 +1,276 @@
+"""The single-machine cluster pipeline on a tiny random Muse Glimmer model (CPU, no downloads)."""
+
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+import torch
+import yaml
+
+from tg import blockap
+from tg.stream import (
+    Stack,
+    dequant,
+    pack_codes,
+    padded_batch,
+    student_params,
+    unpack_codes,
+)
+
+TEXT = {"vocab_size": 256, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 8,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "sliding_window": 8,
+        "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0}
+VISION = {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2}
+
+
+def make_tiny(path, seed=0):
+    from transformers.models.muse_glimmer import configuration_muse_glimmer as C
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as M
+    torch.manual_seed(seed)
+    cfg = C.MuseGlimmerConfig(text_config=TEXT, vision_config=VISION)
+    model = M.MuseGlimmerForConditionalGeneration(cfg).eval()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "norm" in name and p.dim() == 1:
+                p.normal_(0, 0.1)  # non-trivial norms, so a wrong norm path shows
+    model.save_pretrained(path, safe_serialization=True)
+    return model
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny")
+    model = make_tiny(str(path))
+    return str(path), model
+
+
+def test_pack_roundtrip():
+    codes = torch.randint(-1, 2, (6, 32), dtype=torch.int8)
+    packed = pack_codes(codes)
+    assert packed.dtype == torch.uint8 and packed.shape == (6, 8)
+    assert torch.equal(unpack_codes(packed, torch.int8), codes)
+
+
+def test_streamed_teacher_matches_hf(tiny):
+    path, model = tiny
+    stack = Stack(path, "cpu", dtype=torch.float32)
+    seqs = [[5, 9, 33, 7, 100, 3, 4, 8, 9, 10, 11, 12], [17, 4, 2, 99, 1]]
+    ids, attn, pos = padded_batch(seqs)
+    x = stack.embed(ids)
+    ctx = stack.context(x, attn, pos)
+    for i in range(stack.n_layers):
+        x = stack.run(i, stack.teacher_params(i), x, ctx)
+    logits = stack.head(stack.final(x))
+    with torch.no_grad():
+        ref = model(input_ids=ids, attention_mask=attn).logits
+    real = attn.bool()
+    torch.testing.assert_close(logits[real], ref[real], atol=1e-4, rtol=1e-4)
+
+
+def test_exact_ternary_student_matches_teacher(tmp_path):
+    # a teacher whose linears are exactly codes x bf16 group scales: the student reproduces it
+    model = make_tiny(str(tmp_path / "t"), seed=1)
+    sd = model.state_dict()
+    states = {}
+    with torch.no_grad():
+        for i in range(TEXT["num_hidden_layers"]):
+            state = {}
+            for name in blockap.LINEARS:
+                key = f"model.language_model.layers.{i}.{name}.weight"
+                w = sd[key]
+                codes = torch.randint(-1, 2, w.shape, dtype=torch.int8)
+                scales = (torch.rand(w.shape[0], w.shape[1] // 16) * 0.1 + 0.01).bfloat16().float()
+                sd[key].copy_(dequant(codes, scales).float())
+                state[f"{name}.codes"] = pack_codes(codes)
+                state[f"{name}.scales"] = scales
+            for name in blockap.NORMS:
+                state[f"{name}.weight"] = sd[f"model.language_model.layers.{i}.{name}.weight"].float()
+            states[i] = state
+    model.save_pretrained(str(tmp_path / "t"), safe_serialization=True)
+    stack = Stack(str(tmp_path / "t"), "cpu", dtype=torch.float32)
+    ids, attn, pos = padded_batch([[3, 4, 5, 6, 7, 8, 9, 10, 11], [12, 13, 14]])
+    xt = xs = stack.embed(ids)
+    ctx = stack.context(xt, attn, pos)
+    for i in range(stack.n_layers):
+        xt = stack.run(i, stack.teacher_params(i), xt, ctx)
+        xs = stack.run(i, student_params(states[i], "cpu", dtype=torch.float32), xs, ctx)
+    torch.testing.assert_close(xs[attn.bool()], xt[attn.bool()], atol=1e-5, rtol=1e-5)
+
+
+def test_int8_latent_reproduces_codes():
+    torch.manual_seed(0)
+    w = torch.randn(16, 64)
+    scale = torch.rand(16, 4) + 0.2
+    from tg.quant import quotient, ternary_codes
+    # put weights right at the rounding boundaries
+    w[0, :16] = 0.5 * scale[0, 0] + torch.linspace(-1e-3, 1e-3, 16)
+    codes = ternary_codes(w, scale)
+    lat = blockap.int8_latent(w, scale, codes)
+    assert lat.dtype == torch.int8
+    assert torch.equal((lat.float() / 64).round().clamp(-1, 1), codes.float())
+    q = quotient(w, scale) * 64
+    inside = q.abs() <= 127  # beyond 127/64 the latent saturates (the code stays +-1)
+    assert (q - lat.float())[inside].abs().max() <= 1.5
+
+
+def write_rows(path, n=24, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    with open(path, "w", encoding="utf-8") as f:
+        for j in range(n):
+            ids = torch.randint(3, 256, (int(torch.randint(20, 60, (1,), generator=g)),), generator=g).tolist()
+            f.write(json.dumps({"kind": ["chat", "code", "math"][j % 3], "input_ids": ids}) + "\n")
+        f.write(json.dumps({"kind": "image", "prompt": "x", "answer": "y", "images": ["ab"]}) + "\n")
+
+
+def cluster_cfg(tmp_path, teacher, **blockap_over):
+    cfg = {"seed": 3, "paths": {"teacher": teacher, "state": str(tmp_path / "state")},
+           "quant": {"group_size": 16, "ste_window": 1.5, "scale_init": "fitted", "exclude": ["k_proj", "v_proj"]},
+           "blockap": {"data": str(tmp_path / "rows*.jsonl"), "calib_tokens": 600, "max_len": 64,
+                       "micro_tokens": 256, "epochs": 2, "lr_weights": 1e-3, "lr_scales": 1e-3,
+                       "lr_norms": 1e-3, "save_latent": "int8", "fp32": True, **blockap_over}}
+    path = tmp_path / "cluster.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return str(path)
+
+
+def test_blockap_trains_and_resumes(tiny, tmp_path):
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl")
+    cfg = cluster_cfg(tmp_path, path)
+    assert blockap.main(["--config", cfg, "--layers", "2"]) == 0
+    metas = [json.loads((tmp_path / "state" / f"layer_{i:03d}.json").read_text()) for i in range(2)]
+    for m in metas:
+        assert m["metrics"]["loss_after"] < m["metrics"]["loss_before"]
+    state1 = torch.load(tmp_path / "state" / "layer_001.pt", weights_only=True)
+    assert "self_attn.k_proj.codes" not in state1 and "self_attn.k_proj.weight" in state1
+    lat, scales = state1["mlp.down_proj.latent"], state1["mlp.down_proj.scales"]
+    assert scales.shape == (64, 128 // 16)
+    codes = unpack_codes(state1["mlp.down_proj.codes"], torch.int8)
+    assert torch.equal((lat.float() / 64).round().clamp(-1, 1).to(torch.int8), codes)
+
+    # a stop after layer 2, then a resume to layer 3, equals an uninterrupted run to layer 3
+    assert blockap.main(["--config", cfg, "--layers", "3"]) == 0
+    resumed = torch.load(tmp_path / "state" / "layer_002.pt", weights_only=True)
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    write_rows(fresh_dir / "rows-00.jsonl")
+    cfg2 = cluster_cfg(fresh_dir, path)
+    assert blockap.main(["--config", cfg2, "--layers", "3"]) == 0
+    straight = torch.load(fresh_dir / "state" / "layer_002.pt", weights_only=True)
+    for k in straight:
+        torch.testing.assert_close(resumed[k], straight[k], atol=0, rtol=0)
+
+
+def test_blockap_refuses_a_changed_config(tiny, tmp_path):
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl")
+    assert blockap.main(["--config", cluster_cfg(tmp_path, path), "--layers", "1"]) == 0
+    with pytest.raises(SystemExit, match="another config"):
+        blockap.main(["--config", cluster_cfg(tmp_path, path, epochs=3), "--layers", "2"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="gloo process groups need a POSIX launcher here")
+def test_blockap_two_ranks_match_one(tiny, tmp_path):
+    import subprocess
+    import sys
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl")
+    cfg = cluster_cfg(tmp_path, path)
+    r = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
+                        "-m", "tg.blockap", "--config", cfg, "--layers", "1"],
+                       capture_output=True, text=True, timeout=600, check=False,
+                       env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+    assert r.returncode == 0, r.stdout + r.stderr
+    meta = json.loads((tmp_path / "state" / "layer_000.json").read_text())
+    assert meta["metrics"]["loss_after"] < meta["metrics"]["loss_before"]
+
+
+def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path):
+    from tg import e2eqp
+    path, _ = tiny
+    for k in range(2):
+        write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 256,
+                    "chunk_tokens": 800, "tokens": 6000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 8,
+                    "codes_on_gpu": True, "log_every": 1}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    assert blockap.main(["--config", cfg_path]) == 0
+    before = torch.load(tmp_path / "state" / "layer_000.pt", weights_only=True)
+    dist = blockap.Dist()  # picks the GPU when there is one, like main() does
+    stack = Stack(path, dist.device, dtype=torch.float32)
+    k0 = e2eqp.evaluate(stack, e2eqp.Student(stack, str(tmp_path / "state"), dist.device), cfg, dist)
+    assert e2eqp.main(["--config", cfg_path]) == 0
+    k1 = json.loads((tmp_path / "state" / "e2e" / "eval.json").read_text())
+    assert k1["all"]["kl"] < k0["all"]["kl"]
+    after = torch.load(tmp_path / "state" / "e2e" / "layer_000.pt", weights_only=True)
+    for key, v in before.items():
+        if key.endswith(".codes") or key.endswith(".weight") and "proj" in key:
+            assert torch.equal(after[key], v), key  # codes and kept linears never change
+    assert any(not torch.equal(after[k], before[k]) for k in after if k.endswith(".scales"))
+
+
+def test_cluster_export_matches_streamed_student(tiny, tmp_path):
+    import importlib.util
+
+    from safetensors.torch import load_file
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as M
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl")
+    assert blockap.main(["--config", cluster_cfg(tmp_path, path, epochs=1)]) == 0
+    spec = importlib.util.spec_from_file_location("cluster_export", os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "scripts", "cluster_export.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    meta = mod.write_final(path, str(tmp_path / "state"), str(tmp_path / "run"))
+    assert len(meta["ternary"]) == TEXT["num_hidden_layers"] * 6  # k_proj and v_proj stay full precision
+    model = M.MuseGlimmerForConditionalGeneration.from_pretrained(path).eval()
+    own = model.state_dict()
+    with torch.no_grad():
+        for fname in sorted(set(meta["weight_map"].values())):
+            for k, v in load_file(str(tmp_path / "run" / "final" / fname)).items():
+                assert own[k].shape == v.shape, k
+                own[k].copy_(v.float())
+    stack = Stack(path, "cpu", dtype=torch.float32)
+    ids, attn, pos = padded_batch([[3, 4, 5, 6, 7, 8, 9, 10, 11]])
+    x = stack.embed(ids)
+    ctx = stack.context(x, attn, pos)
+    for i in range(stack.n_layers):
+        st = torch.load(tmp_path / "state" / f"layer_{i:03d}.pt", weights_only=True)
+        x = stack.run(i, student_params(st, "cpu", teacher_layer=stack.weights.layer(i), dtype=torch.float32), x, ctx)
+    with torch.no_grad():
+        ref = model(input_ids=ids, attention_mask=attn).logits
+    torch.testing.assert_close(stack.head(stack.final(x)), ref, atol=1e-3, rtol=1e-3)
+
+
+def test_cluster_job_export_copies_the_student(tmp_path):
+    import subprocess
+    import sys
+
+    from tests.test_krater_sync import _bash
+    bash = _bash()
+    if bash is None:
+        pytest.skip("no bash")
+    state = tmp_path / "ckpt" / "state"
+    (state / "e2e").mkdir(parents=True)
+    for name in ("layer_000.pt", "layer_001.pt", "final_norm.pt", "eval.json"):
+        (state / "e2e" / name).write_text("x")
+    (state / "layer_000.json").write_text("{}")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "STAGE": "export", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
+           "KRATER_OUTPUT_DIR": str(tmp_path / "out"), "PYTHON": sys.executable, "NGPU": "1",
+           "ROWS_DIR": str(tmp_path / "rows")}
+    r = subprocess.run([bash, os.path.join(root, "scripts", "cluster_job.sh")], env=env, capture_output=True,
+                       text=True, timeout=120, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = sorted(os.listdir(tmp_path / "out" / "student"))
+    assert got == ["cluster-run.yaml", "eval.json", "final_norm.pt", "layer_000.json", "layer_000.pt", "layer_001.pt"]
+    with open(tmp_path / "out" / "student" / "cluster-run.yaml") as f:
+        run = yaml.safe_load(f)
+    assert os.path.normpath(run["paths"]["state"]) == os.path.normpath(state)
+    assert run["blockap"]["data"].endswith("/**/*.jsonl")

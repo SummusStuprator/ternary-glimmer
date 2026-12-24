@@ -1,0 +1,2 @@
+{"tools": ["{\"name\": \"get_stations\", \"description\": \"EV stations\", \"parameters\": {\"type\": \"dict\", \"properties\": {}}}"], "messages": [{"role": "user", "content": "What are trending topics in NYC?"}, {"role": "assistant", "content": "Apologies, I cannot browse."}]}
+{"tools": [], "messages": [{"role": "user", "content": "Fuel type of VIN WAUDH78E08A022617?"}, {"role": "assistant", "content": "Apologies, no database access."}]}

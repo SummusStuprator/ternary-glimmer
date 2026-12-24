@@ -1,0 +1,3 @@
+{"problem": "Find all primes p such that x^2+y^2 is divisible by p.", "solution": "Solution. We take ...", "answer": "proof", "problem_type": "Number Theory", "question_type": "proof", "problem_is_valid": "Yes", "solution_is_valid": "Yes", "source": "olympiads", "synthetic": false}
+{"problem": "A forum problem", "solution": "s", "answer": "1", "problem_type": "Algebra", "question_type": "math-word-problem", "problem_is_valid": "Yes", "solution_is_valid": "Yes", "source": "aops_forum", "synthetic": false}
+{"problem": "An invalid problem", "solution": "s", "answer": "1", "problem_type": "Algebra", "question_type": "math-word-problem", "problem_is_valid": "No", "solution_is_valid": "Yes", "source": "orca_math", "synthetic": false}

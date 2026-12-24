@@ -1,0 +1,534 @@
+"""Offline tests for pack: mixture, shards, dates, efforts, job flows Pythondry-run, resume. A Jinja template string stands in for the teacher'schat template and a fake tokenizer renders it, so no model is needed."""
+
+import gzip
+import json
+import random
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import generate_selfdata as generate
+
+TEMPLATE = """
+{{- '' -}}
+{%- set current_date = current_date | default('') -%}
+{%- set reasoning_effort = reasoning_effort | default('medium') -%}
+{%- if messages and messages[0].role == 'system' -%}
+    {{- messages[0].content -}}
+    {%- if current_date -%}{{- '\nCurrent date: ' ~ current_date ~ '.' -}}{%- endif -%}
+    {{- '\nReasoning strength: ' ~ (8 if reasoning_effort == 'low' else
+        32 if reasoning_effort == 'medium' else 256 if reasoning_effort == 'high' else 512) ~ '.' -}}
+    {%- set ns = messages[1:] -%}
+{%- else -%}
+    {%- if current_date -%}{{- 'Current date: ' ~ current_date ~ '.\n' -}}{%- endif -%}
+    {{- 'Reasoning strength: ' ~ (8 if reasoning_effort == 'low' else
+        32 if reasoning_effort == 'medium' else 256 if reasoning_effort == 'high' else 512) ~ '.\n' -}}
+    {%- set ns = messages -%}
+{%- endif -%}
+{%- for m in ns -%}
+    {%- if m.role == 'user' -%}
+        {{- '<|start|>user<|message|>' -}}
+        {%- for p in (m.content if (m.content is string) == false else []) -%}
+            {%- if p.type == 'image' -%}{{- '<|patch|>' -}}
+            {%- elif p.type == 'text' -%}{{- p.text -}}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if (m.content is string) == true -%}{{- m.content -}}{%- endif -%}
+        {{- '<|end|>' -}}
+    {%- elif m.role == 'tool' -%}
+        {{- '<|start|>tool ' ~ (m.name or '') ~ '<|message|>' ~ m.content ~ '<|eot|>' -}}
+    {%- elif m.role == 'assistant' -%}
+        {%- if m.reasoning_content -%}
+            {{- '<|start|>assistant to=self<|message|>' ~ m.reasoning_content ~ '<|eom|>' -}}
+        {%- endif -%}
+        {%- if m.tool_calls -%}
+            {%- if m.content -%}{{- '<|start|>assistant to=commentary<|message|>' ~ m.content ~ '<|eom|>' -}}{%- endif -%}
+            {%- for tc in m.tool_calls -%}
+                {{- '<|start|>assistant to=' ~ tc.function.name ~ '<|message|><atem:function_calls>'
+                   ~ tc.function.arguments | tojson ~ '</atem:function_calls>' -}}
+                {{- ('<|eot|>' if loop.last else '<|eom|>') -}}
+            {%- endfor -%}
+        {%- elif m.content -%}
+            {{- '<|start|>assistant to=user<|message|>' ~ m.content ~ '<|eot|>' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}
+"""
+
+
+class TemplateTokenizer:
+    """Renders TEMPLATE like the teacher's tokenizer would, with ids that are
+    the characters of the rendered text (enough to test length limits)."""
+
+    all_special_ids = ()
+    bos_token_id = None
+
+    def apply_chat_template(self, msgs, add_generation_prompt=False, tokenize=True, **kwargs):
+        rendered = generate_jinja(TEMPLATE, msgs, add_generation_prompt, kwargs)
+        if tokenize:
+            return list(rendered.encode("utf-8"))
+        return rendered
+
+    def decode(self, tokens, **_):
+        return bytes(tokens).decode("utf-8", errors="replace")
+
+    def encode(self, text, add_special_tokens=False):
+        return list(text.encode("utf-8"))
+
+
+def generate_jinja(source, msgs, add_generation_prompt, kwargs):
+    from jinja2.sandbox import SandboxedEnvironment
+    env = SandboxedEnvironment(autoescape=False)
+    env.filters["tojson"] = json.dumps
+    return env.from_string(source).render(
+        messages=msgs, add_generation_prompt=add_generation_prompt, **kwargs)
+
+
+def test_fake_template_mimics_the_teacher_structure():
+    tok = TemplateTokenizer()
+    out = tok.apply_chat_template(
+        [{"role": "user", "content": [{"type": "image", "sha256": "ab"}, {"type": "text", "text": "hi"}]}],
+        add_generation_prompt=True, tokenize=False, current_date="2027-01-02", reasoning_effort="high")
+    assert out == ("Current date: 2027-01-02.\nReasoning strength: 256.\n"
+                   "<|start|>user<|message|><|patch|>hi<|end|><|start|>assistant")
+    # current_date absent: the date line is dropped, as in the teacher's template
+    assert tok.apply_chat_template([{"role": "user", "content": "hi"}], tokenize=True,
+                                   add_generation_prompt=True) == \
+        list(b"Reasoning strength: 32.\n<|start|>user<|message|>hi<|end|><|start|>assistant")
+
+
+def job(source, key, kind="chat", job_type="single", **extra):
+    base = {"id": f"{source}:{key}", "source": source, "licence": "Apache-2.0", "kind": kind,
+            "lang": "en", "job": job_type,
+            "messages": [{"role": "user", "content": f"{source} {key} prompt"}]}
+    base.update(extra)
+    return base
+
+
+def write_packs(path, sources: dict[str, list[dict]]):
+    path.mkdir(parents=True, exist_ok=True)
+    for name, jobs in sources.items():
+        with gzip.open(path / f"{name}.jsonl.gz", "wt", encoding="utf-8") as f:
+            for j in jobs:
+                f.write(json.dumps(j) + "\n")
+
+
+MULTI_PACK = [dict(job("a", 5), samples=3)]
+
+
+def make_ctx(tok, packs, shard=0, num_shards=1, seed=0, max_model_len=4096, mix=None,
+              efforts="{}", caps="{}", backend="llama-server"):
+    args = SimpleNamespace(packs=str(packs), mix=mix or "a:1,b:1", shard=shard, num_shards=num_shards,
+                           seed=seed, template_kwargs="{}", max_model_len=max_model_len,
+                           max_new=256, efforts_by_kind=efforts, max_new_by_effort=caps,
+                           strength_key="reasoning_effort", backend=backend)
+    if isinstance(caps, str):  # parsed inside caps_of_json; mirror that here
+        args.max_new_by_effort = caps
+    weights = generate.efforts_by_kind(json.loads(efforts))
+    import collections
+    ctx = generate.Ctx(args, tok, collections.Counter(), weights,
+                       generate.caps_of_json(args), {"temperature": 1.0}, [7])
+    ctx.vllm = backend == "vllm"
+    return ctx
+
+
+def mine_shard(jobs, shard, num_shards):
+    return [j for j in jobs if generate.mine(j["id"], shard, num_shards)]
+
+
+def test_shard_assignment_and_mixture_determinism(tmp_path):
+    jobs_a = [job("a", i, kind="code") for i in range(40)]
+    jobs_b = [job("b", i, kind="chat") for i in range(40)]
+    write_packs(tmp_path, {"a": jobs_a, "b": jobs_b})
+    args = SimpleNamespace(packs=str(tmp_path), mix="a:2,b:1", shard=1, num_shards=3, seed=7,
+                           samples="json")
+    from collections import Counter
+    jobs12 = list(generate.pack_jobs(args, random.Random("s"), set()))
+    jobs13 = list(generate.pack_jobs(args, random.Random("s"), set()))
+    ids = [j["id"] for j, _no, _n in jobs12]
+    assert ids == [j["id"] for j, _no, _n in jobs13]  # deterministic
+    # only this shard's jobs, every job appears exactly once
+    assert sorted(ids) == sorted({j["id"] for j in mine_shard(jobs_a, 1, 3) + mine_shard(jobs_b, 1, 3)})
+    # weight 2:1 shows in the interleaving order, not the totals (both drain)
+    counts = Counter(i.split(":")[0] for i in ids[:12])
+    assert counts["a"] >= 2 * counts["b"] - 2
+
+
+def test_resume_skips_finished_jobs_and_samples(tmp_path):
+    jobs_a = [job("a", i) for i in range(20)]
+    write_packs(tmp_path, {"a": jobs_a})
+    shard_file = tmp_path / "selfgen-00.jsonl"
+    done = {("a:0", 1), ("a:1", 1), ("a:2", 1)}
+    for pid, sample in done:
+        shard_file.open("a").write(json.dumps({"pack_id": pid, "sample": sample}) + "\n")
+    args = SimpleNamespace(packs=str(tmp_path), mix="a:1", shard=0, num_shards=1, seed=0)
+    ids = [j[0]["id"] for j in generate.pack_jobs(args, random.Random("s"),
+                                                  generate.finished_ids(str(shard_file)))]
+    assert all(i not in {"a:0", "a:1", "a:2"} for i in ids)
+
+    write_packs(tmp_path / "again", {"a": MULTI_PACK})
+    ids2 = [j[1] for j in generate.pack_jobs(
+        SimpleNamespace(packs=str(tmp_path / "again"), mix="a:1", shard=0, num_shards=1, seed=0),
+        random.Random("s"), {("a:5", 1)})]
+    assert ids2 == [2, 3]  # the remaining samples of a half-done multi-sample job
+
+
+def test_dates_are_deterministic_windowed_and_sometimes_empty():
+    import datetime
+    dates = {generate.sample_date(f"x:{i}") for i in range(400)}
+    assert "" in dates  # the 5% empty share
+    nonempty = [d for d in dates if d]
+    first = datetime.date(2026, 3, 1).isoformat()
+    last = datetime.date(2027, 12, 31).isoformat()
+    assert min(nonempty) >= first and max(nonempty) <= last
+    assert generate.sample_date("x:5") == generate.sample_date("x:5")
+
+
+def test_efforts_follow_kind_weights_and_job_override(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, efforts=json.dumps({"code": "1/0/0/0", "chat": "0/0/0/1"}))
+    assert all(ctx.effort(job("a", i, kind="code")) == "low" for i in range(20))
+    assert all(ctx.effort(job("a", i, kind="chat")) == "xhigh" for i in range(20))
+    assert ctx.effort(job("a", 0, kind="chat", effort="medium")) == "medium"  # the job wins
+
+
+def test_single_flow_renders_date_effort_and_answers(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    j = job("a", "one", kind="chat")
+    row = generate.drive_job(j, 1, ctx, make_fake_complete("Sure thing.", "stop"))
+    text = bytes(row.ids).decode()
+    assert row.meta["pack_id"] == "a:one" and row.meta["job"] == "single"
+    assert f"Current date: {row.meta['date']}" in text
+    assert "Reasoning strength:" in text
+    assert row.new == list(b"Sure thing.<|eot|>") or row.new[-1] == 7
+
+
+def make_fake_complete(answer: bytes | str, finish="stop", stop_id=7):
+    """A complete() whose answer text is fixed; trailing stop ids are added."""
+    if isinstance(answer, str):
+        answer = list(answer.encode())
+    def complete(ask, sampling):
+        ids = list(answer) + ([stop_id] if finish == "stop" else [])
+        return ids, finish
+    return complete
+
+
+def test_chain_flow_appends_clean_answers_to_history(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    j = job("a", "c1", kind="chat", job_type="chain", turns=["One?", "Two?"])
+    raw1 = "to=user<|message|>First answer<|eot|>"
+    raw2 = "to=user<|message|>Second answer<|eot|>"
+    answers = iter([raw1, raw2])
+    asks = []
+    def complete(ask, sampling):
+        asks.append(bytes(ask.ids).decode() if ask.ids is not None else ask.text)
+        return list(next(answers).encode()) + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert len(asks) == 2
+    assert "First answer" not in asks[0] and "One?" in asks[0]
+    assert "First answer" in asks[1] and "Two?" in asks[1]
+    # the template renders history itself: the raw recipient header is not echoed
+    assert asks[1].count("to=user<|message|>") == 1  # only the generation prompt's header
+    assert bytes(row.ids).decode().endswith("<|start|>user<|message|>Two?<|end|><|start|>assistant")
+    assert bytes(row.new).decode() == "to=user<|message|>Second answer<|eot|>" + chr(7)
+
+
+def test_chain_flow_strips_prior_reasoning_from_history(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    j = job("a", "c2", kind="chat", job_type="chain", turns=["One?", "Two?"])
+    raws = ["to=self<|message|>let me think<|eom|>to=user<|message|>First<|eot|>",
+            "to=user<|message|>Second<|eot|>"]
+    answers = iter(raws)
+    def complete(ask, sampling):
+        return list(next(answers).encode()) + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    prompt = bytes(row.ids).decode()
+    # history holds the reasoning as reasoning_content; the template re-renders it once
+    assert prompt.count("to=self<|message|>let me think<|eom|>") == 1
+    # the final row ends with the last answer appended to the last rendered prompt
+    assert prompt.endswith("<|start|>assistant")
+    assert bytes(row.new).decode() == "to=user<|message|>Second<|eot|>" + chr(7)
+
+
+def test_self_flow_samples_a_user_message_then_answers_it(tmp_path, monkeypatch):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, efforts=json.dumps({"self": "1/0/0/0"}))
+    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Ask about cooking pasta."]))
+    generate._self_system.list = None  # a previous test may have cached the list
+    j = job("a", "s1", kind="self", job_type="self")
+    questions = iter(["How do I cook pasta al dente?", "How do I cook rice?"])
+    kinds = []
+    def complete(ask, sampling):
+        kinds.append("sample" if ask.tag == "sample" else "answer")
+        if ask.tag == "sample":
+            return list(next(questions).encode()) + [7], "stop"
+        return list(b"to=user<|message|>Boil salty water.<|eot|>") + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert kinds == ["sample", "answer"]
+    assert row.meta["user"] == "How do I cook pasta al dente?"
+    assert b"How do I cook pasta al dente?" in bytes(row.ids)
+    assert row.meta["effort"] == "low"
+    # the sampled user text is the teacher's: it lands in the row
+    assert bytes(row.ids).decode().count("How do I cook pasta al dente?") == 1
+
+
+def test_self_flow_rejects_bad_samples(tmp_path, monkeypatch):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Ask about cooking."]))
+    generate._self_system.list = None
+    j = job("a", "s2", kind="self", job_type="self")
+    bad = ["The answer is 42.", "short", "Sure, here is the recipe."] * 4  # all rejected
+    answers = iter(bad)
+    def complete(ask, sampling):
+        if ask.tag == "sample":
+            return list(next(answers).encode()) + [7], "stop"
+        raise AssertionError("no answer request should happen")
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert row is None  # answer-like and too-short samples are all rejected
+    assert ctx.notes["self samples rejected"] == generate.SELF_MAX_TRIES
+
+
+def test_persona_flow_two_stages_and_clean_row(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    j = job("a", "p1", kind="persona", job_type="persona", persona="a gardener",
+            topic="tomatoes", lang="en")
+    asks_text = []
+    def complete(ask, sampling):
+        asks_text.append(bytes(ask.ids).decode())
+        if "gardener" in asks_text[-1]:
+            return list(b"to=user<|message|>Which tomato varieties grow in pots?<|eot|>"
+) + [7], "stop"
+        return list(b"to=user<|message|>Determinate bush varieties.<|eot|>") + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert "gardener" in asks_text[0]  # stage 1 renders the persona request
+    assert "gardener" not in bytes(row.ids).decode()  # the instruction never enters the row
+    assert "Which tomato varieties grow in pots?" in bytes(row.ids).decode()
+
+
+def test_doctask_flow_builds_a_task_conversation(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    doc = "Chapter one. The bridge opened in 1901. Chapter two. tolls ended in 1923."
+    j = job("a", "d1", kind="science", job_type="doctask", doc=doc, lang="en")
+    task_list = json.dumps([
+        {"request": "When did the tolls end?", "type": "extraction"},
+        {"request": "Summarise the document in one sentence.", "type": "summary"},
+        {"request": "Comment on the dates.", "type": "critique"}])
+    asks_text = []
+    def complete(ask, sampling):
+        asks_text.append(bytes(ask.ids).decode())
+        if len(asks_text) == 1:
+            return list(task_list.encode()) + [7], "stop"
+        return list(f"to=user<|message|>Answer {len(asks_text)}.<|eot|>".encode()) + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert row is not None
+    assert len(asks_text) == 4  # the task request plus three answers
+    assert "When did the tolls end?" in asks_text[1]
+    # history grows: the second task already holds the first answer
+    assert "Summarise" in asks_text[2] and "Answer 2" in asks_text[2]
+    assert ctx.notes.get("doctask task lists rejected", 0) in (0, 1)
+
+
+def test_image_flow_sends_the_marker_and_base64(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "aa.bb").write_bytes(b"aa")
+    j = job("a", "i1", kind="image", job_type="image", images=["aa"],
+            messages=[{"role": "user", "content": [
+                {"type": "image", "sha256": "aa"}, {"type": "text", "text": "What is this?"}]}])
+    seen = []
+    def complete(ask, sampling):
+        seen.append(ask)
+        return list(b"to=user<|message|>A cat.<|eot|>") + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    ask = seen[0]
+    assert ask.images == [b"aa"] or ask.images == ["YWE="]  # the payload, read unchanged
+    assert generate.MEDIA_MARKER in ask.text and "<|patch|>" not in ask.text
+    assert row.ids is None  # a text row
+    assert row.prompt == ask.text
+    assert row.answer == "to=user<|message|>A cat.<|eot|>"  # raw answer, stop ids stripped
+
+
+def test_image_flow_skips_without_a_projector(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, backend="llama-server")
+    ctx.vision = False
+    j = job("a", "i2", kind="image", job_type="image", images=["aa"],
+            messages=[{"role": "user", "content": [{"type": "image", "sha256": "aa"}]}])
+    row = generate.drive_job(j, 1, ctx, lambda ask, sampling: ([], "stop"))
+    assert row is None
+    assert ctx.notes["image jobs skipped: no projector"] == 1
+    ctx.vllm = True
+    assert generate.drive_job(j, 1, ctx, lambda ask, sampling: ([], "stop")) is None
+    assert ctx.notes["image jobs need llama-server"] == 1
+
+
+def test_overlong_prompt_is_skipped_and_counted(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, max_model_len=200)
+    j = job("a", "big", kind="chat", messages=[{"role": "user", "content": "x" * 400}])
+    row = generate.drive_job(j, 1, ctx, make_fake_complete("Nope", "stop"))
+    assert row is None
+    assert ctx.notes["prompts skipped as overlong"] == 1
+
+
+def test_multi_sample_jobs_draw_fresh_dates_and_efforts(tmp_path):
+    j = job("a", "m1", kind="chat", samples=2)
+    dates = {generate.sample_date(f"{j['id']}:{n}") for n in (1, 2)}
+    assert len(dates) == 2  # sample 2 gets its own date bucket
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, efforts=json.dumps(
+        {"chat": ".25/.25/.25/.25"}), mix="a:1")
+    flows = [generate.flow_of(j, n, ctx) for n in (1, 2)]
+    assert flows[0] is not flows[1]
+
+
+# --------------------------------------------------------------------- end to end
+
+class FakePackServer:
+    """A llama-server stand-in that answers every request with a fixed reply."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._send({"status": "ok"} if self.path == "/health"
+                           else {"total_slots": 2, "modalities": {"vision": True}})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self._send({"tokens": list(b"to=user<|message|>Reply.<|eot|>") + [7],
+                            "stop_type": "eos"})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+
+
+def pack_cli(tmp_path, url, extra=()):
+    return ["generate", "--model", "tiny", "--out-dir", str(tmp_path), "--free-ratio", "0",
+            "--backend", "llama-server", "--server-url", url, "--progress-every", "0.01",
+            "--template-kwargs", "{}", "--dry-run", "0",
+            "--packs", str(tmp_path / "packs"), "--mix", "a:1", *extra, "--tokens"]
+
+
+def test_end_to_end_pack_run_writes_rows_and_finishes_cleanly(tmp_path, monkeypatch, capsys):
+    import sys as _sys
+
+    from transformers import AutoTokenizer
+    write_packs(tmp_path / "packs", {"a": [job("a", i, kind="chat") for i in range(4)]})
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda model: TemplateTokenizer())
+    monkeypatch.setattr(generate, "sampling_defaults",
+                        lambda model: {"stop_token_ids": [7]})
+    with FakePackServer() as url:
+        cli = pack_cli(tmp_path, url)
+        monkeypatch.setattr(_sys, "argv", [*cli, "999999"])  # the packs can never fill this
+        generate.main()  # exhaustion finishes cleanly, exit 0
+    rows = [json.loads(r) for r in (tmp_path / "selfgen-00.jsonl").read_text().splitlines()]
+    assert len(rows) == 4
+    assert all(r["pack_id"].startswith("a:") and r["date"] is not None for r in rows)
+    assert "prompts exhausted" in capsys.readouterr().out
+
+
+def test_end_to_end_resume_skips_written_jobs(tmp_path, monkeypatch):
+    import sys as _sys
+
+    from transformers import AutoTokenizer
+    write_packs(tmp_path / "packs", {"a": [job("a", i, kind="chat") for i in range(4)]})
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda model: TemplateTokenizer())
+    monkeypatch.setattr(generate, "sampling_defaults", lambda model: {"stop_token_ids": [7]})
+    with FakePackServer() as url:
+        cli = pack_cli(tmp_path, url)
+        monkeypatch.setattr(_sys, "argv", [*cli, "100"])
+        generate.main()
+        rows = (tmp_path / "selfgen-00.jsonl").read_text().splitlines()
+        (tmp_path / "selfgen-00.jsonl").write_text("\n".join(rows[:2]) + "\n")  # drop two rows
+        monkeypatch.setattr(_sys, "argv", [*cli, "100"])
+        generate.main()  # the same four rows again: only the two dropped are rewritten
+    rows = [json.loads(r) for r in (tmp_path / "selfgen-00.jsonl").read_text().splitlines()]
+    # rows arrive in completion order; each job is written exactly once
+    assert sorted(r["pack_id"] for r in rows) == [f"a:{i}" for i in range(4)]
+
+
+def test_dry_run_renders_jobs_without_a_server(tmp_path, monkeypatch, capsys):
+    import sys as _sys
+
+    from transformers import AutoTokenizer
+    write_packs(tmp_path / "packs", {"a": [job("a", i, kind="chat") for i in range(3)]})
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda model: TemplateTokenizer())
+    monkeypatch.setattr(generate, "sampling_defaults", lambda model: {"stop_token_ids": [7]})
+    monkeypatch.setattr(_sys, "argv",
+                        ["generate", "--model", "tiny", "--out-dir", str(tmp_path),
+                         "--free-ratio", "0", "--backend", "llama-server",
+                         "--template-kwargs", "{}", "--packs", str(tmp_path / "packs"),
+                         "--mix", "a:1", "--dry-run", "2", "--tokens", "100"])
+    generate.main()
+    out = capsys.readouterr().out
+    assert "dry run walked 2 jobs; nothing written" in out
+    assert not (tmp_path / "selfgen-00.jsonl").read_text().strip()  # opened, but empty
+
+
+def test_samples_needs_packs_and_pack_mode_needs_llama_server(tmp_path, monkeypatch, capsys):
+    import sys as _sys
+
+    from transformers import AutoTokenizer
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda model: TemplateTokenizer())
+    monkeypatch.setattr(generate, "sampling_defaults", lambda model: {"stop_token_ids": [7]})
+    monkeypatch.setattr(_sys, "argv",
+                        ["generate", "--model", "tiny", "--out-dir", str(tmp_path),
+                         "--free-ratio", "0", "--batch", "1", "--samples", "2", "--tokens", "5"])
+    with pytest.raises(SystemExit, match="--samples needs --packs"):
+        generate.main()
+    write_packs(tmp_path / "packs", {"a": [job("a", 0)]})
+    monkeypatch.setattr(_sys, "argv",
+                        ["generate", "--model", "tiny", "--out-dir", str(tmp_path),
+                         "--free-ratio", "0", "--packs", str(tmp_path / "packs"),
+                         "--mix", "a:1", "--tokens", "5"])
+    with pytest.raises(SystemExit):
+        generate.main()
+    assert "llama-server" in capsys.readouterr().err
+
+
+
+def test_auto_mix_reads_the_manifest(tmp_path):
+    (tmp_path / "MANIFEST.json").write_text(json.dumps({"sources": [
+        {"name": "a", "kept": 30, "error": None}, {"name": "b", "kept": 10, "weight": 5, "error": None},
+        {"name": "empty", "kept": 0, "error": None}, {"name": "broken", "kept": 9, "error": "OSError: x"}]}))
+    assert generate.auto_pack_mix(str(tmp_path)) == [("a", 30.0), ("b", 5.0)]
+    with pytest.raises(SystemExit):
+        generate.auto_pack_mix(str(tmp_path / "missing"))
+
+
+def test_bands_split_every_job_between_profiles():
+    short = {"id": "a", "messages": [{"role": "user", "content": "x" * 100}]}
+    long_doc = {"id": "b", "doc": "y" * (generate.BAND_CHARS + 1), "messages": []}
+    long_tools = {"id": "c", "messages": [{"role": "user", "content": "q"}],
+                  "tools": [{"type": "function", "function": {"name": "f", "description": "d" * generate.BAND_CHARS}}]}
+    assert generate.job_band(short) == "short"
+    assert generate.job_band(long_doc) == "long" and generate.job_band(long_tools) == "long"

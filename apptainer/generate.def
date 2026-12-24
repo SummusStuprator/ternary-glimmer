@@ -29,7 +29,7 @@ Stage: build
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
     jobs={{ JOBS }}  # 0: one per core; fewer when memory is short
     [ "$jobs" -gt 0 ] || jobs="$(nproc)"
-    cmake --build build --target llama-server -j "$jobs"
+    cmake --build build --target llama-server llama-batched-bench -j "$jobs"
     git rev-parse HEAD > build/bin/LLAMA_CPP_COMMIT
 
 Bootstrap: docker
@@ -38,6 +38,7 @@ Stage: final
 
 %files from build
     /src/llama.cpp/build/bin/llama-server /opt/llama/llama-server
+    /src/llama.cpp/build/bin/llama-batched-bench /opt/llama/llama-batched-bench
     /src/llama.cpp/build/bin/LLAMA_CPP_COMMIT /opt/llama/LLAMA_CPP_COMMIT
 
 %files
@@ -48,6 +49,7 @@ Stage: final
     tg/__init__.py /opt/tg/tg/__init__.py
     tg/utils.py /opt/tg/tg/utils.py
     configs /opt/tg/configs
+    packs /opt/tg/packs
 
 %post
     set -eu
@@ -57,7 +59,7 @@ Stage: final
     rm -rf /var/lib/apt/lists/*
     python3 -m venv /opt/venv
     /opt/venv/bin/pip install --no-cache-dir -r /opt/tg/requirements.txt
-    chmod 755 /opt/tg/scripts/gen_node.sh /opt/llama/llama-server
+    chmod 755 /opt/tg/scripts/gen_node.sh /opt/llama/llama-server /opt/llama/llama-batched-bench
 
 %environment
     export PATH=/opt/venv/bin:/opt/llama:$PATH
@@ -72,6 +74,7 @@ Stage: final
 %test
     # llama-server itself needs the host driver (--nv), so only the Python side is checked here
     test -x /opt/llama/llama-server
+    test -x /opt/llama/llama-batched-bench
     /opt/venv/bin/python -c "import transformers, datasets, yaml; print('python ok')"
     /opt/venv/bin/python /opt/tg/scripts/krater_sync.py 2>/dev/null || test $? -eq 2
 

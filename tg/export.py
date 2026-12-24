@@ -3,7 +3,8 @@
     python -m tg.export --base <teacher id or path> --run runs/pilot --out exports/pilot
 
 The result loads with plain transformers (no custom modules): every ternary
-weight is stored as bf16 values in {-s, 0, +s} with one scale per row, so
+weight is stored as bf16 values in {-s, 0, +s} with one scale per row or per
+256 inputs, so
 llama.cpp's Q2_0, TQ2_0 and TQ1_0 quantizers store it exactly (see
 scripts/to_gguf.py). Embeddings, LM head and vision tower come from the base.
 """

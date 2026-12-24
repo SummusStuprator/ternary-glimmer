@@ -22,7 +22,10 @@ exports/
 *.safetensors
 eval.txt
 eval.txt.tmp
+packs/*
+!packs/README.md
 kld_results.json
 .env
 .env.*
 !.env.example
+.packs-cache/

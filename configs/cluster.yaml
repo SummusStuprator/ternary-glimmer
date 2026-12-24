@@ -1,0 +1,48 @@
+# Single-machine pipeline (2x 24 GB GPUs, about 125 GB RAM, no traffic between jobs).
+# scripts/cluster_job.sh fills paths.* from the Krater job folders; run one STAGE per job:
+#   blockap -> e2eqp -> export, and eval at any point after blockap.
+
+seed: 1234
+
+paths:
+  teacher: /tmp/teacher          # safetensors + config + tokenizer of the teacher (MODEL_DIR)
+  state: /tmp/state              # per-layer student state; KRATER_CHECKPOINT_DIR/state in a job
+  # e2e: <state>/e2e             # stage B output (defaults to a subfolder of state)
+
+quant:
+  group_size: 256                # one scale per 256 inputs: the block size of TQ1_0 / TQ2_0, so free at export
+  ste_window: 1.5                # straight-through window of the learned-scale path (ParetoQ)
+  scale_init: fitted             # least-squares ternary fit per group, never worse than absmean
+  exclude: [k_proj, v_proj]      # kept in full precision (Q8_0 at export, +0.15 GB); 2 KV heads are fragile
+
+blockap:
+  data: /tmp/rows/*.jsonl        # generated rows (input_ids); image rows are skipped
+  calib_tokens: 3000000          # for the whole machine, split over the ranks; ~80 GB of pinned streams
+  max_len: 4096
+  micro_tokens: 8192             # per rank and optimizer step
+  epochs: 2
+  lr_weights: 2.0e-5             # latent weights (fp32 master copy of the layer)
+  lr_scales: 2.0e-5
+  lr_norms: 2.0e-5
+  clip: 1.0
+  cos_weight: 0.1                # + 0.1 x (1 - cosine) of the layer's residual update
+  target: asymmetric             # asymmetric: teacher output on teacher input (Y_t);
+                                 # symmetric: teacher layer on the student's input; mix: alpha*Y_t + (1-alpha)*that
+  alpha: 1.0
+  train_excluded: true           # k_proj and v_proj train in full precision too
+  save_latent: none              # int8: also keep a latent that reproduces the codes (+0.5 GB per layer)
+
+e2eqp:
+  data: /tmp/rows/*.jsonl
+  max_len: 8192
+  micro_tokens: 4096             # per rank and step: fits 24 GB with every layer's codes on the GPU
+  chunk_tokens: 262144           # per rank: the teacher runs layer-major over one chunk at a time
+  tokens: 8000000                # for the whole machine (EfficientQAT tuned scales on about 8M)
+  lr: 1.0e-5                     # scales
+  lr_norms: 1.0e-5
+  clip: 1.0
+  codes_on_gpu: true             # all packed codes stay on the GPU (about 6.3 GB)
+  save_every_minutes: 20
+  holdout_every: 200             # every 200th row is held out for evaluation
+  eval_rows: 64                  # each costs a teacher and a student pass at max_len
+  log_every: 10

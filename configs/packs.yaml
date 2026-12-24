@@ -1,0 +1,868 @@
+# Prompt-pack source registry for scripts/build_packs.py.
+#
+#   python scripts/build_packs.py --registry configs/packs.yaml --out packs
+#   python scripts/build_packs.py --registry configs/packs.yaml --out packs \
+#       --only wildchat,aya --scale 0.01
+#
+# Entry fields: name, hf (dataset path), config, split, data_files, adapter,
+# kind, job, quota (max jobs), licence, url, enabled, filters
+# {min_chars, max_chars, langs, lang_cap}, options {...}.  Schemas were checked
+# against the datasets-server first-rows API before each adapter was written;
+# tests/fixtures/packs/*.jsonl hold synthetic rows with the same shape.
+# `kind` is the default kind; adapters may override per row (for example the
+# WildChat code classifier).  Scaled smoke runs shrink every quota and lang_cap.
+
+sources:
+  # ---- chat and multilingual
+  - name: wildchat
+    hf: allenai/WildChat-4.8M
+    config: default
+    split: train
+    adapter: wildchat
+    quota: 120000
+    licence: ODC-By-1.0
+    options: {chain_quota: 15000}      # chains counted within the source quota
+    filters: {lang_cap: 40000}
+
+  - name: aya
+    hf: CohereLabs/aya_dataset
+    config: default
+    split: train
+    adapter: aya
+    quota: 60000
+    licence: Apache-2.0
+    filters: {lang_cap: 2500}
+
+  - name: oasst2
+    hf: OpenAssistant/oasst2
+    config: default
+    split: train
+    adapter: oasst2
+    quota: 13000
+    licence: Apache-2.0
+
+  - name: arena
+    hf: lmarena-ai/arena-human-preference-140k
+    config: default
+    split: train
+    adapter: arena
+    quota: 45000
+    licence: CC-BY-4.0
+
+  # FineWeb-2: one entry per language config (ISO-639-3 codes); quotas sum
+  # to the 30k multilingual document budget of the specification.
+  - name: fineweb2_ces
+    hf: HuggingFaceFW/fineweb-2
+    config: ces_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_deu
+    hf: HuggingFaceFW/fineweb-2
+    config: deu_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_fra
+    hf: HuggingFaceFW/fineweb-2
+    config: fra_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_spa
+    hf: HuggingFaceFW/fineweb-2
+    config: spa_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_por
+    hf: HuggingFaceFW/fineweb-2
+    config: por_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ita
+    hf: HuggingFaceFW/fineweb-2
+    config: ita_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_rus
+    hf: HuggingFaceFW/fineweb-2
+    config: rus_Cyrl
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ukr
+    hf: HuggingFaceFW/fineweb-2
+    config: ukr_Cyrl
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_pol
+    hf: HuggingFaceFW/fineweb-2
+    config: pol_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_nld
+    hf: HuggingFaceFW/fineweb-2
+    config: nld_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_swe
+    hf: HuggingFaceFW/fineweb-2
+    config: swe_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_fin
+    hf: HuggingFaceFW/fineweb-2
+    config: fin_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_tur
+    hf: HuggingFaceFW/fineweb-2
+    config: tur_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_vie
+    hf: HuggingFaceFW/fineweb-2
+    config: vie_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ind
+    hf: HuggingFaceFW/fineweb-2
+    config: ind_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_jpn
+    hf: HuggingFaceFW/fineweb-2
+    config: jpn_Jpan
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_kor
+    hf: HuggingFaceFW/fineweb-2
+    config: kor_Hang
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_cmn
+    hf: HuggingFaceFW/fineweb-2
+    config: cmn_Hani
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_arb
+    hf: HuggingFaceFW/fineweb-2
+    config: arb_Arab
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_hin
+    hf: HuggingFaceFW/fineweb-2
+    config: hin_Deva
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ben
+    hf: HuggingFaceFW/fineweb-2
+    config: ben_Beng
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_hun
+    hf: HuggingFaceFW/fineweb-2
+    config: hun_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ell
+    hf: HuggingFaceFW/fineweb-2
+    config: ell_Grek
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_heb
+    hf: HuggingFaceFW/fineweb-2
+    config: heb_Hebr
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_tha
+    hf: HuggingFaceFW/fineweb-2
+    config: tha_Thai
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_dan
+    hf: HuggingFaceFW/fineweb-2
+    config: dan_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_nob
+    hf: HuggingFaceFW/fineweb-2
+    config: nob_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ron
+    hf: HuggingFaceFW/fineweb-2
+    config: ron_Cyrl
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_kaz
+    hf: HuggingFaceFW/fineweb-2
+    config: kaz_Cyrl
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_uzn
+    hf: HuggingFaceFW/fineweb-2
+    config: uzn_Cyrl
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_kat
+    hf: HuggingFaceFW/fineweb-2
+    config: kat_Geor
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_hye
+    hf: HuggingFaceFW/fineweb-2
+    config: hye_Armn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_slk
+    hf: HuggingFaceFW/fineweb-2
+    config: slk_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_slv
+    hf: HuggingFaceFW/fineweb-2
+    config: slv_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_lit
+    hf: HuggingFaceFW/fineweb-2
+    config: lit_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_lvs
+    hf: HuggingFaceFW/fineweb-2
+    config: lvs_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_ekk
+    hf: HuggingFaceFW/fineweb-2
+    config: ekk_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_bod
+    hf: HuggingFaceFW/fineweb-2
+    config: bod_Tibt
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_mya
+    hf: HuggingFaceFW/fineweb-2
+    config: mya_Mymr
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_yue
+    hf: HuggingFaceFW/fineweb-2
+    config: yue_Hani
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+
+  # ---- code
+  - name: magicoder
+    hf: ise-uiuc/Magicoder-OSS-Instruct-75K
+    config: default
+    split: train
+    adapter: magicoder
+    quota: 30000
+    licence: MIT
+
+  - name: codefeedback
+    hf: m-a-p/CodeFeedback-Filtered-Instruction
+    config: default
+    split: train
+    adapter: codefeedback
+    quota: 30000
+    licence: Apache-2.0
+
+  - name: code_contests
+    hf: deepmind/code_contests
+    config: default
+    split: train
+    adapter: code_contests
+    quota: 18000
+    licence: CC-BY-4.0
+    options: {languages: [Python, C++, Java, Rust, Go]}
+
+  - name: codeforces
+    hf: open-r1/codeforces
+    config: default
+    split: train
+    adapter: codeforces
+    quota: 9000
+    licence: CC-BY-4.0
+
+  - name: taco
+    hf: BAAI/TACO
+    format: parquet                # the repo's loading script is not runnable; read its parquet files
+    data_files: ["ALL/train-*.parquet"]
+    adapter: taco
+    quota: 15000
+    licence: Apache-2.0
+
+  - name: rstar
+    hf: microsoft/rStar-Coder
+    config: synthetic_rl
+    split: train
+    adapter: rstar
+    quota: 25000
+    licence: CC-BY-4.0
+
+  - name: text_to_sql
+    hf: gretelai/synthetic_text_to_sql
+    config: default
+    split: train
+    adapter: text_to_sql
+    quota: 18000
+    licence: Apache-2.0
+    options: {dialects: [PostgreSQL, SQLite, MySQL]}
+
+  - name: commitpackft
+    hf: bigcode/commitpackft
+    format: json                   # per-language jsonl files (the loading script is not runnable)
+    adapter: commitpackft
+    quota: 40000
+    licence: MIT
+    data_files: ["data/python/data.jsonl", "data/javascript/data.jsonl",
+                 "data/typescript/data.jsonl", "data/go/data.jsonl",
+                 "data/rust/data.jsonl", "data/java/data.jsonl", "data/c/data.jsonl",
+                 "data/c++/data.jsonl", "data/ruby/data.jsonl", "data/php/data.jsonl"]
+
+  # ---- math, science, reasoning
+  - name: numina
+    hf: project-numina/NuminaMath-1.5
+    config: default
+    split: train
+    adapter: numina
+    quota: 45000
+    licence: Apache-2.0
+
+  - name: gsm8k
+    hf: openai/gsm8k
+    config: main
+    split: train
+    adapter: gsm8k
+    quota: 7500
+    licence: MIT
+
+  - name: deepmath
+    hf: zwhe99/DeepMath-103K
+    config: default
+    split: train
+    adapter: deepmath
+    quota: 15000
+    licence: MIT
+
+  - name: webinstruct
+    hf: TIGER-Lab/WebInstruct-verified
+    config: default
+    split: train
+    adapter: webinstruct
+    quota: 30000
+    licence: Apache-2.0
+
+  - name: openscience
+    hf: nvidia/OpenScience
+    config: OS-Q3-235B-4
+    split: train
+    adapter: openscience
+    quota: 12000
+    licence: CC-BY-4.0
+    options: {strip_share: 0.66}
+
+  - name: medmcqa
+    hf: openlifescienceai/medmcqa
+    config: default
+    split: train
+    adapter: medmcqa
+    quota: 6000
+    licence: Apache-2.0
+
+  - name: synlogic
+    hf: MiniMaxAI/SynLogic
+    config: easy
+    split: train
+    dedupe: exact                  # every prompt opens with the same template
+    adapter: synlogic
+    quota: 12000                 # easy + hard built as two registry entries
+    licence: MIT
+
+  - name: synlogic_hard
+    hf: MiniMaxAI/SynLogic
+    config: hard
+    split: train
+    dedupe: exact                  # every prompt opens with the same template
+    adapter: synlogic
+    quota: 12000
+    licence: MIT
+
+  - name: exams
+    hf: mhardalov/exams
+    config: multilingual_with_para
+    split: train
+    adapter: exams
+    quota: 10000
+    licence: CC-BY-SA-4.0         # share-alike: release scripts must be able to drop it
+
+  # ---- instruction following and safety
+  - name: rlvr_ifeval
+    hf: allenai/RLVR-IFeval
+    config: default
+    split: train
+    adapter: rlvr_ifeval
+    quota: 15000
+    dedupe: exact                  # one base prompt comes with several different constraints appended
+    licence: ODC-By-1.0
+
+  - name: aya_redteaming
+    hf: CohereLabs/aya_redteaming
+    # viewer disabled upstream; the per-language files disagree on column types, so read them as lines
+    format: raw_jsonl
+    adapter: aya_redteaming
+    quota: 100000
+    licence: Apache-2.0
+    data_files: ["aya_eng.jsonl", "aya_arb.jsonl", "aya_fra.jsonl", "aya_hin.jsonl",
+                 "aya_rus.jsonl", "aya_spa.jsonl", "aya_srp.jsonl", "aya_tgl.jsonl"]
+
+  - name: or_bench
+    hf: bench-llm/or-bench
+    config: or-bench-80k
+    split: train
+    adapter: or_bench
+    quota: 10000
+    licence: CC-BY-4.0
+
+  # ---- tool use
+  - name: toucan
+    hf: Agent-Ark/Toucan-1.5M
+    config: SFT
+    split: train
+    adapter: toucan
+    quota: 50000
+    licence: Apache-2.0
+
+  - name: nemotron_agentic
+    hf: nvidia/Nemotron-SFT-Agentic-v4
+    config: default
+    split: tool_calling
+    adapter: nemotron_agentic
+    quota: 35000
+    licence: OpenMDW-1.1
+
+  - name: nemotron_knowledge
+    hf: nvidia/Nemotron-SFT-Agentic-v4
+    config: default
+    split: knowledge_agent
+    adapter: nemotron_agentic
+    quota: 10000
+    licence: OpenMDW-1.1
+
+  - name: when2call
+    hf: nvidia/When2Call
+    config: train_sft
+    split: train
+    adapter: when2call
+    quota: 12000
+    licence: CC-BY-4.0
+
+  # ---- agent harnesses
+  - name: swe_smith_tool
+    hf: SWE-bench/SWE-smith-trajectories
+    config: default
+    split: tool
+    adapter: swe_smith
+    quota: 21000
+    licence: MIT
+
+  - name: swe_smith_xml
+    hf: SWE-bench/SWE-smith-trajectories
+    config: default
+    split: xml
+    adapter: swe_smith
+    quota: 7000
+    licence: MIT
+
+  - name: swe_smith_ticks
+    hf: SWE-bench/SWE-smith-trajectories
+    config: default
+    split: ticks
+    adapter: swe_smith
+    quota: 7000
+    licence: MIT
+
+  - name: muse_swe_gym
+    hf: Satgoy152/Muse-Glimmer-SWE-Gym-2k
+    config: train
+    split: train
+    adapter: muse_swe_gym
+    quota: 12000
+    licence: Apache-2.0
+
+  - name: terminal_pivot
+    hf: nvidia/Nemotron-RL-Agentic-Terminal-Pivot-v1
+    config: default
+    split: train
+    adapter: terminal_pivot
+    quota: 20000
+    licence: CC-BY-4.0
+
+  - name: hermes_traces_kimi
+    hf: lambda/hermes-agent-reasoning-traces
+    config: kimi
+    split: train
+    adapter: hermes_traces
+    quota: 10000
+    licence: Apache-2.0
+
+  - name: hermes_traces_glm
+    hf: lambda/hermes-agent-reasoning-traces
+    config: glm-5.1
+    split: train
+    adapter: hermes_traces
+    quota: 10000
+    licence: Apache-2.0
+
+  - name: agent_trove
+    hf: open-thoughts/AgentTrove
+    config: default
+    split: train
+    adapter: agent_trove
+    quota: 20000
+    licence: Apache-2.0
+
+  - name: mini_coder
+    hf: ricdomolm/mini-coder-trajs-400k
+    config: default
+    split: train
+    adapter: mini_coder
+    quota: 10000
+    licence: MIT
+
+  - name: jupyter_agent
+    hf: jupyter-agent/jupyter-agent-dataset
+    config: default
+    split: non_thinking
+    adapter: jupyter_agent
+    quota: 10000
+    licence: Apache-2.0
+
+  # the two existing agent prompt sources of the generator stay available
+  - name: swe_rebench
+    hf: nebius/SWE-rebench-openhands-trajectories
+    config: default
+    split: train
+    adapter: swe_smith
+    quota: 20000
+    licence: CC-BY-4.0
+
+  - name: hermes_function_calling
+    hf: NousResearch/hermes-function-calling-v1
+    config: func_calling
+    split: train
+    adapter: hermes_traces
+    quota: 12000
+    licence: Apache-2.0
+
+  # ---- long context
+  - name: longcite
+    hf: zai-org/LongCite-45k
+    config: default
+    split: train
+    dedupe: exact                  # every prompt opens with the same template
+    adapter: longcite
+    quota: 20000
+    licence: Apache-2.0
+
+  - name: longwriter
+    hf: zai-org/LongWriter-6k
+    config: default
+    split: train
+    adapter: longwriter
+    quota: 6000
+    licence: Apache-2.0
+
+  - name: long_transduction
+    hf: nvidia/Nemotron-SFT-Long-Context-Transduction-v1
+    config: default
+    split: train
+    adapter: long_transduction
+    quota: 10000                  # every row (the dataset has 10,000)
+    licence: OpenMDW-1.1
+
+  - name: gutenberg
+    hf: common-pile/project_gutenberg_filtered
+    format: raw_jsonl              # whole books per line: too large for the Arrow JSON reader
+    data_files: ["*.json.gz"]
+    adapter: gutenberg
+    quota: 8000
+    licence: Public-Domain         # books published before 1929
+
+  - name: finepdfs
+    hf: HuggingFaceFW/finepdfs-edu
+    config: deu_Latn
+    split: train
+    adapter: finepdfs
+    quota: 12000
+    licence: ODC-By-1.0
+    filters: {lang_cap: 1200}
+
+  # ---- images: needs the vision projector on the generating machines (MMPROJ_FILE).
+  # Every CoSyn row is usable, so a short scan suffices; images are written for kept jobs only.
+  - name: cosyn_chart
+    hf: allenai/CoSyn-400K
+    config: chart
+    split: train
+    adapter: cosyn
+    scan: 30000
+    quota: 6000
+    licence: ODC-By-1.0
+
+  - name: cosyn_document
+    hf: allenai/CoSyn-400K
+    config: document
+    split: train
+    adapter: cosyn
+    scan: 30000
+    quota: 5000
+    licence: ODC-By-1.0
+
+  - name: cosyn_math
+    hf: allenai/CoSyn-400K
+    config: math
+    split: train
+    adapter: cosyn
+    scan: 30000
+    quota: 6000
+    licence: ODC-By-1.0
+
+  - name: cosyn_table
+    hf: allenai/CoSyn-400K
+    config: table
+    split: train
+    adapter: cosyn
+    scan: 30000
+    quota: 4000
+    licence: ODC-By-1.0
+
+  # ---- self-made prompts and personas
+  - name: self
+    adapter: self
+    quota: 40000
+    licence: CC0-1.0               # generated by the teacher itself
+
+  - name: personas_usa
+    hf: nvidia/Nemotron-Personas-USA
+    config: default
+    split: train
+    adapter: persona
+    quota: 8000
+    licence: CC-BY-4.0
+    options: {lang: en}
+
+  - name: personas_japan
+    hf: nvidia/Nemotron-Personas-Japan
+    config: default
+    split: train
+    adapter: persona
+    quota: 6400
+    licence: CC-BY-4.0
+    options: {lang: ja}
+
+  - name: personas_india
+    hf: nvidia/Nemotron-Personas-India
+    config: default
+    split: hi_Deva_IN
+    adapter: persona
+    quota: 6400
+    licence: CC-BY-4.0
+    options: {lang: hi}
+
+  - name: personas_korea
+    hf: nvidia/Nemotron-Personas-Korea
+    config: default
+    split: train
+    adapter: persona
+    quota: 6400
+    licence: CC-BY-4.0
+    options: {lang: ko}
+
+  - name: personas_brazil
+    hf: nvidia/Nemotron-Personas-Brazil
+    config: default
+    split: train
+    adapter: persona
+    quota: 6400
+    licence: CC-BY-4.0
+    options: {lang: pt}
+
+  - name: personas_france
+    hf: nvidia/Nemotron-Personas-France
+    config: default
+    split: train
+    adapter: persona
+    quota: 6400
+    licence: CC-BY-4.0
+    options: {lang: fr}
+
+  - name: personas_germany
+    hf: nvidia/Nemotron-Personas-Germany
+    config: default
+    split: train
+    adapter: persona
+    quota: 6400
+    licence: CC-BY-4.0
+    options: {lang: de}

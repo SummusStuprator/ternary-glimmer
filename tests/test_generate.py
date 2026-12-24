@@ -45,7 +45,7 @@ def fake_backend(monkeypatch):
                         lambda model: {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "stop_token_ids": [6, 7]})
 
 
-def test_generation_resume_and_context_limit(fake_backend, monkeypatch, tmp_path):
+def test_generation_resume_and_context_limit(fake_backend, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(generate, "prompts", lambda *args: iter([(11, None), (9, None), (3, None)]))
     cli = ["generate", "--model", "tiny", "--out-dir", str(tmp_path), "--free-ratio", "0",
            "--max-model-len", "10", "--batch", "1", "--tokens"]
@@ -59,8 +59,8 @@ def test_generation_resume_and_context_limit(fake_backend, monkeypatch, tmp_path
     assert [row["input_ids"][-2:] for row in rows] == [[50, 7], [50, 7]]
     assert [len(row["input_ids"]) for row in rows] == [11, 5]
     monkeypatch.setattr(sys, "argv", [*cli, "5"])
-    with pytest.raises(SystemExit, match="prompts exhausted"):
-        generate.main()
+    generate.main()  # prompts exhausted: the shard finishes cleanly with exit 0
+    assert "prompts exhausted" in capsys.readouterr().out
 
 
 def test_sampling_effort_and_tools_reach_the_template(fake_backend, monkeypatch, tmp_path):

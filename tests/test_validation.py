@@ -308,3 +308,47 @@ def test_exclude_validation_and_legacy_quant_resume(tmp_path):
     assert norm({"mode": "lsq", "exclude": ["global.self_attn.k_proj"]}) == {
         "mode": "lsq", "exclude": ["global.self_attn.k_proj"], "train_excluded": False}
     assert norm({"exclude": ["x"]}) != norm({"exclude": ["x"], "train_excluded": True})
+
+
+def test_prefetch_preserves_order_and_reraises_producer_errors():
+    assert list(train._prefetch(iter([1, 2, 3]), 2)) == [1, 2, 3]
+    assert list(train._prefetch(range(5), 1)) == list(range(5))
+
+    def bad():
+        yield 1
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        list(train._prefetch(bad(), 2))
+
+
+def test_hidden_weight_anneals_linearly_to_zero():
+    assert train.hidden_weight_at(0, 100, 2.0, 0.6) == 2.0
+    assert train.hidden_weight_at(30, 100, 2.0, 0.6) == 1.0
+    assert train.hidden_weight_at(60, 100, 2.0, 0.6) == 0.0
+    assert train.hidden_weight_at(90, 100, 2.0, 0.6) == 0.0
+    assert train.hidden_weight_at(50, 100, 0.0, 0.6) == 0.0
+    with pytest.raises(ValueError, match="hidden_anneal_frac"):
+        train.main(["--config", str(CONFIGS / "smoke.yaml"), "--override", "model.teacher=unused",
+                    "--override", "loss.hidden_weight=1.0", "--override", "loss.hidden_layers=[0]",
+                    "--override", "loss.hidden_anneal_frac=0"])
+
+
+def test_base_config_has_t1_keys():
+    cfg = load_config(CONFIGS / "base.yaml")
+    assert cfg["quant"]["group_size"] == 256
+    assert cfg["quant"]["ste_window"] == 1.5
+    assert cfg["quant"]["exclude"] == ["k_proj", "v_proj"]
+    assert cfg["train"]["attention"] == "auto"
+
+
+def test_modal_forwarded_keys():
+    pytest.importorskip("modal")
+    import modal_app
+
+    cfg = load_config(CONFIGS / "base.yaml")
+    keys = modal_app._forwarded_keys(cfg)
+    assert "quant.group_size=256" in keys
+    assert "quant.ste_window=1.5" in keys
+    assert "train.attention=auto" in keys
+    assert modal_app._forwarded_keys({}) == []

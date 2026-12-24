@@ -4,10 +4,10 @@ This is an experiment in training a **ternary (1.58-bit)** text decoder for [Mus
 
 ## How it works
 
-1. **Student = copy of the teacher:** Each linear layer in the text decoder is replaced by a `TernaryLinear`. The weights for the full-precision latent are stored, but only {-s, 0, +s} (for some scale s) are used in the forward pass, with one such scale per row of the output. The scales are either fixed according to the BitNet b1.58 rule (`absmean`), or learned per row (`lsq`, as in ParetoQ), starting from a least-squares fit to the original weights. Gradients are passed back through the straight-through estimator. `quant.exclude` keeps chosen linears in full precision; a pattern can name a layer index or a layer kind, e.g. `global.self_attn.k_proj` for the keys of the 13 global layers.
+1. **Student = copy of the teacher:** Each linear layer in the text decoder is replaced by a `TernaryLinear`. The weights for the full-precision latent are stored, but only {-s, 0, +s} (for some scale s) are used in the forward pass, with one scale for every 256 consecutive inputs of an output row. That is the block size of llama.cpp's ternary formats, so the extra scales cost nothing at export (`quant.group_size: null` gives one scale per row). The scales are either fixed according to the BitNet b1.58 rule (`absmean`), or learned (`lsq`, as in ParetoQ), starting from a least-squares fit to the original weights. Gradients are passed back through the straight-through estimator, with ParetoQ's wider window (`quant.ste_window`) on the learned-scale path. The ternary matmul recomputes its weights in the backward pass instead of keeping a quantized copy per layer. `quant.exclude` keeps chosen linears in full precision; a pattern can name a layer index or a layer kind, e.g. `global.self_attn.k_proj` for the keys of the 13 global layers.
 2. **Distillation from the unquantized model:** The loss we use is KL(teacher || student) over the full 202K tokens in the distribution, calculated in chunks as we go along. The LM head itself runs chunk by chunk inside the loss, so full logits are never built: at 202K vocabulary they would take 3.3 GB for teacher and student at 4K tokens and 26 GB at 32K. We also optionally add next-token CE loss, a BitDistill-style hidden-state loss, and an attention loss on the 13 global layers (cosine distance of their normalised queries, keys and gated outputs to the teacher's), since those layers carry all context beyond the 2K window.
 3. The biggest portion of documents sampled for training come from **teacher-generated training data** (see the Data section).
-4. **Direct export to llama.cpp:** Each row is s × {-1, 0, 1}, so llama.cpp's TQ1_0, TQ2_0 and Q2_0 formats store the trained weights exactly, with one ternary code per weight and an fp16 block scale that holds the bf16 row scale without rounding. `scripts/to_gguf.py` checks this: every decoder matrix must be present, have the requested type and decode to exactly the BF16 conversion. Linears kept in full precision are stored as Q8_0. The embedding and output tables are quantized with loss, and `scripts/kld_gate.py` measures their effect against a reference GGUF.
+4. **Direct export to llama.cpp:** Each block of 256 weights is s × {-1, 0, 1}, so llama.cpp's TQ1_0, TQ2_0 and Q2_0 formats store the trained weights exactly, with one ternary code per weight and an fp16 block scale that holds the bf16 group scale without rounding. `scripts/to_gguf.py` checks this: every decoder matrix must be present, have the requested type and decode to exactly the BF16 conversion. Linears kept in full precision are stored as Q8_0. The embedding and output tables are quantized with loss, and `scripts/kld_gate.py` measures their effect against a reference GGUF.
 
 The embeddings, as well as the LM head and the vision tower, remain at their initial precision.
 
@@ -90,6 +90,23 @@ python scripts/kld_gate.py --llama-perplexity path/to/llama-perplexity --text ev
 
 To generate the data on machines without vLLM, for example several with two RTX 3090s each, there's a container that runs the teacher as a Q8_0 GGUF in llama.cpp. It writes the same rows. See [apptainer/README.md](apptainer/README.md).
 
+## Training on machines with two 24 GB GPUs
+
+The Modal trainer needs the whole model sharded across eight 80 GB GPUs. When the hardware is a set of separate machines with two 24 GB cards and about 125 GB of RAM each, with no fast link between them, `tg.blockap` and `tg.e2eqp` train the same student on one such machine in two stages. Neither stage ever holds more than one teacher layer in GPU memory: `tg/stream.py` reads the teacher's safetensors one layer at a time and runs each layer of the real model code through `torch.func.functional_call`, and a test checks that the streamed teacher reproduces the model's own logits.
+
+**Stage A, block-wise reconstruction (Block-AP).** Each decoder layer is converted to ternary on its own and trained to reproduce the teacher's output for that layer, on about 3M tokens of the generated rows. The hidden states of the teacher and of the already-converted student layers below are kept in pinned host memory, so each layer trains on the input the student will actually give it, against the teacher's own output (the asymmetric target of GPTAQ-style calibration). The loss is the squared error relative to the size of the teacher's residual update, plus a small cosine term. Every finished layer is saved atomically with the hashes of its config and calibration data, so a stopped job resumes at the next layer, and a test checks that a resumed run is bit-identical to an uninterrupted one. Measured at full layer width on two 24 GB A10G cards, stage A used 15 GB per card and trained at about 13,000 tokens per second, which makes about ten minutes per layer at the default 3M tokens and two epochs, and a night for all 52 layers.
+
+**Stage B, end-to-end tuning of scales and norms (E2E-QP).** The ternary codes are now frozen and packed into 2 bits (about 6.3 GB for the whole model, kept on the GPU). What trains is every group scale and every norm, against KL(teacher || student) over the full vocabulary, which corrects the errors that the layer-wise stage accumulates across depth. The teacher runs layer-major over a chunk of rows at a time and keeps only its final hidden states, so each teacher layer is read once per chunk rather than once per step; the student runs with activation checkpointing and dequantizes each layer inside the checkpoint. Its state is saved every 20 minutes and on SIGTERM. With the codes and activations of all 52 layers accounted for, it peaked at 18 GB per card on the same A10Gs; at an estimated 150 to 250 tokens per second, the default 8M tokens take about half a day.
+
+```bash
+torchrun --standalone --nproc_per_node 2 -m tg.blockap --config configs/cluster.yaml
+torchrun --standalone --nproc_per_node 2 -m tg.e2eqp --config configs/cluster.yaml
+python -m tg.e2eqp --config configs/cluster.yaml --eval-only      # held-out KL and top-1 per kind
+python scripts/cluster_export.py --teacher /path/to/teacher --state STATE/e2e --out exports/cluster
+```
+
+`scripts/cluster_job.sh` wraps each stage for a batch job (`STAGE=blockap|e2eqp|eval|export`), downloads the teacher once and keeps the state in the job's checkpoint folder, and `apptainer/train.def` builds the container for it. `scripts/cluster_export.py` writes the same `final/` tensors as the Modal trainer and merges them into a Hugging Face checkpoint, which `scripts/to_gguf.py` converts as usual. Both stages train on the text rows; rows with images need the vision tower and are left to `tg.train`. Stage B is a short correction, not a replacement for full distillation: where more GPU memory is available, the student it produces is a good starting point for `tg.train`.
+
 In phases 2 and 3 we also want to read the data of the agents. So generate it beforehand:
 
 ```bash
@@ -110,9 +127,13 @@ tg/losses.py     chunked KL / CE / hidden-state losses and agreement metrics
 tg/train.py      training loop: budget guard, eval gates, resumable checkpoints
 tg/export.py     merge trained tensors into a standard HF checkpoint
 tg/evaluate.py   student vs teacher on held-out text
-scripts/         teacher sampling, GGUF conversion and check, llama.cpp KL gate, eval text
-apptainer/       container for generating with llama-server on 24 GB cards
-configs/         base settings and one file per phase
+tg/stream.py     one teacher layer at a time from safetensors, packed ternary codes
+tg/blockap.py    stage A of the two-GPU pipeline: layer-wise reconstruction
+tg/e2eqp.py      stage B of the two-GPU pipeline: end-to-end tuning of scales and norms
+scripts/         teacher sampling, prompt packs, GGUF conversion and check, llama.cpp KL gate,
+                 eval text, two-GPU job script and export
+apptainer/       containers for generating with llama-server and training on 24 GB cards
+configs/         base settings, one file per phase, the pack registry and the two-GPU pipeline
 modal_app.py     cloud launcher
 ```
 
@@ -147,6 +168,8 @@ the twelve SWE-bench repositories are left out, and so is any task whose
 problem statement (the first user message) shares a 13-word sequence with
 a SWE-bench test problem. Later turns are not checked. All steps of all
 runs of one task share an id and stay on one side of the held-out split.
+
+On machines with two 24 GB cards the generator works through prompt packs instead ([apptainer/README.md](apptainer/README.md#prompt-packs)). `configs/packs.yaml` lists about a hundred openly licensed datasets, which `scripts/build_packs.py` turns into up to 1.1M jobs: real user chats in many languages, documents in about 40 languages, code and competitive programming, math, science, instruction following, safety and over-refusal prompts, tool calls, agent runs from SWE-agent, OpenHands, mini-SWE-agent, Terminus and others, long documents for citation and transduction tasks, and charts, tables, scanned documents and math figures that the teacher answers through its own vision tower. Some jobs give the teacher only a domain and a language and let it write the question itself, others give it a persona or a document to write a task about. In all of them the teacher writes every answer, reasoning included. Answers recorded by other models are never targets: a short reference answer (a number, a choice, a constraint) is kept only for filtering, and the earlier steps of a recorded agent run are context, on which the student learns the teacher's predictions rather than the recorded text. Every job is checked against GSM8K, MATH-500, HumanEval, MBPP, IFEval, AIME 2024 and the SWE-bench test issues for shared 13-word sequences (agent runs on their task statement). A sequence found in three or more eval items, such as a traceback line or an install command, identifies none of them and is not counted. Runs on the twelve SWE-bench repositories are dropped. The manifest written with the packs records every source's licence, revision and counts.
 
 Some public Muse samples, e.g. [DaoCloud's OPB-100K](https://huggingface.co/datasets/DaoCloud/Muse-Glimmer-OPB-100K), are taken from Muse Glimmer 1.0. Since the chat template, system prompt and reasoning controls of 1.0 differ from 1.5, they are not included.
 

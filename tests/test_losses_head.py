@@ -35,6 +35,30 @@ def _muse(seed=5, **text):
 SOFT = {"final_logit_softcapping": 2.0, "output_multiplier": 3.0}
 
 
+def test_kd_kl_and_ce_do_not_sync_in_the_hot_path(monkeypatch):
+    """The token denominators stay on device: no .item() host sync per loss."""
+    torch.manual_seed(7)
+    s = torch.randn(4, 6, 32, requires_grad=True)
+    t = torch.randn(4, 6, 32)
+    ids = torch.randint(0, 32, (4, 6))
+    pos = torch.arange(6).repeat(4, 1)
+    mask = torch.ones(4, 6, dtype=torch.bool)
+    ref_kl = losses.kd_kl(s.detach(), t, 1.3, chunk=7, mask=mask)
+    ref_ce = losses.next_token_ce(s.detach(), ids, chunk=7, pos=pos, mask=mask)
+
+    def no_item(self):
+        raise AssertionError("host sync (.item()) in the loss hot path")
+
+    monkeypatch.setattr(torch.Tensor, "item", no_item)
+    kl = losses.kd_kl(s, t, 1.3, chunk=7, mask=mask)
+    kl.backward()
+    ce = losses.next_token_ce(s, ids, chunk=7, pos=pos, mask=mask)
+    ce.backward()
+    monkeypatch.undo()
+    torch.testing.assert_close(kl.detach(), ref_kl)
+    torch.testing.assert_close(ce.detach(), ref_ce)
+
+
 def test_chunked_head_matches_model_logits_and_gradients():
     student, teacher = _muse(1, **SOFT), _muse(2, **SOFT)
     ids = torch.randint(3, 256, (2, 24))

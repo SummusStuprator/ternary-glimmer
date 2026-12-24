@@ -32,7 +32,7 @@ env = {"HF_HOME": HF, "HF_HUB_ENABLE_HF_TRANSFER": "1", "TOKENIZERS_PARALLELISM"
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git", "build-essential", "cmake")
-    .pip_install("torch>=2.6", "torchvision>=0.21", "transformers>=5.15", "datasets>=3.0",
+    .pip_install("torch==2.16.0", "torchvision>=0.21", "transformers==5.27.1", "datasets>=3.0",
                  "safetensors", "pyyaml", "hf_transfer", "requests", "protobuf",
                  "sentencepiece", "accelerate", "numpy")
     .env(env)
@@ -43,7 +43,7 @@ image = (
 
 gen_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("vllm>=0.35", "datasets>=3.0", "hf_transfer", "pyyaml")
+    .pip_install("vllm==0.35.0", "datasets>=3.0", "hf_transfer", "pyyaml")
     .env(env)
     .add_local_dir("scripts", "/root/scripts")
 )
@@ -87,6 +87,18 @@ def _split_overrides(spec: str) -> list[str]:
 def _cfg(path: str) -> dict:
     from tg.utils import load_config
     return load_config(path)
+
+
+def _forwarded_keys(cfg: dict) -> list[str]:
+    """Quantizer/attention overrides forwarded from the config file to the
+    remote train run, ahead of user overrides so those still win."""
+    out = []
+    for key in ("quant.group_size", "quant.ste_window", "quant.fused", "train.attention"):
+        section, _, name = key.partition(".")
+        value = (cfg.get(section) or {}).get(name)
+        if value is not None:
+            out.append(f"{key}={value}")
+    return out
 
 
 @app.function(volumes=vols, secrets=secrets, timeout=6 * 3600, cpu=8, memory=32768)
@@ -186,7 +198,7 @@ def main(stage: str = "train", config: str = "configs/pilot.yaml", run: str = ""
         hw = cfg.get("hardware", {})
         n = int(hw.get("gpus", 8))
         fn = train.with_options(gpu=f"{hw.get('gpu', 'H100')}:{n}")
-        overrides = _split_overrides(override)
+        overrides = _forwarded_keys(cfg) + _split_overrides(override)
         fn.remote(config.replace("\\", "/"), overrides, n)
     elif stage == "export":
         export.remote(cfg["model"].get("student") or teacher, run or cfg.get("run_name"))

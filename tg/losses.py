@@ -114,9 +114,10 @@ def kd_kl(student_logits, teacher_logits, temperature: float = 1.0, chunk: int =
     s = student_logits.reshape(-1, student_logits.shape[-1])
     t = teacher_logits.reshape(-1, teacher_logits.shape[-1]).detach()
     w = None if mask is None else mask.reshape(-1).bool()
-    denom = float(w.sum().item()) if w is not None else float(s.shape[0])
-    if denom <= 0:
-        return s.new_zeros((), dtype=torch.float32)
+    # Keep the denominator on device: this runs per micro-batch in the training
+    # loop, where a host sync would stall the pipeline. A zero count gives a
+    # zero loss either way (every weight is 0), so clamp instead of syncing.
+    denom = w.sum().clamp_min(1) if w is not None else float(max(s.shape[0], 1))
     if s.requires_grad and s_head is not None:
         def part(xc, i):
             n = xc.shape[0]
@@ -140,9 +141,8 @@ def next_token_ce(logits, input_ids, chunk: int = 512, *,
     y = input_ids[:, 1:].reshape(-1)
     valid = _next_mask(input_ids, pos, mask)
     w = None if valid is None else valid.reshape(-1)
-    denom = float(w.sum().item()) if w is not None else float(s.shape[0])
-    if denom <= 0:
-        return s.new_zeros((), dtype=torch.float32)
+    # Device-side denominator, as in kd_kl: no host sync in the training loop.
+    denom = w.sum().clamp_min(1) if w is not None else float(max(s.shape[0], 1))
     if s.requires_grad and head is not None:
         def part(xc, i):
             n = xc.shape[0]

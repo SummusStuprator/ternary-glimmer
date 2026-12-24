@@ -1,0 +1,2 @@
+{"question": "Evaluate the limit of sqrt(x) * (cbrt(x+1) - cbrt(x-1)).", "final_answer": "0", "difficulty": 4.5, "topic": "Mathematics -> Precalculus -> Limits", "r1_solution_1": "...", "r1_solution_2": "...", "r1_solution_3": "..."}
+{"question": "Prove that there are infinitely many primes.", "final_answer": "proof", "difficulty": 9.0, "topic": "Mathematics -> Number Theory", "r1_solution_1": "...", "r1_solution_2": "...", "r1_solution_3": "..."}

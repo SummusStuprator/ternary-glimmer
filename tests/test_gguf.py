@@ -101,6 +101,16 @@ def test_find_kept_matrices(files):
     assert kept_matrices("checkout", "reference") == ["blk.0.attn_gate.weight"]
 
 
+
+def test_grouped_scales_count_as_ternary(files):
+    # one row of 512 inputs with a different scale in each 256-weight block (quant.group_size 256)
+    files["reference"][0].data = np.array([[0.5, -0.5, 0.0, 0.5] * 64 + [0.25, 0.0, -0.25, 0.25] * 64],
+                                          dtype=np.float32)  # one 512-wide row
+    files["reference"][1].data = np.array([[0.1, 0.0, -0.1, 0.1] * 64 + [0.3, -0.3, 0.0, 0.0] * 64],
+                                          dtype=np.float32)  # one 512-wide row
+    assert kept_matrices("checkout", "reference") == []
+
+
 def test_quantize_command(tmp_path):
     pure = quantize_command("q", "in", "out", "TQ1_0", embed_type="q6_K", output_type="q6_K")
     assert pure == ["q", "--pure", "--token-embedding-type", "q6_K", "--output-tensor-type", "q6_K",
