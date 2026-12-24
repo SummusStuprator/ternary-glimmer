@@ -632,14 +632,17 @@ def parse_mix(spec: str) -> list[tuple[str, float]]:
 # ---------------------------------------------------------------- pack jobs
 
 # Effort distributions per kind (low, medium, high, xhigh) and per-effort
-# output caps. A job's own `effort` and `max_new` fields win.
+# output caps. A job's own `effort` and `max_new` fields win. xhigh is the
+# template's default, so it is what most users of the student get: every kind
+# has a fifth or more of it, and code, math, science, tool and agent jobs, for
+# which the model card recommends high or xhigh, have mostly those two.
 EFFORTS = ("low", "medium", "high", "xhigh")
 DEFAULT_EFFORTS_BY_KIND = {
-    "chat": ".40/.35/.20/.05", "self": ".40/.35/.20/.05", "persona": ".40/.35/.20/.05",
-    "translate": ".40/.35/.20/.05", "code": ".15/.35/.35/.15", "math": ".10/.30/.35/.25",
-    "science": ".10/.30/.35/.25", "tool": ".25/.40/.30/.05", "agent": ".25/.40/.30/.05",
-    "long": ".35/.35/.20/.10", "longwrite": ".50/.50/0/0", "if": ".30/.40/.30/0",
-    "safety": ".30/.40/.30/0", "image": ".30/.40/.25/.05",
+    "chat": ".25/.30/.25/.20", "self": ".25/.30/.25/.20", "persona": ".25/.30/.25/.20",
+    "translate": ".25/.30/.25/.20", "code": ".10/.20/.35/.35", "math": ".05/.20/.35/.40",
+    "science": ".05/.20/.35/.40", "tool": ".10/.25/.35/.30", "agent": ".10/.25/.35/.30",
+    "long": ".25/.30/.25/.20", "longwrite": ".35/.35/.15/.15", "if": ".25/.30/.25/.20",
+    "safety": ".25/.30/.25/.20", "image": ".25/.30/.25/.20",
 }
 DEFAULT_MAX_NEW_BY_EFFORT = {"low": 4096, "medium": 8192, "high": 16384, "xhigh": 24576}
 JOB_TYPES = ("single", "chain", "agentcut", "self", "persona", "doctask", "image")
@@ -661,7 +664,7 @@ def sample_date(job_id: str) -> str:
 
 
 def parse_efforts(spec: str) -> tuple[float, float, float, float]:
-    """A kind's low/medium/high/xhigh weights, e.g. ".40/.35/.20/.05"."""
+    """A kind's low/medium/high/xhigh weights, e.g. ".25/.30/.25/.20"."""
     try:
         weights = tuple(float(x) for x in spec.split("/"))
     except ValueError:
