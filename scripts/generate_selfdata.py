@@ -1746,16 +1746,17 @@ class ShardWriter:
         return True
 
     def add_text(self, meta: dict, prompt: str, answer: str, new: list[int], finish: str) -> bool:
-        """Append one text row (image jobs: the rendered prompt and the answer
-        as text, since the server inserts its own image tokens and never
-        reports ids). Meta keys only matter for counting and resume here."""
+        """Append one text row (image jobs: the rendered prompt as text, since
+        the server inserts its own image tokens and reports no prompt ids, and
+        the answer both as text and as the exact token ids it reports).
+        Meta keys only matter for counting and resume here."""
         if self.lock:
             self.lock.check()
         if not new or not answer:
             self.notes["empty"] += 1
             return False
         row = {k: v for k, v in meta.items() if not str(k).startswith("_")}
-        row["prompt"], row["answer"] = prompt, answer
+        row["prompt"], row["answer"], row["answer_ids"] = prompt, answer, list(new)
         row["new_tokens"], row["finish"] = len(new), finish
         self._write(row)
         self.written += len(new)
@@ -1920,8 +1921,9 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
 
 
 def write_row(writer, row) -> None:
-    """One finished Row: token ids for normal jobs, prompt/answer text for
-    image rows (whose token ids the server never reports)."""
+    """One finished Row: token ids for normal jobs; for image rows, whose
+    prompt ids the server never reports, the prompt as text and the answer as
+    text and token ids."""
     if row is None:
         return
     if row.ids is None:

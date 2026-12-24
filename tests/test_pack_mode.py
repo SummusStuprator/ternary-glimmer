@@ -635,3 +635,16 @@ def test_split_answer_reads_the_teacher_tool_calls():
     assert msg["tool_calls"] == calls and msg["reasoning_content"] == "Need the missing values."
     # an empty message to a tool, with no call in it, is still structure the template cannot produce
     assert generate.split_answer(" to=bash<|message|><|eot|>") is None
+
+
+def test_image_rows_keep_the_exact_answer_tokens(tmp_path):
+    path = tmp_path / "shard"
+    with path.open("w") as out:
+        writer = generate.ShardWriter(out, "shard", 0, 10_000, 0, None, every=30)
+        row = generate.Row(None, {"kind": "image", "job": "image", "_hidden": 1}, [5, 6, 7], "stop")
+        row.prompt, row.answer = "<|start|>user<|message|><__media__>What is it?", "to=user<|message|>A cat."
+        generate.write_row(writer, row)
+    stored = json.loads(path.read_text().splitlines()[0])
+    assert stored["answer_ids"] == [5, 6, 7] and stored["new_tokens"] == 3
+    assert stored["answer"] == "to=user<|message|>A cat." and "_hidden" not in stored
+    assert "input_ids" not in stored  # trainers still skip it as an image row
