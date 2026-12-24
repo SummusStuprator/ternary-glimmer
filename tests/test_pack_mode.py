@@ -3,6 +3,7 @@
 import gzip
 import json
 import random
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -151,7 +152,7 @@ def test_shard_assignment_and_mixture_determinism(tmp_path):
     jobs_b = [job("b", i, kind="chat") for i in range(40)]
     write_packs(tmp_path, {"a": jobs_a, "b": jobs_b})
     args = SimpleNamespace(packs=str(tmp_path), mix="a:2,b:1", shard=1, num_shards=3, seed=7,
-                           samples="json")
+                           samples=1)
     from collections import Counter
     jobs12 = list(generate.pack_jobs(args, random.Random("s"), set()))
     jobs13 = list(generate.pack_jobs(args, random.Random("s"), set()))
@@ -227,7 +228,9 @@ def make_fake_complete(answer: bytes | str, finish="stop", stop_id=7):
 def test_chain_flow_appends_clean_answers_to_history(tmp_path):
     tok = TemplateTokenizer()
     ctx = make_ctx(tok, tmp_path)
-    j = job("a", "c1", kind="chat", job_type="chain", turns=["One?", "Two?"])
+    # the packs' shape: the first user turn is in the messages, the later ones in turns
+    j = job("a", "c1", kind="chat", job_type="chain", turns=["Two?"],
+            messages=[{"role": "user", "content": "One?"}])
     raw1 = "to=user<|message|>First answer<|eot|>"
     raw2 = "to=user<|message|>Second answer<|eot|>"
     answers = iter([raw1, raw2])
@@ -248,7 +251,8 @@ def test_chain_flow_appends_clean_answers_to_history(tmp_path):
 def test_chain_flow_strips_prior_reasoning_from_history(tmp_path):
     tok = TemplateTokenizer()
     ctx = make_ctx(tok, tmp_path)
-    j = job("a", "c2", kind="chat", job_type="chain", turns=["One?", "Two?"])
+    j = job("a", "c2", kind="chat", job_type="chain", turns=["Two?"],
+            messages=[{"role": "user", "content": "One?"}])
     raws = ["to=self<|message|>let me think<|eom|>to=user<|message|>First<|eot|>",
             "to=user<|message|>Second<|eot|>"]
     answers = iter(raws)
@@ -648,3 +652,166 @@ def test_image_rows_keep_the_exact_answer_tokens(tmp_path):
     assert stored["answer_ids"] == [5, 6, 7] and stored["new_tokens"] == 3
     assert stored["answer"] == "to=user<|message|>A cat." and "_hidden" not in stored
     assert "input_ids" not in stored  # trainers still skip it as an image row
+
+
+def test_persona_flow_names_the_topic_and_the_language(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    # the packs' shape: build_packs keeps the topic in meta
+    j = job("a", "p2", kind="persona", job_type="persona", persona="a gardener in Osaka",
+            lang="ja", messages=[], meta={"topic": "growing tomatoes on a balcony"})
+    asks = []
+    def complete(ask, sampling):
+        asks.append(bytes(ask.ids).decode())
+        return list(b"to=user<|message|>A request.<|eot|>") + [7], "stop"
+    generate.drive_job(j, 1, ctx, complete)
+    assert "Topic: growing tomatoes on a balcony" in asks[0] and "None" not in asks[0]
+    assert "Write the request in Japanese." in asks[0]
+
+
+def test_chain_flow_keeps_the_answered_turns_when_a_later_turn_does_not_fit(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, max_model_len=4096)
+    j = job("a", "c3", kind="chat", job_type="chain", turns=["Two?", "x" * 20000],
+            messages=[{"role": "user", "content": "One?"}])
+    asks = []
+    def complete(ask, sampling):
+        asks.append(bytes(ask.ids).decode())
+        return list(f"to=user<|message|>Answer {len(asks)}<|eot|>".encode()) + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert len(asks) == 2  # the third turn never fits
+    assert row is not None and bytes(row.ids).decode() == asks[1]
+    assert "Two?" in asks[1] and "Answer 1" in asks[1]
+    assert ctx.notes["chains cut at the context"] == 1
+
+
+def test_chain_flow_ends_at_a_cut_answer_and_keeps_it(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    j = job("a", "c4", kind="chat", job_type="chain", turns=["Two?", "Three?"],
+            messages=[{"role": "user", "content": "One?"}])
+    asks = []
+    def complete(ask, sampling):
+        asks.append(bytes(ask.ids).decode())
+        if len(asks) == 2:
+            return list(b"to=self<|message|>a long thought that ran out"), "length"
+        return list(b"to=user<|message|>Fine.<|eot|>") + [7], "stop"
+    row = generate.drive_job(j, 1, ctx, complete)
+    assert len(asks) == 2 and row.finish == "length"
+    assert bytes(row.ids).decode() == asks[1]
+
+
+def test_doctask_flow_skips_malformed_tasks_and_places_the_document(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path, max_model_len=100_000)
+    doc = "The bridge opened in 1901. Tolls ended in 1923."
+    # an entry that is not an object, and an empty first task, must neither stop the job
+    # nor keep the document out of the first task that is asked
+    tasks = json.dumps([5, ["x"], {"request": ""}, {"request": "When did tolls end?"},
+                        "Summarise it.", {"request": "List the dates."}])
+    for n in range(8):  # several job ids, so every document layout is drawn
+        j = job("a", f"d{n}", kind="science", job_type="doctask", doc=doc, lang="de")
+        asks = []
+        def complete(ask, sampling, asks=asks):
+            asks.append(bytes(ask.ids).decode())
+            if len(asks) == 1:
+                return list(tasks.encode()) + [7], "stop"
+            return list(f"to=user<|message|>Answer {len(asks)}.<|eot|>".encode()) + [7], "stop"
+        row = generate.drive_job(j, 1, ctx, complete)
+        assert row is not None and len(asks) == 4
+        assert "Write at least one task in German." in asks[0]
+        assert "When did tolls end?" in asks[1] and doc in asks[1]
+
+
+def test_a_failing_flow_ends_only_its_job_when_notes_are_kept():
+    import collections
+    def flow():
+        yield generate.Ask(ids=[1], seed=1)
+        raise ValueError("bad teacher answer")
+    notes = collections.Counter()
+    live = generate.LiveJob(flow(), notes)
+    assert live.deliver([1], "x", "stop") is None and live.row is None
+    assert notes["jobs failed (ValueError)"] == 1
+    with pytest.raises(ValueError):
+        generate.LiveJob(flow()).deliver([1], "x", "stop")
+
+
+def test_pack_mode_finishes_the_answers_in_progress_at_the_time_limit(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    packs = tmp_path / "packs"
+    write_packs(packs, {"a": [job("a", k) for k in range(3)]})
+    tok = TemplateTokenizer()
+    started, release, flag = [], threading.Event(), {"out": False}
+
+    def complete(url, ids, max_tokens, sampling, stop_ids, seed, timeout=0):
+        started.append(seed)
+        release.wait(10)
+        return list(b"to=user<|message|>Done.<|eot|>") + [7], "stop", 0
+
+    def out_of_time():
+        if len(started) >= 2 and not flag["out"]:
+            flag["out"] = True
+            threading.Timer(0.3, release.set).start()  # the two running answers end after the limit
+        return flag["out"]
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 2})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    args = SimpleNamespace(dry_run=0, packs=str(packs), mix="a:1", seed=0, shard=0, num_shards=1,
+                           server_url="test", server_wait=1, concurrency=2, progress_every=0.05,
+                           request_timeout=5, efforts_by_kind="{}", max_new_by_effort="{}",
+                           backend="llama-server", template_kwargs="{}", max_model_len=4096,
+                           max_new=64, strength_key="reasoning_effort", band="all", samples=1)
+    path = tmp_path / "shard"
+    with path.open("w") as out:
+        writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
+        assert generate.run_pack_mode(args, tok, writer, {"temperature": 1.0}, [7], out_of_time) is False
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == 2  # both answers in progress were kept; the queued job never started
+    assert len(started) == 2 and len(set(started)) == 2  # each job samples with its own seed
+
+
+def test_every_built_job_runs_through_its_flow(tmp_path):
+    """The packs the builder writes, run through the generator's flows: the contract
+    between the two (field names, where the first chain turn and the persona topic
+    live, jobs without text) is checked on real build output, not hand-made jobs."""
+    import collections
+
+    from scripts import build_packs as bp
+    fixtures = Path(__file__).parent / "fixtures" / "packs"
+    out = tmp_path / "packs"
+    bp.build("configs/packs.yaml", str(out), scale=1.0, seed=1234, workers=1,
+             fixture_dir=str(fixtures), eval_dir=str(fixtures / "eval"))
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, out, max_model_len=10 ** 7)
+    ctx.vision = False
+    tasks = json.dumps([{"request": f"Task {n}?", "type": "summary"} for n in range(3)])
+    rows, by_type = 0, collections.Counter()
+    for path in sorted(out.glob("*.jsonl.gz")):
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            jobs = [json.loads(line) for line in f]
+        for j in jobs:
+            asks = []
+            def complete(ask, sampling, asks=asks, j=j):
+                asks.append(bytes(ask.ids).decode() if ask.ids is not None else ask.text)
+                if "Return only a JSON list" in asks[-1]:
+                    return list(tasks.encode()) + [7], "stop"
+                if j["job"] == "self" and len(asks) == 1:
+                    return list(f"to=user<|message|>How do I fix bug {j['id']}?<|eot|>".encode()) + [7], "stop"
+                return list(b"to=user<|message|>A full answer to the request.<|eot|>") + [7], "stop"
+            row = generate.drive_job(j, 1, ctx, complete)
+            if j["job"] == "image":
+                continue  # needs a vision server
+            assert row is not None, (j["id"], dict(ctx.notes))
+            rows += 1
+            by_type[j["job"]] += 1
+            prompts = "\n".join(asks)
+            assert "Topic: None" not in prompts and "{domain}" not in prompts
+            if j["job"] == "persona":
+                assert f"Topic: {j['meta']['topic']}" in asks[0]
+            if j["job"] == "chain":
+                first = next(m["content"] for m in j["messages"] if m["role"] == "user")
+                assert first in asks[0] and len(asks) == 1 + len(j["turns"])
+    assert not [k for k in ctx.notes if k.startswith("jobs failed")]
+    assert {"single", "chain", "agentcut", "self", "persona", "doctask"} <= set(by_type)
+    assert by_type["self"] > 1

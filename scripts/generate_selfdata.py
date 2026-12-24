@@ -75,6 +75,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from functools import partial
@@ -1086,10 +1087,13 @@ def parse_tool_calls(block: str):
 
 class LiveJob:
     """A pack job being advanced by a backend: its flow generator yields Ask
-    objects and returns the final Row on StopIteration."""
+    objects and returns the final Row on StopIteration. With `notes`, a flow
+    that raises ends its job only: the error is counted there (and printed
+    the first few times), so one malformed job or teacher answer cannot stop
+    a shard, and a resumed shard does not stop again at the same job."""
 
-    def __init__(self, flow):
-        self.flow, self.ask, self.row = flow, None, None
+    def __init__(self, flow, notes=None):
+        self.flow, self.ask, self.row, self.notes = flow, None, None, notes
         self._advance(None)
 
     def _advance(self, response):
@@ -1098,6 +1102,14 @@ class LiveJob:
         except StopIteration as e:
             self.ask = None
             self.row = e.value
+        except Exception as e:  # counted; run_pack_mode stops if most jobs fail
+            if self.notes is None:
+                raise
+            self.ask, self.row = None, None
+            key = f"jobs failed ({type(e).__name__})"
+            self.notes[key] += 1
+            if self.notes[key] <= 3:
+                traceback.print_exc(file=sys.stderr)
 
     def deliver(self, tokens, text, finish):
         """Feed one answer in; returns the next Ask, or None when the job
@@ -1128,28 +1140,34 @@ def single_flow(job, ctx, date, effort, sample_no):
 def chain_flow(job, ctx, date, effort, sample_no):
     """chain: answer each user turn in order, appending the answers with their
     reasoning stripped exactly as the template renders history."""
-    system = [m for m in job["messages"] if m["role"] in ("system", "developer")]
-    turns = job.get("turns") or []
+    msgs = job.get("messages") or []
+    system = [m for m in msgs if m["role"] in ("system", "developer")]
+    # the first user turn is stored with the messages (as in the job's single-turn twin)
+    turns = [m["content"] for m in msgs if m["role"] == "user"] + list(job.get("turns") or [])
     if not turns:
         ctx.notes["chain jobs without turns"] += 1
         return None
-    tools, history, prompt_ids = job.get("tools"), [], None
+    tools, history, last = job.get("tools"), [], None
     for turn in turns:
         conv = [*system, *history, {"role": "user", "content": turn}]
         ids = ctx.render(conv, tools, effort=effort, date=date)
         if ids is None or len(ids) > ctx.room():
-            ctx.notes["chain conversations unrenderable"] += 1
-            return None
-        prompt_ids = list(ids)
-        tokens, _text, _finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
+            ctx.notes["chain conversations unrenderable" if last is None else "chains cut at the context"] += 1
+            break
+        tokens, _text, finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
                                           seed=ctx.seed_of(job["id"], sample_no, len(history)))
-        answer = history_answer(_text)
-        if not answer["content"] and not answer.get("tool_calls"):
+        if not tokens:
             ctx.notes["empty answers"] += 1
-            return None
+            break
+        last = (list(ids), tokens, finish)
+        answer = history_answer(_text)
+        if finish == "length" or (not answer["content"] and not answer.get("tool_calls")):
+            break  # a cut or structural answer cannot go into the history; it is still a row
         history += [conv[-1], answer]
-    # the final row is the last rendered prompt plus the teacher's last answer
-    return Row(prompt_ids, row_meta(job, date, effort, sample_no, None), tokens, _finish)
+    if last is None:
+        return None
+    # the row is the last prompt that was answered plus that answer
+    return Row(last[0], row_meta(job, date, effort, sample_no, None), last[1], last[2])
 
 
 def answer_text(ctx, tokens) -> str:
@@ -1297,15 +1315,40 @@ def self_flow(job, ctx, date, effort, sample_no):
     return None
 
 
+# Language names for instructions that name one; packs carry ISO 639-1 or 639-3 codes.
+LANG_NAMES = {
+    "en": "English", "zh": "Chinese", "es": "Spanish", "hi": "Hindi", "ar": "Arabic", "pt": "Portuguese",
+    "ru": "Russian", "ja": "Japanese", "de": "German", "fr": "French", "it": "Italian", "ko": "Korean",
+    "tr": "Turkish", "vi": "Vietnamese", "th": "Thai", "fa": "Persian", "pl": "Polish", "nl": "Dutch",
+    "uk": "Ukrainian", "ca": "Catalan", "el": "Greek", "sv": "Swedish", "id": "Indonesian",
+    "bn": "Bengali", "ro": "Romanian", "cs": "Czech", "he": "Hebrew", "fi": "Finnish", "da": "Danish",
+    "no": "Norwegian", "hu": "Hungarian", "sr": "Serbian", "hr": "Croatian", "bg": "Bulgarian",
+    "sk": "Slovak", "sl": "Slovenian",
+    "eng": "English", "cmn": "Chinese", "zho": "Chinese", "spa": "Spanish", "hin": "Hindi",
+    "arb": "Arabic", "ara": "Arabic", "por": "Portuguese", "rus": "Russian", "jpn": "Japanese",
+    "deu": "German", "fra": "French", "ita": "Italian", "kor": "Korean", "tur": "Turkish",
+    "vie": "Vietnamese", "tha": "Thai", "pes": "Persian", "fas": "Persian", "pol": "Polish",
+    "nld": "Dutch", "ukr": "Ukrainian", "cat": "Catalan", "ell": "Greek", "swe": "Swedish",
+    "ind": "Indonesian", "ben": "Bengali", "ron": "Romanian", "ces": "Czech", "heb": "Hebrew",
+    "fin": "Finnish", "dan": "Danish", "nob": "Norwegian", "hun": "Hungarian", "srp": "Serbian",
+    "hrv": "Croatian", "bul": "Bulgarian", "slk": "Slovak", "slv": "Slovenian",
+}
+
+
+def lang_name(code) -> str:
+    return LANG_NAMES.get(str(code).lower(), str(code))
+
+
 def persona_flow(job, ctx, date, effort, sample_no):
     """persona: stage 1 has the teacher write the request the persona would
     send (low effort, 400 tokens); stage 2 answers it as a fresh conversation.
     The persona instruction is not part of the final row."""
-    persona, topic, lang = job.get("persona"), job.get("topic"), job.get("lang")
+    persona, lang = job.get("persona"), job.get("lang")
+    topic = job.get("topic") or (job.get("meta") or {}).get("topic")
     prompt = (f"Write one realistic request that the following person would send to an AI "
               f"assistant about the topic given. Return only the request text, nothing else.\n\n"
-              f"Person: {persona}\nTopic: {topic}\n"
-              + (f"Write the request in {lang}.\n" if lang else ""))
+              f"Person: {persona}\n" + (f"Topic: {topic}\n" if topic else "")
+              + (f"Write the request in {lang_name(lang)}.\n" if lang else ""))
     ids = ctx.render([{"role": "user", "content": prompt}], effort="low", date=date)
     if ids is None or len(ids) > ctx.room():
         ctx.notes["jobs unrenderable"] += 1
@@ -1347,7 +1390,7 @@ def doctask_flow(job, ctx, date, effort, sample_no):
            "a question needing evidence from far-apart parts, a summary of a given length, "
            "an extraction into a table or JSON, a comparison, a critique, a timeline, or a "
            "quote location. "
-           + (f"Write at least one task in {lang}. " if lang else "")
+           + (f"Write at least one task in {lang_name(lang)}. " if lang else "")
            + 'Return only a JSON list of objects with the keys "request" and "type".')
     ids = ctx.render([{"role": "user", "content": f"{ask}\n\n<Document>\n{doc}\n</Document>"}],
                     effort="low", date=date)
@@ -1355,8 +1398,8 @@ def doctask_flow(job, ctx, date, effort, sample_no):
         ctx.notes["jobs unrenderable"] += 1
         return None
     tokens, _t, _f = yield Ask(ids=ids, max_new=1024, seed=ctx.seed_of(job["id"], sample_no, 0))
-    tasks = parse_json_list(history_answer(_t)["content"])
-    if not tasks or len(tasks) < 3:
+    tasks = [r for r in (task_request(t) for t in parse_json_list(history_answer(_t)["content"]) or []) if r]
+    if len(tasks) < 3:
         ctx.notes["doctask task lists rejected"] += 1
         return None
     variant = random.Random(f"{ctx.args.seed}:layout:{job['id']}:{sample_no}").choices(
@@ -1368,11 +1411,8 @@ def doctask_flow(job, ctx, date, effort, sample_no):
         tools = [{"type": "function", "function": {
             "name": "get_document", "description": "Return the document the tasks refer to.",
             "parameters": {"type": "object", "properties": {}}}}]
-    prompt_ids, tokens, finish = None, [], "length"
-    for i, task in enumerate(tasks):
-        request = task if isinstance(task, str) else task.get("request")
-        if not isinstance(request, str) or not request.strip():
-            continue
+    last = None
+    for i, request in enumerate(tasks):
         if variant == "tool" and not history:
             # the first task is asked first; the assistant fetches the document once
             history = [{"role": "user", "content": request},
@@ -1390,29 +1430,37 @@ def doctask_flow(job, ctx, date, effort, sample_no):
             conv = [*history,
                     {"role": "user",
                      "content": f"{request}\n\n<Document>\n{doc}\n</Document>\n\n{request}"}
-                    if i == 0 else {"role": "user", "content": request}]
+                    if not history else {"role": "user", "content": request}]
         else:  # in_turn: the document travels with the first task only
             conv = [*history,
                     {"role": "user", "content": f"{request}\n\n<Document>\n{doc}\n</Document>"}
-                    if i == 0 else {"role": "user", "content": request}]
+                    if not history else {"role": "user", "content": request}]
         ids = ctx.render(conv, tools, effort=effort, date=date)
         if ids is None or len(ids) > ctx.room():
-            ctx.notes["chain conversations unrenderable"] += 1
-            return None
-        prompt_ids = list(ids)
+            ctx.notes["chain conversations unrenderable" if last is None else "chains cut at the context"] += 1
+            break
         tokens, _text, finish = yield Ask(ids=ids, max_new=ctx.cap(job, effort, len(ids)),
                                           seed=ctx.seed_of(job["id"], sample_no, i))
-        answer = history_answer(_text)
-        if not answer["content"]:
+        if not tokens:
             ctx.notes["empty answers"] += 1
-            return None
+            break
+        last = (list(ids), tokens, finish)
+        answer = history_answer(_text)
+        if finish == "length" or not answer["content"]:
+            break  # a cut or structural answer cannot go into the history; it is still a row
         if conv[-1]["role"] == "user":  # the tool layout's first turn is already in history
             history.append(conv[-1])
         history.append(answer)
-    if prompt_ids is None:
-        ctx.notes["doctask task lists rejected"] += 1
+    if last is None:
         return None
-    return Row(prompt_ids, row_meta(job, date, effort, sample_no, None), tokens, finish)
+    # the row is the last prompt that was answered plus that answer
+    return Row(last[0], row_meta(job, date, effort, sample_no, None), last[1], last[2])
+
+
+def task_request(task) -> str:
+    """The request of one entry of a doctask task list (an object or a plain string)."""
+    request = task.get("request") if isinstance(task, dict) else task
+    return request.strip() if isinstance(request, str) else ""
 
 
 def image_flow(job, ctx, date, effort, sample_no):
@@ -1517,7 +1565,7 @@ def pack_jobs(args, rng, done_samples, packs_dir=None):
     for job in jobs:
         if band != "all" and job_band(job) != band:
             continue  # another machine profile takes it
-        samples = max(1, int(job.get("samples") or 1))
+        samples = max(1, int(job.get("samples") or getattr(args, "samples", 1) or 1))
         for sample_no in range(1, samples + 1):
             if (job["id"], sample_no) in done_samples:
                 continue
@@ -1851,7 +1899,6 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
     print(f"shard {args.shard}: llama-server at {args.server_url} with {slots} slots, "
           f"{workers} requests at a time", flush=True)
     sampling = server_sampling(sample)
-    seeds = random.Random(f"{args.seed}:{args.shard}:{writer.written}:seeds")
     pool = _RequestPool(workers)
 
     def complete(ask, sampling_):
@@ -1863,11 +1910,11 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
             tokens, finish = server_complete_text(
                 args.server_url, ask.text, ask.images, ask.max_new,
                 server_sampling(dict(sample, **(ask.sampling or {}))), ask.stop_strs,
-                seeds.getrandbits(31), args.request_timeout)
+                ask.seed, args.request_timeout)
             return tokens, answer_text_from_tokens(tok, tokens), finish
         tokens, finish, _resumes = server_complete(args.server_url, ask.ids, ask.max_new,
                                                    server_sampling(dict(sample, **(ask.sampling or {}))),
-                                                   stop_ids, seeds.getrandbits(31), args.request_timeout)
+                                                   stop_ids, ask.seed, args.request_timeout)
         return tokens, answer_text_from_tokens(tok, tokens), finish
 
     def submit(ask):
@@ -1885,16 +1932,20 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                     job = next(jobs, None)
                     if job is None:
                         break
-                    live = LiveJob(flow_of(job[0], job[1], ctx))
+                    live = LiveJob(flow_of(job[0], job[1], ctx), writer.notes)
                     if live.ask is not None:
                         live.fut = submit(live.ask)
                         active.append(live)
                     elif live.row is not None:
                         write_row(writer, live.row)
             if finished is not None:
-                for live in active:
-                    live.fut.cancel()
-                return finished
+                # Requests not yet sent are dropped; answers already being written are
+                # finished and kept, and a job that would need another request ends there.
+                for live in list(active):
+                    if live.fut.cancel():
+                        active.remove(live)
+                if not active:
+                    return finished
             if not active:
                 return None
             done, _ = concurrent.futures.wait([live.fut for live in active],
@@ -1907,14 +1958,20 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
             tokens, text, finish = live.fut.result()
             active.remove(live)
             if live.deliver(tokens, text, finish) is not None:
-                live.fut = submit(live.ask)
-                active.append(live)
+                if finished is None:
+                    live.fut = submit(live.ask)
+                    active.append(live)
+                else:
+                    writer.notes["jobs left unfinished at the time limit"] += 1
             else:
                 write_row(writer, live.row)
                 if writer.done:
                     return True
             if not writer.rows and writer.notes["empty"] >= 64:
                 raise RuntimeError("teacher returned only empty completions")
+            failed = sum(n for k, n in writer.notes.items() if k.startswith("jobs failed"))
+            if failed >= 64 and failed > writer.rows:
+                raise RuntimeError(f"most jobs fail ({failed} so far); the first errors are printed above")
             writer.progress()
     finally:
         writer.progress(force=True)
