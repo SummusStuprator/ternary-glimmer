@@ -211,7 +211,16 @@ LEGACY_XML_BOILERPLATE = (
     re.compile(r"You are provided with function signatures within\s*<tools>\s*</tools>\s*XML tags\.?", re.IGNORECASE),
     re.compile(r"You may call one or more functions to assist with the user query\.?", re.IGNORECASE),
     re.compile(r"Don't make assumptions about what values to plug into functions\.?", re.IGNORECASE),
+    re.compile(r"After calling & executing the functions, you will be provided with function results within"
+               r"\s*(?:<tool_response>\s*</tool_response>)?\s*XML tags\.?", re.IGNORECASE),
+    re.compile(r"Here are the available tools:", re.IGNORECASE),
+    # the call format: a pydantic schema, the tags and an example (all three, tags removed or not)
+    re.compile(r"For each function call return a JSON object, with the following pydantic model json schema"
+               r" for each:\s*(?:\{'title': 'FunctionCall'[^\n]*)?", re.IGNORECASE),
+    re.compile(r"Each function call should be enclosed within\s*(?:<tool_call>\s*</tool_call>)?\s*XML tags\.?"
+               r"(?:\s*Example:\s*(?:<tool_call>.*?</tool_call>)?)?", re.IGNORECASE | re.DOTALL),
 )
+LEGACY_XML_MARKERS = ("<tools>", "<tool_call>", "pydantic model json schema", "function call should be enclosed within")
 
 # Standard tool schemas for SWE-smith trajectories, which store tool calls without a top-level tools column.
 SWE_SMITH_TOOLS = {
@@ -260,7 +269,7 @@ SWE_SMITH_TOOLS = {
 
 def _strip_legacy_tool_prompt(text: str) -> str:
     """Remove Hermes-style XML tool wrapper instructions so they do not conflict with native tools."""
-    if "<tools>" not in text.lower() and "<tool_call>" not in text.lower():
+    if not any(m in text.lower() for m in LEGACY_XML_MARKERS):
         return text
     cleaned = text
     for pat in LEGACY_XML_BOILERPLATE:

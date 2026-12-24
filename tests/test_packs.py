@@ -1028,6 +1028,34 @@ def test_tool_results_are_paired_with_their_calls_in_order():
     assert "tool_call_id" not in stray and "name" not in stray  # nothing to pair it with
 
 
+def test_the_whole_hermes_call_format_leaves_the_system_prompt():
+    gen = bp._generator()
+    tools = '[{"type": "function", "function": {"name": "clarify", "parameters": {}}}]'
+    prompt = ("You are a function calling AI model. You are provided with function signatures within "
+              "<tools> </tools> XML tags. You may call one or more functions to assist with the user query. "
+              "If available tools are not relevant in assisting with user query, just respond in natural "
+              "conversational language. Don't make assumptions about what values to plug into functions. "
+              "After calling & executing the functions, you will be provided with function results within "
+              "<tool_response> </tool_response> XML tags. Here are the available tools:\n<tools>" + tools +
+              "</tools>\nFor each function call return a JSON object, with the following pydantic model json "
+              "schema for each:\n{'title': 'FunctionCall', 'type': 'object', 'properties': {'name': {'title': "
+              "'Name', 'type': 'string'}}, 'required': ['name', 'arguments']}\nEach function call should be "
+              "enclosed within <tool_call> </tool_call> XML tags.\nExample:\n<tool_call>\n{'name': "
+              "<function-name>,'arguments': <args-dict>}\n</tool_call>")
+    kept = ("If available tools are not relevant in assisting with user query, just respond in natural "
+            "conversational language.")
+    assert gen._strip_legacy_tool_prompt(prompt) == kept
+    # packs built before this fix: the tags were gone but the instructions around them were left
+    leftover = gen._strip_legacy_tool_prompt(prompt).replace(kept, kept + " " + prompt.split(
+        "Don't make assumptions about what values to plug into functions. ")[1]).replace(
+        "<tools>" + tools + "</tools>", "").replace("<tool_call> </tool_call> ", "")
+    leftover = leftover.split("Example:")[0] + "Example:"
+    assert "pydantic" in leftover and "<tool_call>" not in leftover
+    assert gen._strip_legacy_tool_prompt(leftover) == kept
+    other = "Put the final answer enclosed within \\boxed{}.\n\n\n\nThanks "
+    assert gen._strip_legacy_tool_prompt(other) == other
+
+
 def test_a_trace_whose_results_no_call_asked_for_is_dropped():
     row = fixture_rows("hermes_traces")[0]
     conv = row["conversations"]
