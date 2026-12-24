@@ -21,7 +21,7 @@ sources:
     adapter: wildchat
     quota: 120000
     licence: ODC-By-1.0
-    options: {chain_quota: 15000}      # chains counted within the source quota
+    options: {chain_quota: 15000}      # 15,000 of the 120,000 are kept for multi-turn chains
     filters: {lang_cap: 40000}
 
   - name: aya
@@ -296,7 +296,7 @@ sources:
     filters: {min_chars: 1000, max_chars: 6000}
   - name: fineweb2_ron
     hf: HuggingFaceFW/fineweb-2
-    config: ron_Cyrl
+    config: ron_Latn
     split: train
     adapter: fineweb2
     quota: 750
@@ -751,14 +751,95 @@ sources:
     quota: 8000
     licence: Public-Domain         # books published before 1929
 
-  - name: finepdfs
+  # FinePDFs-edu has one config per language: 12,000 documents, 7,000 of them not English.
+  # Languages without spaces between words are left out (the windows are cut in words).
+  - name: finepdfs_eng
+    hf: HuggingFaceFW/finepdfs-edu
+    config: eng_Latn
+    split: train
+    adapter: finepdfs
+    quota: 5000
+    licence: ODC-By-1.0
+
+  - name: finepdfs_deu
     hf: HuggingFaceFW/finepdfs-edu
     config: deu_Latn
     split: train
     adapter: finepdfs
-    quota: 12000
+    quota: 1000
     licence: ODC-By-1.0
-    filters: {lang_cap: 1200}
+
+  - name: finepdfs_fra
+    hf: HuggingFaceFW/finepdfs-edu
+    config: fra_Latn
+    split: train
+    adapter: finepdfs
+    quota: 1000
+    licence: ODC-By-1.0
+
+  - name: finepdfs_spa
+    hf: HuggingFaceFW/finepdfs-edu
+    config: spa_Latn
+    split: train
+    adapter: finepdfs
+    quota: 1000
+    licence: ODC-By-1.0
+
+  - name: finepdfs_ita
+    hf: HuggingFaceFW/finepdfs-edu
+    config: ita_Latn
+    split: train
+    adapter: finepdfs
+    quota: 700
+    licence: ODC-By-1.0
+
+  - name: finepdfs_por
+    hf: HuggingFaceFW/finepdfs-edu
+    config: por_Latn
+    split: train
+    adapter: finepdfs
+    quota: 700
+    licence: ODC-By-1.0
+
+  - name: finepdfs_rus
+    hf: HuggingFaceFW/finepdfs-edu
+    config: rus_Cyrl
+    split: train
+    adapter: finepdfs
+    quota: 700
+    licence: ODC-By-1.0
+
+  - name: finepdfs_pol
+    hf: HuggingFaceFW/finepdfs-edu
+    config: pol_Latn
+    split: train
+    adapter: finepdfs
+    quota: 600
+    licence: ODC-By-1.0
+
+  - name: finepdfs_nld
+    hf: HuggingFaceFW/finepdfs-edu
+    config: nld_Latn
+    split: train
+    adapter: finepdfs
+    quota: 500
+    licence: ODC-By-1.0
+
+  - name: finepdfs_tur
+    hf: HuggingFaceFW/finepdfs-edu
+    config: tur_Latn
+    split: train
+    adapter: finepdfs
+    quota: 400
+    licence: ODC-By-1.0
+
+  - name: finepdfs_kor
+    hf: HuggingFaceFW/finepdfs-edu
+    config: kor_Hang
+    split: train
+    adapter: finepdfs
+    quota: 400
+    licence: ODC-By-1.0
 
   # ---- images: needs the vision projector on the generating machines (MMPROJ_FILE).
   # Every CoSyn row is usable, so a short scan suffices; images are written for kept jobs only.

@@ -608,7 +608,7 @@ def test_finepdfs_ocr_filters():
     doc = jobs[0]["doc"]
     assert len(doc.split()) <= 8000
     assert "\ufffd" not in doc
-    assert jobs[0]["lang"] == "deu"
+    assert jobs[0]["lang"] == "de"  # two-letter codes, as the other sources use
 
 
 def test_cosyn_image_parts(tmp_path):
@@ -1083,3 +1083,55 @@ def test_swe_smith_tool_runs_get_definitions_from_their_calls():
     assert tools["str_replace_editor"]["view_range"] == {"type": "array"}
     results = [m for j in jobs for m in j["messages"] if m["role"] == "tool"]
     assert results and all(m["tool_call_id"] in ("t1", "t2") for m in results)
+
+
+def test_dedupe_never_drops_a_job_without_text():
+    d = bp.Dedupe()
+    assert not d.seen("") and not d.seen("") and not d.seen("  ...  ")
+    assert not d.seen("a real prompt") and d.seen("a real prompt")
+
+
+def test_build_keeps_every_self_job(built):
+    out, _manifest = built
+    jobs = read_pack(out, "self")
+    assert len(jobs) == len(fixture_rows("self")) > 1  # all were one empty text to the deduper
+
+
+def test_chains_survive_beside_their_single_turn_twin_and_have_their_own_quota():
+    long_first = "Explain " + "in detail how a paella is cooked, step by step, " * 6
+    rows = [{"conversation_hash": f"h{n}", "language": "English", "conversation": [
+        {"role": "user", "content": f"(variant {n}) {long_first}"}, {"role": "assistant", "content": "..."},
+        {"role": "user", "content": "And the rice?"}, {"role": "assistant", "content": "..."}]}
+        for n in range(6)]
+    entry = {"name": "t_wc", "adapter": "wildchat", "quota": 8, "licence": "T",
+             "options": {"chain_quota": 3}}
+    src = bp.Source(entry, 1.0, 1234)
+    src.images_dir = ""
+    dedupe = bp.Dedupe()
+    kept = []
+    for i, row in enumerate(rows):
+        for job in src.jobs(i, row):
+            if dedupe.seen(bp.job_text(job), use_prefix=bp.prefix_dedupe(job)):
+                continue
+            group = "chains" if job["job"] == "chain" else "jobs"
+            if src.quota.add(group, job.get("lang") or "", job):
+                kept.append(job)
+    final = src.quota.drain()
+    assert src.quota.caps == {"jobs": 5, "chains": 3}
+    assert sum(j["job"] == "chain" for j in final) == 3  # chains were not deduped against their twins
+    assert sum(j["job"] == "single" for j in final) == 5
+
+
+def test_openscience_strips_real_options_but_keeps_those_a_question_points_at():
+    stem = "A ball is thrown up at 20 m/s.\n\nWhat is the maximum height?"
+    open_q = stem + "  \nA: 10 m  \nB: 20 m  \nC: 20.4 m  \nD: 40 m"
+    which = "Which of the following is prime?  \nA: 4  \nB: 6  \nC: 7  \nD: 9"
+    rows = [{"input": open_q, "output": "so \\boxed{C}"}, {"input": which, "output": "\\boxed{C}"}]
+    jobs = run_adapter("openscience", rows * 20, options={"strip_share": 1.0})
+    for j in jobs:
+        text = j["messages"][0]["content"]
+        if text.startswith("A ball"):
+            assert text == stem and j["ref"] is None  # the whole question stays, the options go
+        else:
+            assert text == which and j["ref"] == "C"  # "which of the following" keeps its options
+    assert bp.strip_trailing_options("A cat sat.\nA dog ran.") is None

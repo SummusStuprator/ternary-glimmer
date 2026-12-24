@@ -62,6 +62,8 @@ class Dedupe:
 
     def seen(self, text: str, use_prefix: bool = True) -> bool:
         norm = " ".join(re.findall(r"[^\W_]+", text.lower()))
+        if not norm:
+            return False  # nothing to compare: self jobs carry no text until the teacher writes it
         hit = _blake(norm) in self.exact
         if not hit:
             self.exact.add(_blake(norm))
@@ -130,6 +132,12 @@ def job_text(job: dict) -> str:
     parts.extend(job.get("turns") or [])
     parts.append(job.get("persona") or "")
     return "\n".join(p for p in parts if p)
+
+
+def prefix_dedupe(job: dict) -> bool:
+    """Prefix matching is for prompts only. Two cuts of one agent run legitimately begin
+    alike, and a chain begins with the first turn of its own single-turn twin."""
+    return job["job"] not in ("agentcut", "chain")
 
 
 def contam_text(job: dict) -> str:
@@ -237,6 +245,10 @@ class Quota:
             res[j] = job
         self.langs[lang] = self.langs.get(lang, 0) + 1
         return True
+
+    def kept(self) -> list[dict]:
+        """The jobs held, group by group in the order the groups were declared."""
+        return [job for group in self.caps for job in self.jobs[group]]
 
     def drain(self) -> list[dict]:
         out = [job for group in sorted(self.jobs) for job in self.jobs[group]]
@@ -382,7 +394,10 @@ class Source:
         self.licence = entry.get("licence", "")
         self.url = entry.get("url") or (source_url(entry["hf"]) if entry.get("hf") else "")
         self.fixture = entry.get("fixture")
-        self.quota = Quota(self.name, seed, {"jobs": scaled(entry.get("quota", 0), scale)},
+        total = scaled(entry.get("quota", 0), scale)
+        chains = min(scaled(int((entry.get("options") or {}).get("chain_quota") or 0), scale), total)
+        groups = {"jobs": total - chains, "chains": chains} if chains else {"jobs": total}
+        self.quota = Quota(self.name, seed, groups,
                            scaled_lang_caps(entry.get("filters", {}).get("lang_cap"), scale))
         f = entry.get("filters") or {}
         self.min_chars = int(f.get("min_chars") or 0)
@@ -1068,25 +1083,38 @@ def adap_webinstruct(src, i, row):
         "ref": clean_think(row.get("answer") or "") or None}
 
 
+OPTION_LINE = re.compile(r"^\s*\(?[A-J]\s*[:.)]\s*\S")
+# a stem that points at its options cannot be asked without them
+OPTION_REFERENCE = re.compile(r"\b(of the following|following (?:options|choices|statements)|options?|choices?|"
+                              r"(?:listed|given) below|statements? (?:above|below))\b", re.IGNORECASE)
+
+
+def strip_trailing_options(text: str) -> str | None:
+    """The question without the labelled options (two or more `A: ...` lines) that end
+    it, or None when it does not end with options."""
+    lines = text.rstrip().split("\n")
+    end, options = len(lines), 0
+    while end > 0 and (OPTION_LINE.match(lines[end - 1]) or not lines[end - 1].strip()):
+        end -= 1
+        options += bool(lines[end].strip())
+    stem = "\n".join(lines[:end]).strip()
+    return stem if options >= 2 and stem else None
+
+
 @adapter("openscience")
 def adap_openscience(src, i, row):
     """OpenScience MCQs; a share of prompts has its options removed."""
     text = clean_think(row.get("input") or "").strip()
     if not text:
         return
-    # Statement and options are separated by blank lines; strip everything
-    # after the options when the draw says so (2/3 per the registry).
+    # The options are labelled lines at the end. A drawn share (2/3 per the registry) is
+    # asked without them, unless the question points at them ("which of the following").
     strip_options = _draw_english(str(i), float(src.options.get("strip_share", 0.66)))
     ref = clean_think(row.get("output") or "")
-    if strip_options:
-        letters = re.split(r"\n\s*\n", text)
-        text = letters[0].strip()
-        # keep the question but drop the labelled options themselves
-        if len(letters) > 1:
-            opts = letters[-1]
-            if re.search(r"^\s*[A-D][\s:/.]", opts, re.MULTILINE):
-                old = text
-                text = re.sub(r"(?m)^\s*[A-D][\s:/.].*$", "", old).strip()
+    stem = strip_trailing_options(text) if strip_options else None
+    stripped = bool(stem) and not OPTION_REFERENCE.search(stem)
+    if stripped:
+        text = stem
     else:
         # The reference solution reasons first; the answer is \boxed{X} at the end.
         m = re.search(r"\\boxed\{([A-D])\}", ref)
@@ -1098,7 +1126,7 @@ def adap_openscience(src, i, row):
     yield str(i), {
         "kind": "science", "lang": "en",
         "messages": [{"role": "user", "content": text}],
-        "ref": None if strip_options else (ref or None)}
+        "ref": None if stripped else (ref or None)}
 
 
 @adapter("medmcqa")
@@ -1717,6 +1745,7 @@ def adap_finepdfs(src, i, row):
                                  digest_size=4).hexdigest(), 16) * 7919) % max(1, len(words) - size)
     doc = _text_window(text, words, start, size) if size < len(words) else text
     lang = str(row.get("language") or (row.get("page_average_lid") or "eng_Latn")).split("_")[0]
+    lang = LANG3_TO_LANG2.get(lang, lang) if lang != "eng" else "eng"
     yield str(row.get("id") or i), {
         "kind": "doctask", "lang": None if lang == "eng" else lang,
         "job": "doctask", "doc": doc, "messages": []}
@@ -1977,20 +2006,21 @@ def build_source(entry: dict, scale: float, seed, contam: Contaminator,
                 if not src.passes(job):
                     src.stats["filtered"] += 1
                     continue
-                if dedupe.seen(job_text(job), use_prefix=job["job"] != "agentcut" and src.prefix_dedupe):
+                if dedupe.seen(job_text(job), use_prefix=prefix_dedupe(job) and src.prefix_dedupe):
                     src.stats["dupe"] += 1
                     continue
                 if contam.hit(job):
                     src.stats["contaminated"] += 1
                     continue
-                if src.quota.add("jobs", job.get("lang") or "", _finish(job)):
+                group = "chains" if job["job"] == "chain" and "chains" in src.quota.caps else "jobs"
+                if src.quota.add(group, job.get("lang") or "", _finish(job)):
                     src.stats["kept"] += 1
                 else:
                     src.stats["quota_full_skips"] += 1
     except Exception as e:  # noqa: BLE001 - one broken source must not stop the build
         summary["error"] = f"{type(e).__name__}: {e}"
         summary["traceback"] = traceback.format_exc(limit=6)
-    summary["kept"] = len(src.quota.jobs["jobs"])
+    summary["kept"] = src.quota.total()
     summary["rows_seen"] = src.stats["rows"]
     summary["stats"] = {k: v for k, v in src.stats.items()
                         if isinstance(v, (int, str)) and k != "error"}
@@ -2066,7 +2096,7 @@ def _cached_source(entry: dict, scale, seed, contam, out_dir, cache_dir):
         print(f"{entry['name']}: {len(jobs)} jobs from the cache", file=sys.stderr, flush=True)
         return jobs, summary
     src, summary = build_source(entry, scale, seed, contam, out_dir)
-    jobs = src.quota.jobs["jobs"]
+    jobs = src.quota.kept()
     if path and not summary["error"]:
         os.makedirs(cache_dir, exist_ok=True)
         with gzip.open(path + ".tmp", "wb", compresslevel=1) as f:
@@ -2125,7 +2155,7 @@ def build(registry_path: str, out_dir: str, only="", scale=1.0, seed=1234,
         jobs, summary = results[entry["name"]]
         keep = []
         for job in jobs:
-            if merged.seen(job_text(job), use_prefix=job["job"] != "agentcut"
+            if merged.seen(job_text(job), use_prefix=prefix_dedupe(job)
                            and entry.get("dedupe", "prefix") == "prefix"):
                 dropped += 1
                 continue
