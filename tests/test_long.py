@@ -144,14 +144,14 @@ def test_stage_b_rows_take_long_text_for_their_share_and_repeat_it(tmp_path):
                      "holdout_every": 0, "long_data": str(tmp_path / "long-*.jsonl"), "long_share": 0.25,
                      "long_max_len": 120}}
     rows = list(e2eqp.rows(cfg, holdout=False))
-    long = [ids for kind, ids in rows if kind == "long_code"]
-    short = [ids for kind, ids in rows if kind != "long_code"]
+    long = [ids for kind, ids, answer in rows if kind == "long_code" and answer == 0]
+    short = [ids for kind, ids, _ in rows if kind != "long_code"]
     assert len(short) == 200 and all(len(ids) == 120 for ids in long)
     n_long = sum(map(len, long))
     assert 0.2 < n_long / (n_long + sum(map(len, short))) < 0.3
     assert len(long) > 2  # two training rows, used again when they run out
     held = list(e2eqp.rows(cfg, holdout=True))  # evaluation rows stay the generated ones
-    assert all(kind != "long_code" for kind, _ in held)
+    assert all(kind != "long_code" for kind, _, _ in held)
     cfg["e2eqp"]["long_data"] = str(tmp_path / "none-*.jsonl")
     write_long(tmp_path / "none-00.jsonl", n=1, holdout={0})  # no training rows at all
     assert len(list(e2eqp.rows(cfg, holdout=False))) == 200
@@ -210,3 +210,60 @@ def test_student_gradients_match_on_the_long_path(tiny, tmp_path):
         grads.append([p.grad.clone() for p in student.params()])
     for a, b in zip(*grads, strict=True):
         close(a, b, rel=4e-3)  # the scales act through bf16 dequantised weights
+
+
+def test_token_weights_mark_the_positions_that_predict_the_answer():
+    mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]])
+    w = e2eqp.token_weights(mask, [6, 4], [2, 0], 3.0)
+    assert w.tolist() == [[1, 1, 1, 3, 3, 1], [1, 1, 1, 1, 0, 0]]
+    assert torch.equal(e2eqp.token_weights(mask, [6, 4], [2, 0], 1.0), mask.float())
+
+
+def test_kd_kl_takes_weights_and_reads_a_0_1_float_mask_as_a_mask():
+    from tg import losses
+    g = torch.Generator().manual_seed(0)
+    s, t = torch.randn(2, 5, 11, generator=g), torch.randn(2, 5, 11, generator=g)
+    mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
+    torch.testing.assert_close(losses.kd_kl(s, t, mask=mask.float()), losses.kd_kl(s, t, mask=mask))
+    w = mask.float()
+    w[1, 4] = 3.0
+    per = (torch.log_softmax(t, -1).exp() * (torch.log_softmax(t, -1) - torch.log_softmax(s, -1))).sum(-1)
+    torch.testing.assert_close(losses.kd_kl(s, t, mask=w), (per * w).sum() / w.sum())
+
+
+def test_overrides_set_dotted_keys_with_yaml_values():
+    cfg = blockap.apply_overrides({"blockap": {"lr_weights": 2e-5}}, ["blockap.lr_weights=1e-4",
+                                                                       "e2eqp.long_lengths=[1, 2]", "seed=7"])
+    assert cfg == {"blockap": {"lr_weights": 1e-4}, "e2eqp": {"long_lengths": [1, 2]}, "seed": 7}
+    with pytest.raises(SystemExit):
+        blockap.apply_overrides({}, ["no_value"])
+
+
+def test_stage_b_can_train_k_and_v_and_weight_answers(tiny, tmp_path):
+    for k in range(2):
+        write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
+    with open(tmp_path / "rows-00.jsonl", encoding="utf-8") as f:  # give the rows answers
+        lines = [json.loads(line) for line in f]
+    with open(tmp_path / "rows-00.jsonl", "w", encoding="utf-8") as f:
+        for r in lines:
+            if "input_ids" in r:
+                r["new_tokens"] = len(r["input_ids"]) // 3
+            f.write(json.dumps(r) + "\n")
+    cfg_path = cluster_cfg(tmp_path, tiny, epochs=1)
+    assert blockap.main(["--config", cfg_path]) == 0
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 256,
+                    "chunk_tokens": 800, "tokens": 3000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 4,
+                    "log_every": 1, "grad_accum": 2}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    assert e2eqp.main(["--config", cfg_path, "--set", "e2eqp.train_kv=true", "--set", "e2eqp.lr_kv=1e-3",
+                       "--set", "e2eqp.answer_weight=2.0"]) == 0
+    before = torch.load(tmp_path / "state" / "layer_002.pt", weights_only=True)
+    after = torch.load(tmp_path / "state" / "e2e" / "layer_002.pt", weights_only=True)
+    for n in e2eqp.KV:
+        assert after[f"{n}.weight"].dtype == torch.bfloat16
+        assert not torch.equal(after[f"{n}.weight"], before[f"{n}.weight"]), n
+    ck = torch.load(tmp_path / "state" / "e2e" / "e2eqp.pt", weights_only=True)
+    assert len(ck["kv"]) == 2 * 8

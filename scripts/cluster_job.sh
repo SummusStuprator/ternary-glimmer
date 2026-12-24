@@ -13,7 +13,9 @@
 # ROWS_REPO (downloaded into ROWS_DIR). Long-text rows (tg.longtext: code repositories and books in
 # the teacher's chat template, for long-context training) are built once into LONG_DIR, next to the
 # state, so every stage and every resume reads the same ones; LONG_TEXT=0 trains without them.
-# Each stage exits 0 when it is finished or was stopped cleanly.
+# STAGE_ARGS go to the stage's module, e.g. STAGE_ARGS="--layers 4 --set blockap.lr_weights=1e-4" for a
+# short learning-rate trial in its own state folder. Each stage exits 0 when it is finished or was
+# stopped cleanly.
 set -euo pipefail
 
 STAGE="${STAGE:?set STAGE to blockap, e2eqp, eval or export}"
@@ -83,9 +85,9 @@ with open(dst, "w", encoding="utf-8") as f:
 PY
 
 case "$STAGE" in
-    blockap) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.blockap --config "$run_cfg" ;;
-    e2eqp) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.e2eqp --config "$run_cfg" ;;
-    eval) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.e2eqp --config "$run_cfg" --eval-only ;;
+    blockap) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.blockap --config "$run_cfg" ${STAGE_ARGS:-} ;;
+    e2eqp) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.e2eqp --config "$run_cfg" ${STAGE_ARGS:-} ;;
+    eval) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.e2eqp --config "$run_cfg" --eval-only ${STAGE_ARGS:-} ;;
     export)
         src="$STATE_DIR/e2e"
         [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"

@@ -113,7 +113,8 @@ def kd_kl(student_logits, teacher_logits, temperature: float = 1.0, chunk: int =
     are built per chunk, never in full."""
     s = student_logits.reshape(-1, student_logits.shape[-1])
     t = teacher_logits.reshape(-1, teacher_logits.shape[-1]).detach()
-    w = None if mask is None else mask.reshape(-1).bool()
+    # a 0/1 mask, or per-token weights (a weighted mean)
+    w = None if mask is None else (mask.reshape(-1).float() if mask.is_floating_point() else mask.reshape(-1).bool())
     # Keep the denominator on device: this runs per micro-batch in the training
     # loop, where a host sync would stall the pipeline. A zero count gives a
     # zero loss either way (every weight is 0), so clamp instead of syncing.

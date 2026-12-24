@@ -32,6 +32,7 @@ from .blockap import (
     Dist,
     Streams,
     advance,
+    apply_overrides,
     batch_context,
     fit_window,
     get,
@@ -55,17 +56,20 @@ from .stream import (
 )
 
 STOP = {"flag": False}
+KV = ("self_attn.k_proj", "self_attn.v_proj")  # kept in full precision (quant.exclude)
 
 
 class Student:
     """All student layers: frozen packed codes (GPU), trainable scales and norms."""
 
-    def __init__(self, stack: Stack, state_dir: str, device, *, codes_on_gpu: bool = True):
+    def __init__(self, stack: Stack, state_dir: str, device, *, codes_on_gpu: bool = True, train_kv: bool = False):
         self.stack, self.device = stack, device
         self.codes, self.frozen = [], []
         self.scales = torch.nn.ParameterList()
         self.norms = torch.nn.ParameterList()
         self.layout = []  # per layer: names of ternary linears, in order
+        self.kv = torch.nn.ParameterList()  # with train_kv: k_proj and v_proj, trained in fp32
+        self._kv_at = []  # per layer: {name: index in self.kv}
         for i in range(stack.n_layers):
             path = os.path.join(state_dir, f"layer_{i:03d}.pt")
             if not os.path.isfile(path):
@@ -77,16 +81,22 @@ class Student:
             self.codes.append({n: (st[f"{n}.codes"].to(where) if codes_on_gpu else st[f"{n}.codes"].pin_memory()
                                    if device.type == "cuda" else st[f"{n}.codes"]) for n in names})
             teacher = None
-            kept = {}
+            kept, kv_at = {}, {}
             for n in LINEARS:
                 if n in names:
                     continue
                 if f"{n}.weight" in st:
-                    kept[n] = st[f"{n}.weight"].to(device, stack.dtype)
+                    w = st[f"{n}.weight"]
                 else:
                     teacher = teacher or stack.weights.layer(i)
-                    kept[n] = teacher[f"{n}.weight"].to(device, stack.dtype)
+                    w = teacher[f"{n}.weight"]
+                if train_kv and n in KV:
+                    kv_at[n] = len(self.kv)
+                    self.kv.append(torch.nn.Parameter(w.to(device, torch.float32)))
+                else:
+                    kept[n] = w.to(device, stack.dtype)
             self.frozen.append(kept)
+            self._kv_at.append(kv_at)
             for n in names:
                 self.scales.append(torch.nn.Parameter(st[f"{n}.scales"].to(device, torch.float32)))
             for n in NORMS:
@@ -98,7 +108,7 @@ class Student:
             k += len(names)
 
     def params(self) -> list[torch.nn.Parameter]:
-        return [*self.scales, *self.norms, self.final_norm]
+        return [*self.scales, *self.norms, self.final_norm, *self.kv]
 
     def scale(self, i: int, j: int) -> torch.Tensor:
         """Scale j of layer i as used and saved: positive and at least EPS, as in stage A.
@@ -113,6 +123,8 @@ class Student:
             out[f"{n}.weight"] = dequant(codes, self.scale(i, j)).to(self.stack.dtype)
         for n, w in self.frozen[i].items():
             out[f"{n}.weight"] = w
+        for n, k in self._kv_at[i].items():
+            out[f"{n}.weight"] = self.kv[k].to(self.stack.dtype)
         for j, n in enumerate(NORMS):
             out[f"{n}.weight"] = self.norms[i * len(NORMS) + j]
         return out
@@ -121,7 +133,8 @@ class Student:
         """The scales and norms of layer i."""
         k = self._scale_at[i]
         return [*(self.scales[k + j] for j in range(len(self.layout[i]))),
-                *(self.norms[i * len(NORMS) + j] for j in range(len(NORMS)))]
+                *(self.norms[i * len(NORMS) + j] for j in range(len(NORMS))),
+                *(self.kv[j] for j in self._kv_at[i].values())]
 
     def forward(self, ids: torch.Tensor, attn: torch.Tensor, *, ckpt: bool = True) -> torch.Tensor:
         x = self.stack.embed(ids)
@@ -147,6 +160,8 @@ class Student:
                 st.pop(f"{n}.latent", None)  # the latent no longer matches the tuned scales
             for j, n in enumerate(NORMS):
                 st[f"{n}.weight"] = self.norms[i * len(NORMS) + j].detach().float().cpu()
+            for n, k in self._kv_at[i].items():
+                st[f"{n}.weight"] = self.kv[k].detach().to(torch.bfloat16).cpu()
             path = os.path.join(out_dir, f"layer_{i:03d}.pt")
             torch.save(st, path + ".tmp")
             os.replace(path + ".tmp", path)
@@ -162,7 +177,8 @@ def seq_len(cfg: dict) -> int:
 
 
 def rows(cfg: dict, *, holdout: bool):
-    """(kind, ids) of generated rows with token ids, all files read in turn; a row is held out for
+    """(kind, ids, answer) of generated rows with token ids, all files read in turn (answer: how many
+    of the last ids are the teacher's final answer); a row is held out for
     evaluation by its own bytes (blockap.is_holdout), so stage A skips the same rows. With
     e2eqp.long_data, training rows also include long-text rows (their first long_max_len tokens)
     for long_share of the tokens; those repeat when they run out."""
@@ -184,7 +200,7 @@ def rows(cfg: dict, *, holdout: bool):
             kind, ids = item
             ids = ids[:cut]
             n_long += len(ids)
-            yield kind, ids
+            yield kind, ids, 0  # no answer: the teacher only reads
             continue
         item = next(short, None)
         if item is None:
@@ -201,7 +217,8 @@ def generated_rows(cfg: dict, *, holdout: bool):
         row = json.loads(line)
         ids = row.get("input_ids")
         if ids and len(ids) >= 2:
-            yield str(row.get("kind") or "chat"), fit_window(ids, n)
+            seq = fit_window(ids, n)  # keeps the end, so the answer stays whole as far as it fits
+            yield str(row.get("kind") or "chat"), seq, min(int(row.get("new_tokens") or 0), len(seq) - 1)
 
 
 EVAL_POOL = 4  # held-out rows read per evaluation row, before the kinds take turns
@@ -212,7 +229,7 @@ def eval_rows(cfg: dict) -> list[tuple[str, list[int]]]:
     from all files in turn, then the kinds take turns, so rare kinds and the long band count too."""
     want = int(get(cfg, "e2eqp.eval_rows", 64))
     by_kind: dict[str, list[list[int]]] = {}
-    for n, (kind, ids) in enumerate(rows(cfg, holdout=True), 1):
+    for n, (kind, ids, _answer) in enumerate(rows(cfg, holdout=True), 1):
         by_kind.setdefault(kind, []).append(ids)
         if n >= EVAL_POOL * want:
             break
@@ -225,19 +242,32 @@ def eval_rows(cfg: dict) -> list[tuple[str, list[int]]]:
 
 
 def chunks(cfg: dict, rank: int, world: int, cursor: int):
-    """This rank's chunks of training sequences, skipping the first `cursor` rows (resume)."""
+    """This rank's chunks of training sequences and their answer lengths, skipping the first
+    `cursor` rows (resume)."""
     size = int(get(cfg, "e2eqp.chunk_tokens", 262144))
-    buf, have, k = [], 0, 0
-    for k, (_kind, ids) in enumerate(rows(cfg, holdout=False)):
+    buf, answers, have, k = [], [], 0, 0
+    for k, (_kind, ids, answer) in enumerate(rows(cfg, holdout=False)):
         if k < cursor or k % world != rank:
             continue
         buf.append(ids)
+        answers.append(answer)
         have += len(ids)
         if have >= size:
-            yield buf, k + 1
-            buf, have = [], 0
+            yield buf, answers, k + 1
+            buf, answers, have = [], [], 0
     if buf:
-        yield buf, k + 1
+        yield buf, answers, k + 1
+
+
+def token_weights(mask: torch.Tensor, lengths: list[int], answers: list[int], answer_weight: float) -> torch.Tensor:
+    """Per-token KL weights of a padded batch: 1 on every real token, answer_weight on the
+    positions that predict the teacher's final answer (the token before each answer token)."""
+    w = mask.float()
+    if answer_weight != 1.0:
+        for b, (n, a) in enumerate(zip(lengths, answers, strict=True)):
+            if a > 0:
+                w[b, n - a - 1:n - 1] = answer_weight
+    return w
 
 
 def teacher_hidden(stack: Stack, seqs: list[list[int]], dev, micro: int) -> Streams:
@@ -269,6 +299,7 @@ def pad(st: Streams, batch: list[int]):
 def save_ckpt(path: str, student: Student, opt, meta: dict) -> None:
     torch.save({"scales": [p.detach().cpu() for p in student.scales],
                 "norms": [p.detach().cpu() for p in student.norms],
+                "kv": [p.detach().cpu() for p in student.kv],
                 "final_norm": student.final_norm.detach().cpu(), "opt": opt.state_dict(), "meta": meta},
                path + ".tmp")
     os.replace(path + ".tmp", path)
@@ -282,6 +313,8 @@ def load_ckpt(path: str, student: Student, opt) -> dict:
         for p, v in zip(student.norms, ck["norms"], strict=True):
             p.copy_(v)
         student.final_norm.copy_(ck["final_norm"])
+        for p, v in zip(student.kv, ck.get("kv", []), strict=True):
+            p.copy_(v)
     opt.load_state_dict(ck["opt"])
     return ck["meta"]
 
@@ -360,9 +393,11 @@ def main(argv=None) -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (tests)")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="override a config value, e.g. e2eqp.lr=2e-5 (repeatable)")
     args = ap.parse_args(argv)
     with open(args.config, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+        cfg = apply_overrides(yaml.safe_load(f), args.set)
     signal.signal(signal.SIGTERM, lambda *_: STOP.update(flag=True))
     dist = Dist()
     dev = dist.device
@@ -371,11 +406,15 @@ def main(argv=None) -> int:
     os.makedirs(out_dir, exist_ok=True)
     stack = Stack(get(cfg, "paths.teacher"), dev, dtype=torch.float32 if get(cfg, "blockap.fp32", False)
                   else torch.bfloat16, **stack_options(cfg))
-    student = Student(stack, state_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)))
+    student = Student(stack, state_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)),
+                      train_kv=bool(get(cfg, "e2eqp.train_kv", False)))
     lr = float(get(cfg, "e2eqp.lr", 1e-5))
-    opt = torch.optim.AdamW([{"params": list(student.scales), "lr": lr},
-                            {"params": [*student.norms, student.final_norm],
-                             "lr": float(get(cfg, "e2eqp.lr_norms", lr))}], betas=(0.9, 0.95), weight_decay=0.0)
+    groups = [{"params": list(student.scales), "lr": lr},
+              {"params": [*student.norms, student.final_norm], "lr": float(get(cfg, "e2eqp.lr_norms", lr))}]
+    if len(student.kv):
+        groups.append({"params": list(student.kv), "lr": float(get(cfg, "e2eqp.lr_kv", 5e-6))})
+    opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), weight_decay=0.0)
+    answer_weight = float(get(cfg, "e2eqp.answer_weight", 1.0))
     base_lrs = [g["lr"] for g in opt.param_groups]
     ckpt_path = os.path.join(out_dir, "e2eqp.pt")
     meta = {"step": 0, "cursor": 0, "tokens": 0}
@@ -394,7 +433,7 @@ def main(argv=None) -> int:
     last_save, t0, tokens0 = time.monotonic(), time.monotonic(), meta["tokens"]
     params = student.params()
     done = False
-    pending, local_tokens = 0, 0  # micro-batches and this rank's tokens since the last step
+    pending, local_tokens, local_weight = 0, 0, 0.0  # since the last step: micro-batches, tokens, KL weight
     opt.zero_grad(set_to_none=False)
     data = chunks(cfg, dist.rank, dist.world, meta["cursor"])
     while True:
@@ -402,7 +441,7 @@ def main(argv=None) -> int:
         # some rank has no rows left, or was told to stop: check before the long teacher pass
         if dist.min_int(0 if item is None or STOP["flag"] else 1) == 0:
             break
-        seqs, next_cursor = item
+        seqs, answers, next_cursor = item
         st = teacher_hidden(stack, seqs, dev, micro)
         batches = length_batches(st.lengths, micro)
         n = dist.min_int(len(batches))
@@ -410,32 +449,35 @@ def main(argv=None) -> int:
         for batch in batches[:n]:
             ids, attn = pad(st, batch)
             t_h, mask = st.gather(st.x_t, batch, dev)
+            weights = token_weights(mask, [st.lengths[j] for j in batch], [answers[j] for j in batch], answer_weight)
             s_h = student.forward(ids, attn)
-            kl = losses.kd_kl(s_h, t_h, mask=mask, s_head=stack.head, t_head=stack.head)
+            kl = losses.kd_kl(s_h, t_h, mask=weights, s_head=stack.head, t_head=stack.head)
             if not math.isfinite(kl.item()):
                 raise FloatingPointError(f"non-finite KL at step {meta['step']}")
-            n_tok = int(mask.sum().item())
-            # summed over tokens here and divided by the step's tokens below: every token of a step
-            # weighs the same, so a long row counts by its length, not as one more micro-batch
-            (kl * n_tok).backward()
+            n_w = float(weights.sum().item())
+            # summed over tokens here and divided by the step's total below: every token of a step
+            # weighs the same (answers answer_weight), so a long row counts by its length
+            (kl * n_w).backward()
             pending += 1
-            local_tokens += n_tok
+            local_tokens += int(mask.sum().item())
+            local_weight += n_w
             if pending < accum:  # every rank runs the same micro-batches, so they step together
                 continue
             # summed over the ranks, so every rank sees the same count and stops at the same step
             step_tokens = int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())
+            step_weight = float(dist.all_sum(torch.tensor([local_weight], dtype=torch.float64, device=dev)).item())
             # the schedule runs on tokens: steps with long rows hold more of them
             for g, base in zip(opt.param_groups, base_lrs, strict=True):
                 g["lr"] = base * lr_at(meta["tokens"] + step_tokens - 1, budget)
             grads = [p.grad for p in params if p.grad is not None]
             dist.all_mean(grads)
-            torch._foreach_mul_(grads, dist.world / max(step_tokens, 1))
+            torch._foreach_mul_(grads, dist.world / max(step_weight, 1e-9))
             gnorm = torch.nn.utils.clip_grad_norm_(params, float(get(cfg, "e2eqp.clip", 1.0)))
             opt.step()
             opt.zero_grad(set_to_none=False)
             meta["step"] += 1
             meta["tokens"] += step_tokens
-            pending, local_tokens = 0, 0
+            pending, local_tokens, local_weight = 0, 0, 0.0
             if meta["step"] % int(get(cfg, "e2eqp.log_every", 10)) == 0:
                 rate = (meta["tokens"] - tokens0) / max(time.monotonic() - t0, 1e-9)
                 eta = (budget - meta["tokens"]) / max(rate, 1e-9) / 3600

@@ -231,15 +231,15 @@ def test_held_out_rows_are_disjoint_and_evaluation_spreads_over_files_and_kinds(
         f.writelines(json.dumps({"kind": "agent", "input_ids": torch.randint(3, 256, (300,), generator=g).tolist()}) + "\n" for _ in range(30))
     cfg = {"e2eqp": {"data": str(tmp_path / "rows*.jsonl"), "max_len": 128, "micro_tokens": 64,
                      "holdout_every": 3, "eval_rows": 8}}
-    train = [ids for _k, ids in e2eqp.rows(cfg, holdout=False)]
-    held = [ids for _k, ids in e2eqp.rows(cfg, holdout=True)]
+    train = [ids for _k, ids, _a in e2eqp.rows(cfg, holdout=False)]
+    held = [ids for _k, ids, _a in e2eqp.rows(cfg, holdout=True)]
     assert train and held and len(train) + len(held) == 90
     assert not {tuple(x) for x in train} & {tuple(x) for x in held}
     assert max(len(x) for x in train + held) == 64  # capped at the micro-batch, not max_len
     ev = e2eqp.eval_rows(cfg)
     assert len(ev) == 8 and {k for k, _ in ev} == {"agent", "chat", "code", "math"}
     assert [ids for _k, ids in ev] == [ids for _k, ids in e2eqp.eval_rows(cfg)]  # every rank picks the same
-    chunked = [ids for buf, _ in e2eqp.chunks({"e2eqp": {**cfg["e2eqp"], "chunk_tokens": 100}}, 0, 1, 0)
+    chunked = [ids for buf, _a, _ in e2eqp.chunks({"e2eqp": {**cfg["e2eqp"], "chunk_tokens": 100}}, 0, 1, 0)
                for ids in buf]
     assert chunked == train
     # stage A skips the held-out rows and reads only a few times the tokens it needs

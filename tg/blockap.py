@@ -489,6 +489,30 @@ def advance(stack: Stack, i: int, streams: Streams, buf: torch.Tensor, params: d
         streams.scatter(buf, batch, y)
 
 
+def apply_overrides(cfg: dict, pairs: list[str]) -> dict:
+    """cfg with KEY=VALUE overrides applied (dotted keys, YAML values), for sweeps without editing
+    the config file: --set blockap.lr_weights=1e-4 --set blockap.epochs=3."""
+    import yaml
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"--set needs KEY=VALUE, got {pair!r}")
+        node = cfg
+        *parents, last = key.split(".")
+        for part in parents:
+            node = node.setdefault(part, {})
+            if not isinstance(node, dict):
+                raise SystemExit(f"--set {key}: {part} is not a section")
+        parsed = yaml.safe_load(value)
+        if isinstance(parsed, str):  # YAML 1.1 reads 1e-4 (no dot) as a string
+            try:
+                parsed = float(parsed)
+            except ValueError:
+                pass
+        node[last] = parsed
+    return cfg
+
+
 def stack_options(cfg: dict) -> dict:
     """Stack's attention implementation and long-sequence settings (configs: `stack:`)."""
     return {"attention": get(cfg, "stack.attention", "auto"),
@@ -529,10 +553,12 @@ def main(argv=None) -> int:
     import yaml
     ap = argparse.ArgumentParser(description="Block-AP stage of the single-machine pipeline")
     ap.add_argument("--config", required=True)
-    ap.add_argument("--layers", type=int, default=0, help="stop after this many layers (tests)")
+    ap.add_argument("--layers", type=int, default=0, help="stop after this many layers (tests, sweeps)")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="override a config value, e.g. blockap.lr_weights=1e-4 (repeatable)")
     args = ap.parse_args(argv)
     with open(args.config, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+        cfg = apply_overrides(yaml.safe_load(f), args.set)
     signal.signal(signal.SIGTERM, lambda *_: STOP.update(flag=True))
     dist = Dist()
     state_dir = get(cfg, "paths.state")

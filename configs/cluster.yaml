@@ -60,3 +60,6 @@ e2eqp:
   long_max_len: 32768            # their first 32K tokens; each layer input waits in pinned host memory
   long_eval_len: 131072          # forward-only KL by position (0-4K, 4K-32K, 32K-128K) on held-out long text
   long_eval_rows: 8
+  answer_weight: 1.0             # >1 weighs the positions that predict the teacher's final answer more
+  train_kv: false                # true: also tune k_proj/v_proj (kept in full precision) at lr_kv;
+  lr_kv: 5.0e-6                  #   +2.8 GB on the GPU, so with long_max_len 16384
