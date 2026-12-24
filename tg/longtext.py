@@ -29,6 +29,7 @@ import io
 import json
 import os
 import re
+import ssl
 import sys
 import tarfile
 import time
@@ -65,6 +66,12 @@ BOOKS = [
 ]
 EVAL_1M = ("cpython", "go", "postgres", "guava")  # sources that also give a ~1M-token document
 HOLDOUT_BOOKS = ("middlemarch", "bleak-house")
+GUTENBERG_HOSTS = ("www.gutenberg.org", "gutenberg.pglaf.org")  # the site, then its main mirror
+EVAL_ROOM = 16384  # tokens a 1M evaluation document leaves free for a question and an answer
+
+
+def room(eval_tokens: int) -> int:
+    return min(EVAL_ROOM, eval_tokens // 8)
 
 CODE_EXT = {".py", ".pyi", ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".go", ".rs", ".ts", ".tsx", ".js",
             ".jsx", ".mjs", ".java", ".kt", ".cs", ".rb", ".php", ".jl", ".lua", ".sql", ".sh", ".md",
@@ -89,11 +96,24 @@ def fetch(url: str, tries: int = 3, timeout: int = 180) -> bytes:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
         except OSError as e:
-            if k == tries - 1:
-                raise
+            reason = getattr(e, "reason", e)
+            if k == tries - 1 or isinstance(reason, ssl.SSLCertVerificationError) or getattr(e, "code", 0) == 404:
+                raise  # a certificate or a missing file will not change on retry
             print(f"  retrying {url}: {e}", file=sys.stderr, flush=True)
             time.sleep(5 * (k + 1))
     raise AssertionError("unreachable")
+
+
+def fetch_any(urls: list[str], get=None) -> bytes:
+    """The first of `urls` that can be fetched (a host and its mirror)."""
+    get = get or fetch
+    for k, url in enumerate(urls):
+        try:
+            return get(url)
+        except OSError:
+            if k == len(urls) - 1:
+                raise
+    raise OSError("no urls")
 
 
 def keep_file(path: str, size: int) -> bool:
@@ -182,9 +202,45 @@ def book_prompt(name: str, text: str) -> str:
             f"about it afterwards.\n\n{text}")
 
 
+def eval_tail(tok, name: str, repo: str, tag: str, files: list, eval_tokens: int, *, keep: int):
+    """The files at the end of the tree that make one document of just under the context limit
+    (room left for a question and its answer), and its token ids; they are removed from `files`,
+    which keeps at least `keep` characters for training. ([], None) when the repository is too
+    small for a document of at least half the context."""
+    limit = eval_tokens - room(eval_tokens)
+    sizes = [len(file_block(*f)) for f in files]
+    total, take, have = sum(sizes), 0, 0
+    while take < len(files) - 1 and have < limit * 5 and total - have - sizes[-1 - take] >= keep:
+        have += sizes[-1 - take]  # generous at 5 characters a token; trimmed to the limit below
+        take += 1
+    tail, ids = files[len(files) - take:], None
+    for _ in range(10):
+        if not tail:
+            break
+        ids = render(tok, code_prompt(name, repo, tag, tail))
+        if len(ids) <= limit:
+            break
+        have = sum(len(file_block(*f)) for f in tail)
+        target = have * limit / len(ids) * 0.998
+        while len(tail) > 1 and have > target:  # whole files off the front, by size
+            have -= len(file_block(*tail[0]))
+            tail = tail[1:]
+    if not tail or ids is None or not limit // 2 <= len(ids) <= limit:
+        return [], None
+    del files[len(files) - len(tail):]  # the files cut from the front go back to training
+    return tail, ids
+
+
+def interleave(groups: list[list]) -> list:
+    """The items of all groups in one list, each group spread evenly over it, in its own order."""
+    keyed = [((j + 0.5) / len(g), n, item) for n, g in enumerate(groups) for j, item in enumerate(g)]
+    return [item for *_, item in sorted(keyed, key=lambda t: (t[0], t[1]))]
+
+
 def render(tok, content: str) -> list[int]:
+    # current_date "" drops the date line, which would otherwise be the day of the build
     ids = tok.apply_chat_template([{"role": "user", "content": content}], add_generation_prompt=True,
-                                  tokenize=True)
+                                  tokenize=True, current_date="")
     if not isinstance(ids, list) and hasattr(ids, "input_ids"):
         ids = ids["input_ids"]
     return list(ids)
@@ -194,7 +250,7 @@ def settings(doc_tokens: int, docs_per_repo: int, eval_tokens: int) -> dict:
     return {"repos": REPOS, "books": BOOKS, "eval_1m": EVAL_1M, "holdout_books": HOLDOUT_BOOKS,
             "doc_tokens": doc_tokens,
             "docs_per_repo": docs_per_repo, "eval_tokens": eval_tokens, "max_file": MAX_FILE,
-            "max_line": MAX_LINE, "version": 1}
+            "max_line": MAX_LINE, "eval_room": EVAL_ROOM, "version": 4}
 
 
 def build(tok, out_dir: str, *, doc_tokens: int = 160_000, docs_per_repo: int = 5,
@@ -204,62 +260,66 @@ def build(tok, out_dir: str, *, doc_tokens: int = 160_000, docs_per_repo: int = 
     conf = settings(doc_tokens, docs_per_repo, eval_tokens)
     built, skipped, n_rows, n_tokens = [], [], 0, 0
     tmp = os.path.join(out_dir, "long-00.jsonl.tmp")
-    with open(tmp, "w", encoding="utf-8") as out:
-        def emit(row_id, kind, source, licence, holdout, content):
-            nonlocal n_rows, n_tokens
-            ids = render(tok, content)
-            row = {"id": row_id, "kind": kind, "source": source, "licence": licence, "holdout": holdout,
-                   "n_tokens": len(ids), "input_ids": ids}
-            out.write(json.dumps(row, separators=(",", ":")) + "\n")
-            if holdout:
-                with open(os.path.join(out_dir, "eval", f"{row_id.replace(':', '_')}.txt"), "w",
-                          encoding="utf-8") as f:
-                    f.write(content)
-            n_rows += 1
-            n_tokens += len(ids)
-            return len(ids)
+    lines: dict[tuple[str, str], list[str]] = {}  # per (kind, source), written round-robin at the end
+    def emit(row_id, kind, source, licence, holdout, content, ids=None):
+        nonlocal n_rows, n_tokens
+        ids = render(tok, content) if ids is None else ids
+        row = {"id": row_id, "kind": kind, "source": source, "licence": licence, "holdout": holdout,
+               "n_tokens": len(ids), "input_ids": ids}
+        lines.setdefault((kind, source), []).append(json.dumps(row, separators=(",", ":")) + "\n")
+        if holdout:
+            with open(os.path.join(out_dir, "eval", f"{row_id.replace(':', '_')}.txt"), "w",
+                      encoding="utf-8") as f:
+                f.write(content)
+        n_rows += 1
+        n_tokens += len(ids)
+        return len(ids)
 
-        for name, repo, tag, licence in repos:
-            url = f"https://codeload.github.com/{repo}/tar.gz/refs/tags/{tag}"
-            try:
-                archive = get(url)
-            except OSError as e:
-                skipped.append({"source": name, "error": str(e)})
-                print(f"skipping {name}: {e}", file=sys.stderr, flush=True)
-                continue
-            files = repo_files(archive)
-            tail = []
-            if name in EVAL_1M:  # the end of the tree is kept apart for one ~1M-token document
-                need, have = int(eval_tokens * CHARS_PER_TOKEN * 0.97), 0
-                while files and have < need and len(files) > 1:
-                    tail.insert(0, files.pop())
-                    have += len(file_block(*tail[0]))
-                if have < need:
-                    files, tail = files + tail, []
-            runs = stretches(files, int(doc_tokens * CHARS_PER_TOKEN), docs_per_repo)
-            sizes = []
-            for k, run in enumerate(runs):  # the last stretch is held out
-                sizes.append(emit(f"long:{name}:{k}", "long_code", name, licence, k == len(runs) - 1,
-                                  code_prompt(name, repo, tag, run)))
-            if tail:
-                sizes.append(emit(f"long:{name}:1m", "long_code", name, licence, True,
-                                  code_prompt(name, repo, tag, tail)))
-            built.append({"source": name, "url": url, "sha256": hashlib.sha256(archive).hexdigest(),
-                          "files": len(files), "documents": sizes})
-            print(f"{name}: {len(files)} files, documents of {sizes} tokens", flush=True)
-        for name, number in books:
-            url = f"https://www.gutenberg.org/cache/epub/{number}/pg{number}.txt"
-            try:
-                text = strip_gutenberg(get(url).decode("utf-8", errors="replace"))
-            except OSError as e:
-                skipped.append({"source": name, "error": str(e)})
-                print(f"skipping {name}: {e}", file=sys.stderr, flush=True)
-                continue
-            text = text[: int(eval_tokens * CHARS_PER_TOKEN)]
-            size = emit(f"long:{name}", "long_book", name, "public domain (Project Gutenberg)",
-                        name in HOLDOUT_BOOKS, book_prompt(name, text))
-            built.append({"source": name, "url": url, "documents": [size]})
-            print(f"{name}: {size} tokens", flush=True)
+    for name, repo, tag, licence in repos:
+        url = f"https://codeload.github.com/{repo}/tar.gz/refs/tags/{tag}"
+        try:
+            archive = get(url)
+        except OSError as e:
+            skipped.append({"source": name, "error": str(e)})
+            print(f"skipping {name}: {e}", file=sys.stderr, flush=True)
+            continue
+        files = repo_files(archive)
+        tail, tail_ids = (eval_tail(tok, name, repo, tag, files, eval_tokens,
+                                    keep=int(docs_per_repo * doc_tokens * CHARS_PER_TOKEN * 1.5))
+                          if name in EVAL_1M else ([], None))
+        runs = stretches(files, int(doc_tokens * CHARS_PER_TOKEN), docs_per_repo)
+        sizes = []
+        for k, run in enumerate(runs):  # the last stretch is held out
+            sizes.append(emit(f"long:{name}:{k}", "long_code", name, licence, k == len(runs) - 1,
+                              code_prompt(name, repo, tag, run)))
+        if tail:
+            sizes.append(emit(f"long:{name}:1m", "long_code", name, licence, True,
+                              code_prompt(name, repo, tag, tail), tail_ids))
+        built.append({"source": name, "url": url, "sha256": hashlib.sha256(archive).hexdigest(),
+                      "bytes": len(archive), "files": len(files), "documents": sizes})
+        print(f"{name}: {len(files)} files, documents of {sizes} tokens", flush=True)
+    for name, number in books:
+        urls = [f"https://{host}/cache/epub/{number}/pg{number}.txt" for host in GUTENBERG_HOSTS]
+        url = urls[0]
+        try:
+            text = strip_gutenberg(fetch_any(urls, get).decode("utf-8", errors="replace"))
+        except OSError as e:
+            skipped.append({"source": name, "error": str(e)})
+            print(f"skipping {name}: {e}", file=sys.stderr, flush=True)
+            continue
+        text = text[: int((eval_tokens - room(eval_tokens)) * CHARS_PER_TOKEN)]
+        size = emit(f"long:{name}", "long_book", name, "public domain (Project Gutenberg)",
+                    name in HOLDOUT_BOOKS, book_prompt(name, text))
+        built.append({"source": name, "url": url, "documents": [size]})
+        print(f"{name}: {size} tokens", flush=True)
+    # one document of every source in turn, books spread evenly among the repositories, so that
+    # a prefix of the file (stage A takes about 16 rows) mixes the sources and the two kinds
+    order = interleave([[key for key in lines if key[0] == kind] for kind in ("long_code", "long_book")])
+    with open(tmp, "w", encoding="utf-8") as out:
+        for k in range(max((len(v) for v in lines.values()), default=0)):
+            for key in order:
+                if k < len(lines[key]):
+                    out.write(lines[key][k])
     os.replace(tmp, os.path.join(out_dir, "long-00.jsonl"))
     manifest = {"settings": conf, "rows": n_rows, "tokens": n_tokens, "built": built, "skipped": skipped}
     with open(os.path.join(out_dir, "MANIFEST.json"), "w", encoding="utf-8") as f:

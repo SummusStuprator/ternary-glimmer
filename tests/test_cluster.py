@@ -361,7 +361,7 @@ def test_cluster_job_export_copies_the_student(tmp_path):
         (state / "e2e" / name).write_text("x")
     (state / "layer_000.json").write_text("{}")
     (tmp_path / "ckpt" / "long").mkdir()
-    (tmp_path / "ckpt" / "long" / "long-00.jsonl").write_text("")  # long text built by an earlier stage
+    (tmp_path / "ckpt" / "long" / "long-00.jsonl").write_text("{}\n")  # long text built by an earlier stage
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {**os.environ, "STAGE": "export", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
            "KRATER_OUTPUT_DIR": str(tmp_path / "out"), "PYTHON": sys.executable, "NGPU": "1",

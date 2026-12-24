@@ -24,7 +24,7 @@ From: nvidia/cuda:12.8.1-runtime-ubuntu24.04
     python3 -m venv /opt/venv
     /opt/venv/bin/pip install --no-cache-dir torch==2.16.0 --index-url https://download.pytorch.org/whl/cu128
     /opt/venv/bin/pip install --no-cache-dir transformers==5.27.1 safetensors==0.8.0 huggingface_hub==2.8.0 \
-        pyyaml==6.0.5 numpy==2.5.5
+        pyyaml==6.0.5 numpy==2.5.5 jinja2==3.1.6
     find /opt/tg -name __pycache__ -prune -exec rm -rf {} +
     chmod 755 /opt/tg/scripts/cluster_job.sh
 
@@ -39,7 +39,7 @@ From: nvidia/cuda:12.8.1-runtime-ubuntu24.04
     exec /opt/tg/scripts/cluster_job.sh "$@"
 
 %test
-    /opt/venv/bin/python -c "import torch, transformers, safetensors, yaml; from tg import blockap, e2eqp, stream; print('python ok')"
+    /opt/venv/bin/python -c "import torch, transformers, safetensors, yaml, jinja2, tokenizers; from tg import blockap, e2eqp, longtext, stream; import torch.nn.attention.varlen; print('python ok')"
 
 %help
     Trains the ternary student of Muse Glimmer 1.5 30B on one machine: STAGE=blockap, e2eqp, eval or export.

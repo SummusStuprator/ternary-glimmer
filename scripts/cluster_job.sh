@@ -68,7 +68,7 @@ fi
 
 run_cfg="$STATE_DIR/../cluster-run.yaml"
 long_rows=""
-[ "$LONG_TEXT" != 0 ] && [ -f "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
+[ "$LONG_TEXT" != 0 ] && [ -s "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
 "$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" <<'PY'
 import sys
 import yaml
