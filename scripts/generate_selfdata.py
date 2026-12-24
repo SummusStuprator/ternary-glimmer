@@ -1920,7 +1920,7 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
     def submit(ask):
         return pool.submit(complete, ask, sampling)
 
-    finished, active = None, collections.deque()
+    finished, active, drain_end = None, collections.deque(), None
     try:
         while True:
             while finished is None and len(active) < workers * 4:
@@ -1944,6 +1944,10 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                 for live in list(active):
                     if live.fut.cancel():
                         active.remove(live)
+                drain_end = drain_end or time.monotonic() + DRAIN_SECONDS
+                if active and time.monotonic() > drain_end:
+                    writer.notes["answers dropped after the drain limit"] += len(active)
+                    return finished
                 if not active:
                     return finished
             if not active:
@@ -2299,6 +2303,10 @@ class _RequestPool:
         return fut
 
 
+# After the time limit, answers in progress get at most this long to finish; the rest are dropped.
+DRAIN_SECONDS = 15 * 60
+
+
 def run_server(args, writer, items, sample, stop_ids, out_of_time):
     props = wait_for_server(args.server_url, args.server_wait)
     fit_slot(args, props)
@@ -2312,6 +2320,7 @@ def run_server(args, writer, items, sample, stop_ids, out_of_time):
     pool = _RequestPool(workers)
     pending: collections.deque = collections.deque()
     finished = None  # True: target reached, False: time limit, None: prompts exhausted
+    drain_end = None
     try:
         while True:
             while finished is None and len(pending) < workers * 4:
@@ -2331,6 +2340,10 @@ def run_server(args, writer, items, sample, stop_ids, out_of_time):
             if finished is not None:  # drop queued requests; answers already being written are kept
                 while pending and pending[-1][0].cancel():
                     pending.pop()
+                drain_end = drain_end or time.monotonic() + DRAIN_SECONDS
+                if pending and time.monotonic() > drain_end:
+                    writer.notes["answers dropped after the drain limit"] += len(pending)
+                    return finished
             if not pending:
                 return finished
             fut, ids, meta = pending[0]

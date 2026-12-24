@@ -815,3 +815,34 @@ def test_every_built_job_runs_through_its_flow(tmp_path):
     assert not [k for k in ctx.notes if k.startswith("jobs failed")]
     assert {"single", "chain", "agentcut", "self", "persona", "doctask"} <= set(by_type)
     assert by_type["self"] > 1
+
+
+def test_pack_mode_gives_up_on_answers_that_outlast_the_drain_limit(tmp_path, monkeypatch):
+    import threading
+    import time
+    packs = tmp_path / "packs"
+    write_packs(packs, {"a": [job("a", k) for k in range(3)]})
+    hang, started = threading.Event(), []
+
+    def complete(url, ids, max_tokens, sampling, stop_ids, seed, timeout=0):
+        started.append(seed)
+        hang.wait(10)  # a long answer still being written
+        return list(b"to=user<|message|>Done.<|eot|>") + [7], "stop", 0
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 2})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    monkeypatch.setattr(generate, "DRAIN_SECONDS", 0.3)
+    args = SimpleNamespace(dry_run=0, packs=str(packs), mix="a:1", seed=0, shard=0, num_shards=1,
+                           server_url="test", server_wait=1, concurrency=2, progress_every=0.05,
+                           request_timeout=5, efforts_by_kind="{}", max_new_by_effort="{}",
+                           backend="llama-server", template_kwargs="{}", max_model_len=4096,
+                           max_new=64, strength_key="reasoning_effort", band="all", samples=1)
+    path = tmp_path / "shard"
+    t0 = time.monotonic()
+    with path.open("w") as out:
+        writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
+        assert generate.run_pack_mode(args, TemplateTokenizer(), writer, {"temperature": 1.0}, [7],
+                                      lambda: len(started) >= 2) is False
+    hang.set()
+    assert time.monotonic() - t0 < 5
+    assert writer.notes["answers dropped after the drain limit"] >= 1

@@ -131,7 +131,7 @@ Every minute it prints a line like this one:
 shard 0: 1.2M / 3.0M tokens | 1,150 generated + 310 prompt tok/s over the last 5 min, 1,090 + 300 since start | 26 min left
 ```
 
-The generated tokens per second is the number to multiply by the machine count. At the time limit the run stops taking new prompts and finishes the answers already in progress, which can take a few minutes. Whatever it wrote stays in the shard, and the next run of the same shard continues from there. On a machine with two RTX 3090s, the defaults (`SPLIT_MODE=layer`, `PARALLEL=64`) gave about 530 generated tokens per second. `PARALLEL=128` was no faster, and `SPLIT_MODE=row` does not work with this model.
+The generated tokens per second is the number to multiply by the machine count. At the time limit the run stops taking new prompts and finishes the answers already in progress, for at most 15 minutes. Leave that much room before the job's own end. Whatever it wrote stays in the shard, and the next run of the same shard continues from there. On a machine with two RTX 3090s, the defaults (`SPLIT_MODE=layer`, `PARALLEL=64`) gave about 530 generated tokens per second. `PARALLEL=128` was no faster, and `SPLIT_MODE=row` does not work with this model.
 
 `PARALLEL` and `CTX_TOTAL` trade speed against memory. `llama-server` pauses and later recomputes a sequence when the shared KV cache is full, so more parallel sequences than the cache can hold costs time, not correctness. If the server fails to start, the launcher prints the end of its log. That usually means `CTX_TOTAL` is too large for the free memory.
 
