@@ -10,7 +10,10 @@ dataset ever touches this machine), writes the packs to a Modal volume and
 then copies them to `--out` here. A full build takes several hours: with
 `--detach` it keeps running if this machine sleeps or loses the connection
 (then fetch it later), and every finished source is cached on the volume, so a
-preempted or repeated build redoes only what is missing. All registry sources
+repeated build redoes only what is missing. The builder runs on non-preemptible
+capacity (three times the CPU and memory price): a preempted container restarts
+every unfinished source from the beginning, and the largest sources stream for
+hours, so a preemptible build could restart for ever. All registry sources
 are public; to read a gated one, create a Modal secret holding HF_TOKEN and
 put its name in the `TG_HF_SECRET` environment variable before `modal run`.
 """
@@ -46,7 +49,7 @@ app = modal.App(APP, image=image)
 # Modal bills the greater of the request and the use, so request little and allow a lot: the
 # builder is mostly waiting on the network, with bursts of image decoding.
 @app.function(volumes={PACKS: packs_vol, HF: hf_vol}, timeout=12 * 3600, cpu=(2.0, 16.0),
-              memory=(16384, 98304),
+              memory=(16384, 98304), nonpreemptible=True,
               secrets=[modal.Secret.from_name(HF_SECRET)] if HF_SECRET else [])
 def build(tag: str, registry: str, only: str, scale: float, seed: int, workers: int) -> list[str]:
     """Run the builder into /packs/<tag> (emptied first); return the files written."""
