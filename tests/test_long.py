@@ -157,34 +157,39 @@ def test_stage_b_rows_take_long_text_for_their_share_and_repeat_it(tmp_path):
     assert len(list(e2eqp.rows(cfg, holdout=False))) == 200
 
 
-def test_stage_b_chunks_pair_long_rows_across_ranks_and_balance_the_rest(tmp_path):
+@pytest.mark.parametrize("share", [0.25, 0.04])
+def test_stage_b_chunks_pair_long_rows_across_ranks_and_balance_the_rest(tmp_path, share):
+    import collections
     write_rows(tmp_path / "rows-00.jsonl", n=300)
     write_long(tmp_path / "long-00.jsonl", n=7, length=300, holdout={0})
     cfg = {"e2eqp": {"data": str(tmp_path / "rows-*.jsonl"), "max_len": 64, "micro_tokens": 64,
-                     "holdout_every": 0, "long_data": str(tmp_path / "long-*.jsonl"), "long_share": 0.25,
+                     "holdout_every": 0, "long_data": str(tmp_path / "long-*.jsonl"), "long_share": share,
                      "long_max_len": 120, "chunk_tokens": 500}}
     every = list(e2eqp.rows(cfg, holdout=False))
     ranks = [list(e2eqp.chunks(cfg, r, 2, 0)) for r in range(2)]
     assert len(ranks[0]) == len(ranks[1]) > 3
-    assert any(c[3] for c in ranks[0]) and not all(c[3] for c in ranks[0])
-    seen = []
+    seen, mixed = [], 0
     for a, b in zip(*ranks, strict=True):
-        assert a[2] == b[2] and a[3] == b[3]  # same cursor and kind of chunk on both ranks
-        if a[3]:  # long rows only, as many on each rank
-            assert 0 < len(a[0]) == len(b[0]) <= 500 // 120 and all(len(x) == 120 for x in a[0] + b[0])
-        else:  # short rows only, the ranks within one row of each other in tokens
-            assert all(len(x) <= 64 for x in a[0] + b[0])
-            assert abs(sum(map(len, a[0])) - sum(map(len, b[0]))) <= 64
+        assert a[2] == b[2]  # the same cursor on both ranks
+        long_a, long_b = (sum(len(x) > 64 for x in r[0]) for r in (a, b))
+        assert long_a == long_b  # as many long rows on each rank
+        mixed += long_a > 0 and len(a[0]) > long_a
+        assert abs(sum(map(len, a[0])) - sum(map(len, b[0]))) <= 64  # within a row of each other
+        if share > 0.1:  # chunk_tokens per rank, past it by a row at most (rare long rows: more)
+            assert sum(map(len, a[0] + b[0])) < 2 * 500 + 120
         seen += a[0] + b[0]
-    import collections
+    assert mixed  # long rows share chunks with the short ones
     rows_once, got = collections.Counter(tuple(ids) for _k, ids, _a in every), collections.Counter(map(tuple, seen))
     assert not got - rows_once and sum((rows_once - got).values()) <= 1  # each row once, but one unpaired
-    # resumed at a chunk's cursor: nothing after that row is lost
+    # resumed at a chunk's cursor: exactly the rows from there on, none twice
     mid = ranks[0][2][2]
-    resumed = [x for c in e2eqp.chunks(cfg, 0, 2, mid) for x in c[0]] + \
-        [x for c in e2eqp.chunks(cfg, 1, 2, mid) for x in c[0]]
-    later = [tuple(ids) for k, (_kind, ids, _a) in enumerate(every) if k >= mid]
-    assert len(set(later) - {tuple(x) for x in resumed}) <= 2 * (500 // 120)
+    resumed = [x for r in range(2) for c in e2eqp.chunks(cfg, r, 2, mid) for x in c[0]]
+    later = collections.Counter(tuple(ids) for k, (_kind, ids, _a) in enumerate(every) if k >= mid)
+    got = collections.Counter(map(tuple, resumed))
+    assert not got - later and sum((later - got).values()) <= 1
+    # nothing from before the cursor comes again (short rows are unique; long text repeats)
+    before = {tuple(x) for c in ranks[0][:2] + ranks[1][:2] for x in c[0] if len(x) <= 64}
+    assert before and not before & set(got)
 
 
 def test_position_buckets():

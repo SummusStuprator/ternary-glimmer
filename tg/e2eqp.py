@@ -247,55 +247,51 @@ def eval_rows(cfg: dict) -> list[tuple[str, list[int]]]:
 
 
 def chunks(cfg: dict, rank: int, world: int, cursor: int):
-    """This rank's chunks of training sequences: (sequences, answer lengths, resume cursor, long).
+    """This rank's chunks of training sequences: (sequences, answer lengths, resume cursor).
 
-    Every rank reads every row from `cursor` on and makes the same decisions, so the ranks stay
-    in step. Rows of up to a micro-batch are dealt out in order, each to the rank that holds the
-    fewest tokens, until every rank has about chunk_tokens. Longer rows (long text) form chunks of
-    their own with the same number on every rank, so the ranks run their long rows side by side:
-    none waits on the other or drops batches the teacher has already run. The cursor is the first
-    row not yet in a chunk (a resumed run may see a few rows of the other kind twice)."""
-    size = int(get(cfg, "e2eqp.chunk_tokens", 262144))
+    Every rank reads every row from `cursor` on and cuts the same chunks. Rows longer than a
+    micro-batch (long text) are dealt out in turn, so each rank holds as many of them; then the
+    other rows go, in order, to the rank holding the fewest tokens, which evens the ranks out
+    to within a row. A chunk ends once it holds chunk_tokens per rank; if its long rows do not
+    pair up, it ends before the unpaired ones and the next chunk starts with them. Either way the
+    cursor is the first row of the next chunk, so a resumed run repeats nothing. (When long rows
+    are too rare to pair within half a chunk, a chunk reads on until they do.) At the end of the
+    data, long rows beyond a multiple of the rank count are left out."""
+    size = int(get(cfg, "e2eqp.chunk_tokens", 262144)) * world
     micro = int(get(cfg, "e2eqp.micro_tokens", 4096))
-    per_rank = max(1, size // int(get(cfg, "e2eqp.long_max_len", 32768)))
-    short, longs, short_tokens, k = [], [], 0, cursor - 1
 
-    def deal(items, by_tokens):
+    def deal(items):
+        """Long rows in turn, then each other row to the rank with the fewest tokens so far."""
         loads, buf, answers = [0] * world, [], []
-        for j, (_k, ids, answer) in enumerate(items):
-            r = min(range(world), key=lambda q: (loads[q], q)) if by_tokens else j % world
+        longs = [x for x in items if len(x[0]) > micro]
+        for j, (ids, answer) in enumerate(longs + [x for x in items if len(x[0]) <= micro]):
+            r = j % world if j < len(longs) else min(range(world), key=lambda q: (loads[q], q))
             loads[r] += len(ids)
             if r == rank:
                 buf.append(ids)
                 answers.append(answer)
         return buf, answers
 
-    def first(items, default):
-        return min((k_ for k_, _ids, _a in items), default=default)
-
+    items, first, have, k = [], cursor, [0], cursor - 1  # have[j]: tokens in items[:j]
     for k, (_kind, ids, answer) in enumerate(rows(cfg, holdout=False)):
         if k < cursor:
             continue
-        if len(ids) > micro:
-            longs.append((k, ids, answer))
-            if len(longs) >= world * per_rank:
-                buf, answers = deal(longs, False)
-                longs = []
-                yield buf, answers, first(short, k + 1), True
-        else:
-            short.append((k, ids, answer))
-            short_tokens += len(ids)
-            if short_tokens >= size * world:
-                buf, answers = deal(short, True)
-                short, short_tokens = [], 0
-                yield buf, answers, first(longs, k + 1), False
-    # what is left, where every rank gets some of it (long rows: the same number)
-    longs = longs[:len(longs) - len(longs) % world]
-    rest = [(items, is_long) for items, is_long in ((short, False), (longs, True)) if len(items) >= world]
-    for n, (items, is_long) in enumerate(rest):
-        buf, answers = deal(items, not is_long)
-        later = [r for items_, _ in rest[n + 1:] for r in items_]
-        yield buf, answers, first(later, k + 1), is_long
+        items.append((ids, answer))
+        have.append(have[-1] + len(ids))
+        if have[-1] < size:
+            continue
+        longs_at = [j for j, (x, _a) in enumerate(items) if len(x) > micro]
+        extra = len(longs_at) % world
+        cut = longs_at[-extra] if extra else len(items)
+        if have[cut] < size // 2:
+            continue  # too few long rows yet to pair: read on until they do
+        yield *deal(items[:cut]), first + cut
+        items, first, have = items[cut:], first + cut, [h - have[cut] for h in have[cut:]]
+    longs_at = [j for j, (x, _a) in enumerate(items) if len(x) > micro]
+    drop = set(longs_at[len(longs_at) - len(longs_at) % world:])
+    items = [x for j, x in enumerate(items) if j not in drop]
+    if len(items) >= world:  # every rank gets a row
+        yield *deal(items), k + 1
 
 
 def token_weights(mask: torch.Tensor, lengths: list[int], answers: list[int], answer_weight: float) -> torch.Tensor:
@@ -481,12 +477,22 @@ def main(argv=None) -> int:
         # some rank has no rows left, or was told to stop: check before the long teacher pass
         if dist.min_int(0 if item is None or STOP["flag"] else 1) == 0:
             break
-        seqs, answers, next_cursor, long_chunk = item
+        seqs, answers, next_cursor = item
         st = teacher_hidden(stack, seqs, dev, micro)
         batches = length_batches(st.lengths, micro)
-        n = dist.min_int(len(batches))
-        random.Random(f"{get(cfg, 'seed', 0)}:{meta['cursor']}").shuffle(batches)
-        for batch in batches[:n]:
+        # a long row is a batch of its own; chunks() gives every rank as many, and they take the
+        # same places on every rank among the shuffled micro-batches, so no rank waits on another
+        seed = f"{get(cfg, 'seed', 0)}:{meta['cursor']}"
+        longs = [b for b in batches if st.lengths[b[0]] > micro]
+        shorts = [b for b in batches if st.lengths[b[0]] <= micro]
+        random.Random(seed).shuffle(shorts)
+        random.Random(seed + ":long").shuffle(longs)
+        longs, shorts = longs[:dist.min_int(len(longs))], shorts[:dist.min_int(len(shorts))]
+        order = [True] * len(longs) + [False] * len(shorts)
+        random.Random(seed + ":order").shuffle(order)
+        queue = {True: iter(longs), False: iter(shorts)}
+        for is_long in order:
+            batch = next(queue[is_long])
             ids, attn = pad(st, batch)
             t_h, mask = st.gather(st.x_t, batch, dev)
             weights = token_weights(mask, [st.lengths[j] for j in batch], [answers[j] for j in batch], answer_weight)
@@ -501,9 +507,9 @@ def main(argv=None) -> int:
             pending += 1
             local_tokens += int(mask.sum().item())
             local_weight += n_w
-            # every rank runs the same micro-batches, so they step together; a long row (one per
-            # rank and micro-batch) is a step of its own
-            if pending < (1 if long_chunk else accum):
+            # every rank runs the same kinds of micro-batch in the same order, so they step
+            # together; a long row (as many tokens as several micro-batches) ends its step
+            if pending < accum and not is_long:
                 continue
             # summed over the ranks, so every rank sees the same count and stops at the same step
             step_tokens = int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())
