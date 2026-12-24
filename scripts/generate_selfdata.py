@@ -1093,7 +1093,7 @@ class LiveJob:
     a shard, and a resumed shard does not stop again at the same job."""
 
     def __init__(self, flow, notes=None):
-        self.flow, self.ask, self.row, self.notes = flow, None, None, notes
+        self.flow, self.ask, self.row, self.notes, self.job_id = flow, None, None, notes, None
         self._advance(None)
 
     def _advance(self, response):
@@ -1921,6 +1921,7 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
         return pool.submit(complete, ask, sampling)
 
     finished, active, drain_end = None, collections.deque(), None
+    rejected_in_a_row = 0
     try:
         while True:
             while finished is None and len(active) < workers * 4:
@@ -1933,6 +1934,7 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                     if job is None:
                         break
                     live = LiveJob(flow_of(job[0], job[1], ctx), writer.notes)
+                    live.job_id = job[0].get("id")
                     if live.ask is not None:
                         live.fut = submit(live.ask)
                         active.append(live)
@@ -1959,8 +1961,21 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                 writer.progress()
                 continue
             live = next(fut_live for fut_live in active if fut_live.fut in done)
-            tokens, text, finish = live.fut.result()
             active.remove(live)
+            try:
+                tokens, text, finish = live.fut.result()
+            except ServerRejected as e:
+                # One request the server cannot take (a bad image, say) ends its job only.
+                # A resumed shard would otherwise stop at the same job every time.
+                key = f"jobs failed (llama-server {e.code})"
+                writer.notes[key] += 1
+                if writer.notes[key] <= 3:
+                    print(f"shard {args.shard}: job {live.job_id}: {e}", file=sys.stderr, flush=True)
+                rejected_in_a_row += 1
+                if rejected_in_a_row >= 64:
+                    raise RuntimeError(f"llama-server refused {rejected_in_a_row} requests in a row") from e
+                continue
+            rejected_in_a_row = 0
             if live.deliver(tokens, text, finish) is not None:
                 if finished is None:
                     live.fut = submit(live.ask)
@@ -2051,6 +2066,15 @@ def _request(url: str, body: dict | None = None, timeout: float = 30.0) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+class ServerRejected(RuntimeError):
+    """llama-server refused this one request (4xx), e.g. an image it cannot read or a
+    prompt longer than the slot. The server itself is fine; the request is not."""
+
+    def __init__(self, code: int, detail: str):
+        super().__init__(f"llama-server answered {code}: {detail}")
+        self.code = code
+
+
 def _post_retrying(url: str, body: dict, timeout: float, retries: int) -> dict:
     for attempt in range(retries + 1):
         try:
@@ -2058,6 +2082,8 @@ def _post_retrying(url: str, body: dict, timeout: float, retries: int) -> dict:
         except urllib.error.HTTPError as e:
             if e.code < 500 or attempt == retries:
                 detail = e.read().decode("utf-8", "replace")[:500]
+                if e.code < 500:
+                    raise ServerRejected(e.code, detail) from e
                 raise RuntimeError(f"llama-server answered {e.code}: {detail}") from e
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
             if attempt == retries:

@@ -24,6 +24,7 @@ eval.txt
 eval.txt.tmp
 packs/*
 !packs/README.md
+/packs-*/
 kld_results.json
 .env
 .env.*

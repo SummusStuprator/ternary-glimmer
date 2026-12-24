@@ -846,3 +846,59 @@ def test_pack_mode_gives_up_on_answers_that_outlast_the_drain_limit(tmp_path, mo
     hang.set()
     assert time.monotonic() - t0 < 5
     assert writer.notes["answers dropped after the drain limit"] >= 1
+
+
+def test_a_request_the_server_refuses_ends_only_its_job(tmp_path, monkeypatch):
+    packs = tmp_path / "packs"
+    write_packs(packs, {"a": [job("a", k) for k in range(6)]})
+    calls = []
+
+    def complete(url, ids, max_tokens, sampling, stop_ids, seed, timeout=0):
+        calls.append(seed)
+        if len(calls) == 2:  # say, an image llama-server cannot read
+            raise generate.ServerRejected(400, "failed to load image")
+        return list(b"to=user<|message|>Done.<|eot|>") + [7], "stop", 0
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 1})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    args = SimpleNamespace(dry_run=0, packs=str(packs), mix="a:1", seed=0, shard=0, num_shards=1,
+                           server_url="test", server_wait=1, concurrency=1, progress_every=0.05,
+                           request_timeout=5, efforts_by_kind="{}", max_new_by_effort="{}",
+                           backend="llama-server", template_kwargs="{}", max_model_len=4096,
+                           max_new=64, strength_key="reasoning_effort", band="all", samples=1)
+    path = tmp_path / "shard"
+    with path.open("w") as out:
+        writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
+        generate.run_pack_mode(args, TemplateTokenizer(), writer, {"temperature": 1.0}, [7], lambda: False)
+    assert len(path.read_text().splitlines()) == 5
+    assert writer.notes["jobs failed (llama-server 400)"] == 1
+
+
+def test_a_server_that_refuses_everything_stops_the_run(tmp_path, monkeypatch):
+    packs = tmp_path / "packs"
+    write_packs(packs, {"a": [job("a", k) for k in range(80)]})
+
+    def complete(*a, **k):
+        raise generate.ServerRejected(400, "bad request")
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 4})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    args = SimpleNamespace(dry_run=0, packs=str(packs), mix="a:1", seed=0, shard=0, num_shards=1,
+                           server_url="test", server_wait=1, concurrency=4, progress_every=0.05,
+                           request_timeout=5, efforts_by_kind="{}", max_new_by_effort="{}",
+                           backend="llama-server", template_kwargs="{}", max_model_len=4096,
+                           max_new=64, strength_key="reasoning_effort", band="all", samples=1)
+    path = tmp_path / "shard"
+    with path.open("w") as out, pytest.raises(RuntimeError, match="in a row"):
+        writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
+        generate.run_pack_mode(args, TemplateTokenizer(), writer, {"temperature": 1.0}, [7], lambda: False)
+
+
+def test_client_errors_are_not_retried_and_say_so(monkeypatch):
+    import io
+    import urllib.error
+    def refuse(url, body, timeout):
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b"image too large"))
+    monkeypatch.setattr(generate, "_request", refuse)
+    with pytest.raises(generate.ServerRejected, match="400: image too large"):
+        generate._post_retrying("http://x/completion", {}, 1, 5)
