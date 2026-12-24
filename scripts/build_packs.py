@@ -1202,16 +1202,53 @@ def adap_or_bench(src, i, row):
 # ------------------------------------------------------------------- tool use
 
 def _native_tools(row_tools) -> list | None:
-    """Parse an OpenAI-format tool list (string or list), drop unusable ones."""
+    """Parse an OpenAI-format tool list (string or list), drop unusable ones. Bare function
+    definitions ({"name", "description", "parameters"}, as some traces store them) are wrapped."""
     tools = maybe_json(row_tools)
     if not isinstance(tools, list) or not tools:
         return None
     out = []
     for t in tools:
-        if isinstance(t, dict) and t.get("type") in (None, "function") and isinstance(t.get("function"), dict) \
-                and t["function"].get("name"):
-            out.append(t)
+        if not isinstance(t, dict) or t.get("type") not in (None, "function"):
+            continue
+        if isinstance(t.get("function"), dict):
+            if t["function"].get("name"):
+                out.append(t)
+        elif isinstance(t.get("name"), str) and t["name"]:
+            out.append({"type": "function", "function": {k: v for k, v in t.items() if k != "type"}})
     return out or None
+
+
+def _json_type(value) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "string"
+
+
+def _tools_from_calls(msgs: list) -> list | None:
+    """Minimal definitions for a run that makes native calls but ships no tool list: each tool's
+    name and the arguments its calls use, with their JSON types. Nothing else is made up."""
+    props: dict = {}
+    for m in msgs:
+        for call in m.get("tool_calls") or []:
+            fn = (call or {}).get("function") or {}
+            name = fn.get("name")
+            if not name:
+                continue
+            args = maybe_json(fn.get("arguments")) if isinstance(fn.get("arguments"), str) else fn.get("arguments")
+            seen = props.setdefault(name, {})
+            for key, value in (args.items() if isinstance(args, dict) else ()):
+                seen.setdefault(key, {"type": _json_type(value)})
+    return [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": p}}}
+            for name, p in props.items()] or None
 
 
 def _tool_names(tools) -> set:
@@ -1271,6 +1308,8 @@ def _clean_tool_messages(msgs) -> list:
             msg["tool_calls"] = m["tool_calls"]
         if m.get("tool_call_id"):
             msg["tool_call_id"] = m["tool_call_id"]
+        elif isinstance(m.get("tool_call_ids"), list) and len(m["tool_call_ids"]) == 1 and m["tool_call_ids"][0]:
+            msg["tool_call_id"] = m["tool_call_ids"][0]
         if m.get("name"):
             msg["name"] = m["name"]
         out.append(msg)
@@ -1432,6 +1471,8 @@ def adap_swe_smith(src, i, row):
     tools = _native_tools(row.get("tools"))
     if tools:
         conv = _drop_calls_to_undefined(conv, tools)
+    else:  # the tool split ships no definitions: the teacher still gets the tools the run uses
+        tools = _tools_from_calls(conv)
     if len(conv) < 4:
         return
     yield from _agent_cuts(src, id_key, conv, tools)

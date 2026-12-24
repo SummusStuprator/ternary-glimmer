@@ -500,7 +500,7 @@ def test_swe_smith_run_dedupe_and_cuts():
     assert all(j["job"] == "agentcut" for j in jobs)
     for j in jobs:
         assert j["messages"][-1]["role"] in ("tool", "user")
-        assert j["tools"] is None   # text protocol traces
+        assert [t["function"]["name"] for t in j["tools"]] == ["bash"]  # inferred from the calls
 
 
 def test_muse_swe_gym_drops_undefined_calls():
@@ -1025,3 +1025,40 @@ def _template_problems(job: dict) -> list[str]:
 def test_every_adapter_writes_jobs_the_template_renders(name):
     for job in run_adapter(name):
         assert not _template_problems(job), (job["id"], _template_problems(job))
+
+
+def test_bare_tool_definitions_are_wrapped():
+    bare = [{"name": "terminal", "description": "Run a command", "parameters": {"type": "object"}},
+            {"type": "function", "function": {"name": "patch"}}, {"description": "no name"}]
+    tools = bp._native_tools(json.dumps(bare))
+    assert [t["function"]["name"] for t in tools] == ["terminal", "patch"]
+    assert tools[0] == {"type": "function", "function": bare[0]}
+
+
+def test_hermes_trace_with_bare_tools_keeps_its_calls():
+    row = fixture_rows("hermes_traces")[0]
+    bare = [t["function"] for t in json.loads(row["tools"])]
+    jobs = run_adapter("hermes_traces", rows=[dict(row, tools=json.dumps(bare))])
+    assert len(jobs) == 2
+    assert all(any(m.get("tool_calls") for m in j["messages"]) for j in jobs)
+    assert jobs[0]["tools"][0]["function"]["name"] == "clarify"
+
+
+def test_swe_smith_tool_runs_get_definitions_from_their_calls():
+    def call(cid, name, args):
+        return {"role": "assistant", "content": "step", "tool_calls": [
+            {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+    msgs = [{"role": "system", "content": "You can use a computer."},
+            {"role": "user", "content": "Fix the bug in the parser module of this repository."},
+            call("t1", "bash", {"command": "ls"}),
+            {"role": "tool", "content": [{"type": "text", "text": "OBSERVATION:\nsrc"}], "tool_call_ids": ["t1"]},
+            call("t2", "str_replace_editor", {"command": "view", "path": "/src/p.py", "view_range": [1, 9]}),
+            {"role": "tool", "content": [{"type": "text", "text": "OBSERVATION:\ncode"}], "tool_call_ids": ["t2"]},
+            {"role": "assistant", "content": "Done."}]
+    jobs = run_adapter("swe_smith", rows=[{"messages": msgs, "traj_id": "r1", "instance_id": "x"}])
+    assert jobs
+    tools = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in jobs[-1]["tools"]}
+    assert tools["bash"] == {"command": {"type": "string"}}
+    assert tools["str_replace_editor"]["view_range"] == {"type": "array"}
+    results = [m for j in jobs for m in j["messages"] if m["role"] == "tool"]
+    assert results and all(m["tool_call_id"] in ("t1", "t2") for m in results)
