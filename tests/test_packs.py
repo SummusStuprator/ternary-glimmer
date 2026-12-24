@@ -959,17 +959,38 @@ def test_header_lines_the_template_writes_are_stripped():
     job = {"messages": [dict(m) for m in rows[0]["messages"]]}
     bp._strip_header_lines(job)
     assert job["messages"][0] == {"role": "system", "content": "You are a shell agent."}
+    assert job["effort"] == "xhigh"  # the effort the run was recorded at stays with it
     only = {"messages": [{"role": "system", "content": "Reasoning effort: low"},
                          {"role": "user", "content": "hi"}]}
     bp._strip_header_lines(only)
-    assert only["messages"] == [{"role": "user", "content": "hi"}]
+    assert only["messages"] == [{"role": "user", "content": "hi"}] and only["effort"] == "low"
 
 
-def test_muse_swe_gym_system_prompt_leaves_the_effort_to_the_template():
-    for job in run_adapter("muse_swe_gym"):
+def test_named_efforts_map_to_the_template_ladder():
+    def effort_of(line, **job):
+        job = {"messages": [{"role": "system", "content": f"Be brief.\n{line}"},
+                            {"role": "user", "content": "hi"}], **job}
+        bp._strip_header_lines(job)
+        assert job["messages"][0]["content"] == "Be brief."
+        return job.get("effort")
+    assert effort_of("Reasoning strength: 256.") == "high"
+    assert effort_of("reasoning effort: Medium") == "medium"
+    assert effort_of("Reasoning strength: 100.") is None  # not on the ladder: the generator draws one
+    assert effort_of("Reasoning strength: max") is None
+    assert effort_of("Reasoning strength: low.", effort="xhigh") == "xhigh"  # an adapter's own choice wins
+
+
+def test_muse_swe_gym_runs_keep_their_recorded_effort():
+    src = bp.Source({"name": "muse_swe_gym", "adapter": "muse_swe_gym", "quota": 10, "licence": "T"}, 1.0, 1)
+    src.images_dir = ""
+    rows = fixture_rows("muse_swe_gym")
+    jobs = [j for i, r in enumerate(rows) for j in src.jobs(i, r)]
+    assert jobs
+    for job in jobs:
         first = job["messages"][0]
         if first["role"] == "system":
             assert "reasoning strength" not in first["content"].lower()
+        assert job["effort"] == "low"  # the fixture runs were recorded at low
 
 
 def test_hermes_traces_become_native_calls_and_results():

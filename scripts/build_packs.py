@@ -454,8 +454,12 @@ class Source:
 # system prompt that carries its own "Reasoning strength:" makes the template
 # drop the drawn effort (the row would record one effort while the teacher was
 # told another, with the wrong output cap), and a second date contradicts the
-# drawn one.
+# drawn one. An effort the line names (a word, or the template's own number)
+# becomes the job's effort, so a recorded run keeps the effort it was made at
+# and the template writes it in its own form.
 HEADER_LINE = re.compile(r"(?im)^[ \t]*(?:reasoning (?:strength|effort)|current date|knowledge cutoff)[ \t]*:[^\n]*(?:\n|$)")
+EFFORT_LINE = re.compile(r"(?im)^[ \t]*reasoning (?:strength|effort)[ \t]*:[ \t]*\**[ \t]*(low|medium|high|xhigh|\d+)\b")
+EFFORT_OF_STRENGTH = {"8": "low", "32": "medium", "256": "high", "512": "xhigh"}  # the template's ladder
 
 
 def _strip_header_lines(job: dict) -> None:
@@ -465,6 +469,12 @@ def _strip_header_lines(job: dict) -> None:
     content = msgs[0].get("content")
     if not isinstance(content, str) or not HEADER_LINE.search(content):
         return
+    named = EFFORT_LINE.search(content)
+    if named and job.get("effort") is None:
+        value = named.group(1).lower()
+        effort = EFFORT_OF_STRENGTH.get(value, value)
+        if effort in ("low", "medium", "high", "xhigh"):
+            job["effort"] = effort
     content = re.sub(r"\n{3,}", "\n\n", HEADER_LINE.sub("", content)).strip()
     if content:
         msgs[0] = {**msgs[0], "content": content}
