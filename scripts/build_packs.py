@@ -394,8 +394,11 @@ class Source:
         # Rows read at most: reservoir sampling over a shuffled window, not the whole dataset
         # (FineWeb-2 alone is billions of rows). `scan: 0` reads everything.
         quota = scaled(entry.get("quota", 0), scale) or 0
-        default_scan = max(MIN_SCAN, SCAN_PER_JOB * quota)
-        self.scan = int(entry["scan"]) if entry.get("scan") is not None else default_scan
+        # a smoke run (scale < 1) reads proportionally fewer rows; `scan: 0` still reads everything
+        shrink = min(1.0, scale)
+        default_scan = max(round(MIN_SCAN * shrink), 200, SCAN_PER_JOB * quota)
+        scan = entry.get("scan")
+        self.scan = default_scan if scan is None else (0 if not scan else max(1, round(int(scan) * shrink)))
         self.seed = seed
         self.stats = {"rows": 0, "kept": 0, "filtered": 0, "dupe": 0, "contaminated": 0,
                       "quota_full_skips": 0, "scan_capped": 0, "error": None}

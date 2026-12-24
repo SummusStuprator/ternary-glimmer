@@ -930,3 +930,12 @@ def test_build_resumes_from_its_source_cache(tmp_path, capsys):
     # another seed is another build
     bp.build("configs/packs.yaml", str(tmp_path / "c"), **{**kw, "seed": 8})
     assert len(os.listdir(tmp_path / "cache")) == 4
+
+
+def test_smoke_scale_shrinks_the_scan_but_not_a_full_build():
+    entry = {"name": "s", "adapter": "gsm8k", "hf": "x/y", "quota": 1000}
+    assert bp.Source(entry, 1.0, 1).scan == max(bp.MIN_SCAN, bp.SCAN_PER_JOB * 1000)
+    assert bp.Source(dict(entry, scan=30000), 1.0, 1).scan == 30000
+    assert bp.Source(dict(entry, scan=0), 0.01, 1).scan == 0
+    assert bp.Source(dict(entry, scan=30000), 0.01, 1).scan == 300
+    assert bp.Source(entry, 0.01, 1).scan == max(200, bp.SCAN_PER_JOB * 10)
