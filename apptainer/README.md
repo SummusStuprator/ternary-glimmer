@@ -70,7 +70,7 @@ The chart, document, math and table jobs carry an image. They need the teacher's
 | `PARALLEL` | by profile | sequences generated at once |
 | `SLOT_CTX` | by profile | longest sequence (prompt plus answer) |
 | `CTX_TOTAL` | 524288 | KV cache tokens shared by all sequences; if the server does not start, it is retried once with `CTX_FALLBACK` (196608) |
-| `CACHE_RAM_MIB` | 32768 | host memory for the server's prompt cache, so agent steps of one run reuse their shared history |
+| `CACHE_RAM_MIB` | 32768 | host memory for the server's prompt cache, so agent steps of one run reuse their shared history (the generator sends a run's cuts one after another for this) |
 | `PACKS_DIR` | unset | prompt packs, e.g. `/opt/tg/packs`: pack mode |
 | `MMPROJ_FILE`, `MMPROJ_PATH` | the Q8_0 projector in short pack mode, else unset | the vision projector, fetched from the GGUF repository or already on the machine: image jobs (`none` for no projector) |
 | `SPLIT_MODE` | `layer` | how the model is split over the cards: `layer` (the cards take turns) or `tensor` (both work on every layer; experimental in llama.cpp). `row` does not work with this model |
@@ -156,7 +156,9 @@ apptainer build train.sif apptainer/train.def
 apptainer run --nv --env STAGE=blockap,ROWS_DIR=/data/selfgen -B /data train.sif
 ```
 
-On Krater the command is `/opt/tg/scripts/cluster_job.sh` with `STAGE` set to `blockap`, `e2eqp`, `eval` or `export`, in that order. The teacher (about 60 GB of safetensors) is downloaded into `MODEL_DIR` (`/tmp/teacher`), so ask for about 80 GB of disk. The state lives in `KRATER_CHECKPOINT_DIR/state`: about 0.13 GB per finished layer, 7 GB for the whole student (twice that once stage B has written its copy), and a job that is moved continues at the next unfinished layer. `STAGE=export` copies the student to `KRATER_OUTPUT_DIR/student`, and `scripts/cluster_export.py` turns it into a Hugging Face checkpoint on any machine with room for one. Stage A keeps about 80 GB of hidden states in pinned host memory, so it wants the whole machine.
+On Krater the command is `/opt/tg/scripts/cluster_job.sh` with `STAGE` set to `blockap`, `e2eqp`, `eval` or `export`, in that order. The teacher (about 60 GB of safetensors) is downloaded into `MODEL_DIR` (`/tmp/teacher`), so ask for about 80 GB of disk. The state lives in `KRATER_CHECKPOINT_DIR/state`: about 0.13 GB per finished layer, 7 GB for the whole student (twice that once stage B has written its copy), and a job that is moved continues at the next unfinished layer. `STAGE=export` copies the student to `KRATER_OUTPUT_DIR/student`, and `scripts/cluster_export.py` turns it into a Hugging Face checkpoint on any machine with room for one. Stage A keeps about 80 GB of hidden states in pinned host memory, so it wants the whole machine; stage B keeps up to 45 GB there while it trains on its 32K-token long-text rows.
+
+The first stage also builds the long-text rows (`tg.longtext`) into `KRATER_CHECKPOINT_DIR/long`: it fetches 18 source archives from GitHub and ten books from Project Gutenberg, tokenizes them with the teacher's tokenizer in a few minutes and keeps about 100 MB of rows (21M tokens), which every later stage and resume reuses. A source that cannot be fetched is skipped and noted in `long/MANIFEST.json`; with `LONG_TEXT=0` the stages train without long text.
 
 The two stages need few rows: stage A uses 3M tokens and stage B 8M, a few hours of output from the whole cluster. So the first student need not wait for the generation to finish. Once the rows written so far can reach a training job (through `ROWS_DIR` or `ROWS_REPO`), run stage A and then stage B on one machine while the others keep generating. Stage B's evaluation (KL and top-1 agreement for each kind) then arrives about a day after the start, and shows where the remaining time is best spent: more rows, a longer stage B, or variants such as which projections stay in full precision.
 

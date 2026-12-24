@@ -38,10 +38,12 @@ Two backends produce the same rows:
 With --packs the prompts come from prompt-pack files (packs/<source>.jsonl.gz,
 built by scripts/build_packs.py) instead of a Hugging Face dataset: every node
 reads all pack files but keeps only the jobs whose crc32(id) lands on its
-shard, the sources are interleaved by weight in a deterministic shuffled
-order, and each job gets the date, the reasoning effort and the output cap of
-its kind before it is answered (job types: single, chain, agentcut, self,
-persona, doctask, image).
+shard (for agent-run cuts, the id of their run), the sources are interleaved
+by weight in a deterministic shuffled order, and each job gets the date, the
+reasoning effort and the output cap of its kind before it is answered (job
+types: single, chain, agentcut, self, persona, doctask, image). Cuts of one
+agent run share their date and effort and go out one after another, so the
+server can reuse their common prefix.
 
     python scripts/generate_selfdata.py --config configs/pilot.yaml \
         --backend llama-server --out-dir /data/selfgen --shard 3 --num-shards 15
@@ -739,7 +741,7 @@ class PackSource:
     stays small no matter how large the pack is.
 
     Every node reads all pack files but yields only the jobs whose crc32(id)
-    lands on its shard. `alive` turns False when the source runs out, so the
+    (of the run, for agent-run cuts) lands on its shard. `alive` turns False when the source runs out, so the
     mixture can drop it. The shuffle of each window depends only on the file
     contents, the shard and the seed, so a rebuilt stream reads the same jobs
     in the same order."""
