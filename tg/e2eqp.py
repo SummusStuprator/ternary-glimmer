@@ -41,6 +41,7 @@ from .blockap import (
     lr_at,
     row_files,
 )
+from .quant import EPS
 from .stream import LINEARS, NORMS, Stack, dequant, length_batches, unpack_codes
 
 STOP = {"flag": False}
@@ -89,11 +90,17 @@ class Student:
     def params(self) -> list[torch.nn.Parameter]:
         return [*self.scales, *self.norms, self.final_norm]
 
+    def scale(self, i: int, j: int) -> torch.Tensor:
+        """Scale j of layer i as used and saved: positive and at least EPS, as in stage A.
+        Every bf16 value from 2**-17 up is exact as an fp16 GGUF block scale, so a scale
+        that drifts towards zero still exports without rounding."""
+        return self.scales[self._scale_at[i] + j].abs().clamp_min(EPS)
+
     def layer_params(self, i: int) -> dict[str, torch.Tensor]:
         out = {}
         for j, n in enumerate(self.layout[i]):
             codes = unpack_codes(self.codes[i][n].to(self.device, non_blocking=True))
-            out[f"{n}.weight"] = dequant(codes, self.scales[self._scale_at[i] + j]).to(self.stack.dtype)
+            out[f"{n}.weight"] = dequant(codes, self.scale(i, j)).to(self.stack.dtype)
         for n, w in self.frozen[i].items():
             out[f"{n}.weight"] = w
         for j, n in enumerate(NORMS):
@@ -115,7 +122,7 @@ class Student:
         for i in range(self.stack.n_layers):
             st = torch.load(os.path.join(state_dir, f"layer_{i:03d}.pt"), weights_only=True)
             for j, n in enumerate(self.layout[i]):
-                st[f"{n}.scales"] = self.scales[self._scale_at[i] + j].detach().float().cpu()
+                st[f"{n}.scales"] = self.scale(i, j).detach().float().cpu()
                 st.pop(f"{n}.latent", None)  # the latent no longer matches the tuned scales
             for j, n in enumerate(NORMS):
                 st[f"{n}.weight"] = self.norms[i * len(NORMS) + j].detach().float().cpu()
@@ -300,8 +307,9 @@ def main(argv=None) -> int:
     data = chunks(cfg, dist.rank, dist.world, meta["cursor"])
     while True:
         item = next(data, None)
-        if dist.min_int(0 if item is None else 1) == 0:
-            break  # some rank has no rows left
+        # some rank has no rows left, or was told to stop: check before the long teacher pass
+        if dist.min_int(0 if item is None or STOP["flag"] else 1) == 0:
+            break
         seqs, next_cursor = item
         st = teacher_hidden(stack, seqs, dev, micro)
         batches = length_batches(st.lengths, micro)
@@ -347,7 +355,9 @@ def main(argv=None) -> int:
         break
     if dist.rank == 0:
         save_ckpt(ckpt_path, student, opt, meta)
-    if done or not STOP["flag"]:
+    # the signal may reach only one rank: all of them finish (with collectives) or none does
+    stopped = dist.min_int(0 if STOP["flag"] else 1) == 0
+    if done or not stopped:
         if dist.rank == 0:
             student.save_states(state_dir, out_dir)
         res = evaluate(stack, student, cfg, dist)

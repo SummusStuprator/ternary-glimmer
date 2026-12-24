@@ -51,6 +51,22 @@ def get(cfg: dict, key: str, default=None):
     return node
 
 
+def available_ram(meminfo: str = "/proc/meminfo") -> int | None:
+    """Bytes the machine can still give without swapping: MemAvailable, which counts the
+    page cache (the teacher's weights, just read) as free. Free pages alone do not."""
+    try:
+        with open(meminfo, encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
 class Dist:
     def __init__(self):
         self.world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -450,15 +466,14 @@ def main(argv=None) -> int:
     hidden = stack.config.hidden_size
     tokens = int(get(cfg, "blockap.calib_tokens", 3_000_000))
     need = 2 * 2 * hidden * tokens  # two bf16 buffers per token, the whole machine
-    try:
-        avail = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (AttributeError, ValueError, OSError):
-        avail = None
+    avail = available_ram()
     if avail is not None and need > 0.8 * avail:
         fit = int(0.8 * avail / (4 * hidden))
-        log(f"{need / 2**30:.0f} GiB of streams do not fit {avail / 2**30:.0f} GiB free; "
+        log(f"{need / 2**30:.0f} GiB of streams do not fit {avail / 2**30:.0f} GiB available; "
             f"using {fit} calibration tokens", dist.rank)
         tokens = fit
+    # the ranks read the memory at different moments; they must split the same token count
+    tokens = dist.min_int(tokens)
     micro = int(get(cfg, "blockap.micro_tokens", 8192))
     seqs, kinds, calib, have = load_calibration(
         get(cfg, "blockap.data"), tokens=tokens,

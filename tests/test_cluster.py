@@ -373,3 +373,73 @@ def test_cluster_job_export_copies_the_student(tmp_path):
         run = yaml.safe_load(f)
     assert os.path.normpath(run["paths"]["state"]) == os.path.normpath(state)
     assert run["blockap"]["data"].endswith("/**/*.jsonl")
+
+
+def test_available_ram_counts_the_page_cache(tmp_path):
+    info = tmp_path / "meminfo"
+    info.write_text("MemTotal:       131072000 kB\nMemFree:          2048000 kB\n"
+                    "MemAvailable:   100000000 kB\nBuffers:            1024 kB\n")
+    assert blockap.available_ram(str(info)) == 100000000 * 1024  # not the 2 GB of free pages
+    assert blockap.available_ram(str(tmp_path / "missing")) is None or os.name != "nt"
+
+
+def test_e2eqp_scales_stay_positive_and_export_exactly(tiny, tmp_path):
+    from tg import e2eqp
+    from tg.quant import EPS
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl", n=24)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    assert blockap.main(["--config", cfg_path]) == 0
+    stack = Stack(path, torch.device("cpu"), dtype=torch.float32)
+    student = e2eqp.Student(stack, str(tmp_path / "state"), torch.device("cpu"))
+    name = student.layout[0][0]
+    with torch.no_grad():
+        p = student.scales[student._scale_at[0]]
+        want = p.detach().clone()
+        p.neg_()  # an optimizer step that crossed zero
+        p[0] = 1e-9  # and one that nearly reached it
+    weight = student.layer_params(0)[f"{name}.weight"]
+    st = torch.load(tmp_path / "state" / "layer_000.pt", weights_only=True)
+    codes = unpack_codes(st[f"{name}.codes"])
+    want[0] = EPS
+    assert torch.equal(weight, dequant(codes, want).to(stack.dtype))
+    student.save_states(str(tmp_path / "state"), str(tmp_path / "out"))
+    saved = torch.load(tmp_path / "out" / "layer_000.pt", weights_only=True)[f"{name}.scales"]
+    assert (saved >= EPS).all() and torch.equal(saved, want)
+    # every saved scale, rounded to bf16 as the export does, is exact as an fp16 block scale
+    b = saved.to(torch.bfloat16)
+    assert torch.equal(b.to(torch.float16).float(), b.float())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="gloo process groups need a POSIX launcher here")
+def test_e2eqp_stops_on_every_rank_when_one_is_signalled(tiny, tmp_path):
+    import subprocess
+    import sys
+    path, _ = tiny
+    for k in range(2):
+        write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 128,
+                    "chunk_tokens": 400, "tokens": 30000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 6,
+                    "codes_on_gpu": True, "log_every": 1}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    # rank 0 alone "receives SIGTERM" after two steps
+    runner = tmp_path / "stop_rank0.py"
+    runner.write_text(
+        "import os, sys\nfrom tg import e2eqp\nreal = e2eqp.lr_at\n"
+        "def lr_at(step, total):\n"
+        "    if step >= 2 and os.environ['RANK'] == '0':\n        e2eqp.STOP['flag'] = True\n"
+        "    return real(step, total)\n"
+        "e2eqp.lr_at = lr_at\nsys.exit(e2eqp.main(sys.argv[1:]))\n")
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": os.getcwd()}
+    for cmd in (["-m", "tg.blockap"], [str(runner)]):
+        r = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
+                            *cmd, "--config", cfg_path], capture_output=True, text=True, timeout=600,
+                           check=False, env=env)
+        assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-4000:]
+    e2e = tmp_path / "state" / "e2e"
+    assert not (e2e / "eval.json").exists()  # neither rank went on to the final evaluation
+    assert any(e2e.iterdir())  # the checkpoint to resume from was written

@@ -21,7 +21,7 @@ quant:
   # Dotted patterns for decoder linears to keep in full precision, matched on whole
   # name parts with shell wildcards: "self_attn.k_proj" (every layer), "3.self_attn.k_proj"
   # (layer 3 only) or "global.self_attn.k_proj" (full-attention layers; "local" for sliding).
-  # The GGUF conversion does not support such files yet.
+  # scripts/to_gguf.py writes such matrices at 8 bits (Q8_0).
   exclude: [k_proj, v_proj]  # kept 8-bit, +0.15 GB
   train_excluded: true     # linears left out by include or exclude keep training in full precision
 
