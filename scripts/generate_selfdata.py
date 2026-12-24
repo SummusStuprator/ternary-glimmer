@@ -717,10 +717,20 @@ def caps_of_json(args) -> dict[str, int]:
     return {**DEFAULT_MAX_NEW_BY_EFFORT, **{str(k): int(v) for k, v in raw.items()}}
 
 
+CUT_SUFFIX = re.compile(r":cut\d*$")
+
+
+def run_key(job_id) -> str:
+    """The agent run a job comes from: an agentcut id without its ":cutN" (cuts of one recorded
+    run share a long prompt prefix); any other id as it is."""
+    return CUT_SUFFIX.sub("", job_id) if isinstance(job_id, str) else ""
+
+
 def mine(job_id, shard: int, num_shards: int) -> bool:
-    """Whether a pack job belongs to this shard: crc32(id) % num_shards."""
+    """Whether a pack job belongs to this shard: crc32 of its run key % num_shards, so every cut
+    of one agent run lands on the same shard, where llama-server can reuse the shared prefix."""
     return isinstance(job_id, str) and bool(job_id) and \
-        binascii.crc32(job_id.encode("utf-8")) % max(num_shards, 1) == shard
+        binascii.crc32(run_key(job_id).encode("utf-8")) % max(num_shards, 1) == shard
 
 
 class PackSource:
@@ -774,8 +784,14 @@ class PackSource:
         if not batch:
             self.alive = False
             return False
-        random.Random(f"{self.rng_seed}:{self.shard}:{self.handed // self.buffer}").shuffle(batch)
-        self._window, self._at = batch, 0
+        # shuffled by agent run: cuts of one run stay together, in pack order, and run_pack_mode
+        # sends each after the one before it is answered (llama-server then reuses the prefix)
+        runs: dict[str, list[dict]] = {}
+        for job in batch:
+            runs.setdefault(run_key(job.get("id")), []).append(job)
+        groups = list(runs.values())
+        random.Random(f"{self.rng_seed}:{self.shard}:{self.handed // self.buffer}").shuffle(groups)
+        self._window, self._at = [job for group in groups for job in group], 0
         return True
 
     def next_job(self) -> dict | None:
@@ -979,7 +995,9 @@ class Ctx:
         RNG keyed by the job, so a resumed run gives every job the same effort."""
         if job.get("effort") not in (None, ""):
             return job["effort"]
-        rng = random.Random(f"{self.args.seed}:effort:{job.get('id')}:{sample_no}")
+        # by run key: cuts of one agent run share the effort (and the date, see flow_of), so their
+        # prompts share the system header and llama-server can reuse the whole common prefix
+        rng = random.Random(f"{self.args.seed}:effort:{run_key(job.get('id'))}:{sample_no}")
         return draw_effort(self.weights, job.get("kind") or "chat", rng)
 
     def seed_of(self, job_id, sample_no, stage):
@@ -1094,6 +1112,7 @@ class LiveJob:
 
     def __init__(self, flow, notes=None):
         self.flow, self.ask, self.row, self.notes, self.job_id = flow, None, None, notes, None
+        self.run = None  # the agent run of an agentcut job (run_pack_mode)
         self._advance(None)
 
     def _advance(self, response):
@@ -1576,7 +1595,8 @@ def flow_of(job, sample_no, ctx):
     """The job's flow generator (see JOB_FLOWS); a None flow (skipped job)
     becomes an empty generator that ends immediately. Samples beyond the
     first draw their own date so a rerun with more samples never repeats one."""
-    date_id = job["id"] if sample_no <= 1 else f"{job['id']}:{sample_no}"
+    key = run_key(job["id"])
+    date_id = key if sample_no <= 1 else f"{key}:{sample_no}"
     flow = JOB_FLOWS[job.get("job") or "single"](job, ctx, sample_date(date_id),
                                                 ctx.effort(job, sample_no), sample_no)
     return flow if flow is not None else _skip()
@@ -1922,6 +1942,36 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
 
     finished, active, drain_end = None, collections.deque(), None
     rejected_in_a_row = 0
+    # Cuts of one agent run come one after another (PackSource); each waits until the one before
+    # it is answered, so it reaches llama-server when that prefix is in a slot or its RAM cache.
+    busy: set[str] = set()
+    waiting: dict[str, collections.deque] = {}
+
+    def launch(job):
+        live = LiveJob(flow_of(job[0], job[1], ctx), writer.notes)
+        live.job_id = job[0].get("id")
+        live.run = run_key(live.job_id) if job[0].get("job") == "agentcut" else None
+        if live.ask is not None:
+            live.fut = submit(live.ask)
+            active.append(live)
+            if live.run:
+                busy.add(live.run)
+        elif live.row is not None:
+            write_row(writer, live.row)
+
+    def release(live):
+        """live's job is over: the next cut of its run, if one is waiting, goes out now."""
+        if not live.run:
+            return
+        busy.discard(live.run)
+        queued = waiting.get(live.run)
+        if queued:
+            job = queued.popleft()
+            if not queued:
+                del waiting[live.run]
+            if finished is None:
+                launch(job)
+
     try:
         while True:
             while finished is None and len(active) < workers * 4:
@@ -1933,13 +1983,11 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                     job = next(jobs, None)
                     if job is None:
                         break
-                    live = LiveJob(flow_of(job[0], job[1], ctx), writer.notes)
-                    live.job_id = job[0].get("id")
-                    if live.ask is not None:
-                        live.fut = submit(live.ask)
-                        active.append(live)
-                    elif live.row is not None:
-                        write_row(writer, live.row)
+                    key = run_key(job[0].get("id"))
+                    if job[0].get("job") == "agentcut" and key in busy:
+                        waiting.setdefault(key, collections.deque()).append(job)
+                        continue
+                    launch(job)
             if finished is not None:
                 # Requests not yet sent are dropped; answers already being written are
                 # finished and kept, and a job that would need another request ends there.
@@ -1974,6 +2022,7 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                 rejected_in_a_row += 1
                 if rejected_in_a_row >= 64:
                     raise RuntimeError(f"llama-server refused {rejected_in_a_row} requests in a row") from e
+                release(live)
                 continue
             rejected_in_a_row = 0
             if live.deliver(tokens, text, finish) is not None:
@@ -1986,6 +2035,7 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
                 write_row(writer, live.row)
                 if writer.done:
                     return True
+                release(live)
             if not writer.rows and writer.notes["empty"] >= 64:
                 raise RuntimeError("teacher returned only empty completions")
             failed = sum(n for k, n in writer.notes.items() if k.startswith("jobs failed"))

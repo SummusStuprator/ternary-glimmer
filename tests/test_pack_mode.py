@@ -902,3 +902,85 @@ def test_client_errors_are_not_retried_and_say_so(monkeypatch):
     monkeypatch.setattr(generate, "_request", refuse)
     with pytest.raises(generate.ServerRejected, match="400: image too large"):
         generate._post_retrying("http://x/completion", {}, 1, 5)
+
+
+def cut_jobs(runs=12, cuts=2):
+    """agentcut jobs as build_packs writes them: run r's cuts are "a:r:cut0", "a:r:cut1", ..."""
+    out = []
+    for r in range(runs):
+        for c in range(cuts):
+            out.append(job("a", f"{r}:cut{c}", kind="code", job_type="agentcut",
+                           messages=[{"role": "user", "content": f"run {r} history"},
+                                     *[{"role": "assistant", "content": f"step {k}"} for k in range(c)]]))
+    return out
+
+
+def test_cuts_of_one_agent_run_share_shard_order_date_and_effort(tmp_path):
+    assert generate.run_key("hermes:77:cut1") == "hermes:77" == generate.run_key("hermes:77:cut")
+    assert generate.run_key("a:cutlery") == "a:cutlery" and generate.run_key("a:5") == "a:5"
+    jobs = cut_jobs()
+    for n in (2, 3, 5):
+        for r in range(12):
+            shards = {s for s in range(n) for c in range(2) if generate.mine(f"a:{r}:cut{c}", s, n)}
+            assert len(shards) == 1  # both cuts on one shard
+    write_packs(tmp_path, {"a": jobs})
+    args = SimpleNamespace(packs=str(tmp_path), mix="a:1", shard=0, num_shards=1, seed=3, samples=1)
+    ids = [j["id"] for j, _no, _n in generate.pack_jobs(args, random.Random("s"), set())]
+    assert sorted(ids) == sorted(j["id"] for j in jobs)
+    for k in range(0, len(ids), 2):  # each run's cuts back to back, in cut order
+        assert ids[k].endswith(":cut0") and ids[k + 1] == ids[k][:-1] + "1"
+    assert ids != [j["id"] for j in jobs]  # the runs themselves are shuffled
+    ctx = make_ctx(TemplateTokenizer(), tmp_path, efforts=json.dumps({"code": "1/1/1/1"}))
+    for r in range(12):
+        a, b = (next(j for j in jobs if j["id"] == f"a:{r}:cut{c}") for c in (0, 1))
+        assert ctx.effort(a) == ctx.effort(b)
+    seen = []
+    def flow(job, ctx_, date, effort, sample_no):
+        seen.append((job["id"], date))
+    real = generate.JOB_FLOWS["agentcut"]
+    generate.JOB_FLOWS["agentcut"] = flow
+    try:
+        for j in jobs[:4]:
+            list(generate.flow_of(j, 1, ctx))
+    finally:
+        generate.JOB_FLOWS["agentcut"] = real
+    assert seen[0][1] == seen[1][1] and seen[2][1] == seen[3][1]
+
+
+def test_pack_mode_sends_a_cut_only_after_the_one_before_it_is_answered(tmp_path, monkeypatch):
+    import threading
+    import time
+    packs = tmp_path / "packs"
+    write_packs(packs, {"a": cut_jobs(runs=6)})
+    tok = TemplateTokenizer()
+    lock, running, order, overlap = threading.Lock(), set(), [], []
+
+    def complete(url, ids, max_tokens, sampling, stop_ids, seed, timeout=0):
+        text = bytes(ids).decode()
+        run = next(f"run {r} " for r in range(6) if f"run {r} " in text)
+        with lock:
+            if run in running:
+                overlap.append(run)
+            running.add(run)
+            order.append((run, text.count("step ")))
+        time.sleep(0.02)
+        with lock:
+            running.discard(run)
+        return list(b"to=user<|message|>Done.<|eot|>") + [7], "stop", 0
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 4})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    args = SimpleNamespace(dry_run=0, packs=str(packs), mix="a:1", seed=0, shard=0, num_shards=1,
+                           server_url="test", server_wait=1, concurrency=4, progress_every=0.05,
+                           request_timeout=5, efforts_by_kind="{}", max_new_by_effort="{}",
+                           backend="llama-server", template_kwargs="{}", max_model_len=4096,
+                           max_new=64, strength_key="reasoning_effort", band="all", samples=1)
+    path = tmp_path / "shard"
+    with path.open("w") as out:
+        writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
+        assert generate.run_pack_mode(args, tok, writer, {"temperature": 1.0}, [7], lambda: False) is None
+    assert len(path.read_text().splitlines()) == 12  # every cut answered, none lost while waiting
+    assert not overlap  # never two cuts of one run at once
+    for r in range(6):  # and each run's first cut before its second
+        steps = [n for run, n in order if run == f"run {r} "]
+        assert steps == [0, 1]
