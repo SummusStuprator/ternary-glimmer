@@ -478,7 +478,7 @@ def muse_swe_gym() -> list[dict]:
     return [
         {"id": "msg1", "reasoning_strength": "low",
          "messages": [
-            {"role": "system", "content": "You can use a computer shell."},
+            {"role": "system", "content": "You can use a computer shell.\n\nReasoning strength: low."},
             {"role": "user", "content": "The parser crashes on empty input."},
             {"role": "assistant", "content": None,
              "tool_calls": [{"id": "k1", "type": "function",

@@ -44,6 +44,14 @@ generate:                  # scripts/generate_selfdata.py via modal_app.py --sta
   strength_key: reasoning_effort
   strengths: low:0.25,medium:0.25,high:0.25,xhigh:0.25
 
+generate_packs:            # --section generate_packs with PACKS_DIR set (apptainer/README.md)
+  out_dir: /runs/data/selfgen
+  # More than the packs hold, so a shard ends when its jobs run out (or at
+  # --max-hours). Each job type has its own effort mix and output caps.
+  tokens: 3.0e9
+  max_new: 4096
+  strength_key: reasoning_effort
+
 generate_agentic:          # --stage generate-agentic; phase 2 and 3 train on it
   source: agent
   prompts: >-

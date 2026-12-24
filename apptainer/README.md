@@ -48,6 +48,15 @@ The build takes several hours. Each finished source is cached (on the Modal volu
 
 `PACKS_DIR=/opt/tg/packs` turns on pack mode. Every source is weighted by its number of jobs, so the registry quotas set the proportions (`--mix source:weight,...` after the image name overrides this). Jobs differ widely in length, so there are two machine profiles. `PROFILE=short` (the default) serves 64 sequences of up to 32K tokens and takes every job of up to 55,000 characters; `PROFILE=long` serves 4 sequences of up to 128K tokens and takes the longer ones (long documents, late agent steps). The two profiles split every source between them, so run a few machines with `PROFILE=long` and number their shards separately (`SHARD` and `NUM_SHARDS` count within the profile); their files are called `selfgen-long-NN.jsonl`.
 
+A pack run uses the config section `generate_packs`. Its token target is larger than the packs, so every shard runs until its share of the jobs is used up (or until `--max-hours`):
+
+```bash
+apptainer run --nv \
+    --env PACKS_DIR=/opt/tg/packs,PROFILE=short,SHARD=0,NUM_SHARDS=12,OUT_DIR=/data/selfgen,CACHE_DIR=/scratch/tg \
+    -B /data -B /scratch \
+    generate.sif --config configs/pilot.yaml --section generate_packs
+```
+
 The chart, document, math and table jobs carry an image. They need the teacher's vision projector, `MMPROJ_FILE=mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` from the same repository. It takes about 2 GB of the cards' memory, which comes out of the KV cache. In pack mode the short profile fetches it by default, because a shard without the projector skips its share of the image jobs and no other shard does them; `MMPROJ_FILE=none` turns it off.
 
 | Variable | Default | Meaning |
@@ -75,7 +84,14 @@ Submit one job per shard, each with both GPUs of a machine, and give the shard i
 /opt/tg/scripts/gen_node.sh --shard 3 --num-shards 15 --config /opt/tg/configs/pilot.yaml
 ```
 
-Krater runs the command, not the image's run script, so the config path is the full one inside the image. In a Krater job (`KRATER_CHECKPOINT_DIR` is set) the launcher needs no other settings:
+Krater runs the command, not the image's run script, so the config path is the full one inside the image. For a pack run, put the settings in front of the command with `env`, which works whether or not the command goes through a shell:
+
+```bash
+env PACKS_DIR=/opt/tg/packs PROFILE=long /opt/tg/scripts/gen_node.sh --shard 0 --num-shards 3 \
+    --config /opt/tg/configs/pilot.yaml --section generate_packs
+```
+
+In a Krater job (`KRATER_CHECKPOINT_DIR` is set) the launcher needs no other settings:
 
 - The shard is written on the machine's own disk. Every `SYNC_MINUTES` (5 by default), and when Krater stops the job, the rows added since the last save go to `KRATER_CHECKPOINT_DIR` as a new file, `selfgen-03.jsonl.piece-00000`, `-00001` and so on. A piece holds whole rows only and never changes again, so Krater's uploads every 10 minutes send only what is new instead of the whole shard each time.
 - A job that Krater moves to another machine gets its pieces back, rebuilds the shard from them and continues where the last saved piece ends. Rows written after the last save are generated again.

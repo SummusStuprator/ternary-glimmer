@@ -579,6 +579,17 @@ def test_long_transduction_ref_kept():
     assert jobs[0]["job"] == "agentcut"
     assert jobs[0]["messages"][0]["role"] == "user"
     assert "4+4=8" in jobs[0]["ref"]
+    assert jobs[0]["max_new"] == 8192  # a short reference still gets the floor
+
+
+def test_long_transduction_cap_follows_the_reference():
+    row = {"messages": [{"role": "user", "content": "Rewrite this: " + "word " * 5000},
+                        {"role": "assistant", "content": "x" * 60000}], "metadata": {"uuid": "u1"}}
+    jobs = run_adapter("long_transduction", rows=[row])
+    done = bp._finish(dict(jobs[0], id="t:u1"))
+    assert done["max_new"] == 60000 // 3 + 4096 and "ref" not in done  # the cap outlives the ref
+    row["messages"][1]["content"] = "x" * 200000
+    assert run_adapter("long_transduction", rows=[row])[0]["max_new"] == 32768
 
 
 def test_gutenberg_boilerplate_and_min_words():
@@ -939,3 +950,23 @@ def test_smoke_scale_shrinks_the_scan_but_not_a_full_build():
     assert bp.Source(dict(entry, scan=0), 0.01, 1).scan == 0
     assert bp.Source(dict(entry, scan=30000), 0.01, 1).scan == 300
     assert bp.Source(entry, 0.01, 1).scan == max(200, bp.SCAN_PER_JOB * 10)
+
+
+def test_header_lines_the_template_writes_are_stripped():
+    rows = [{"messages": [
+        {"role": "system", "content": "You are a shell agent.\n\nReasoning strength: xhigh.\nCurrent date: 2025-01-01."},
+        {"role": "user", "content": "Fix the failing test in the repository, please."}]}]
+    job = {"messages": [dict(m) for m in rows[0]["messages"]]}
+    bp._strip_header_lines(job)
+    assert job["messages"][0] == {"role": "system", "content": "You are a shell agent."}
+    only = {"messages": [{"role": "system", "content": "Reasoning effort: low"},
+                         {"role": "user", "content": "hi"}]}
+    bp._strip_header_lines(only)
+    assert only["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_muse_swe_gym_system_prompt_leaves_the_effort_to_the_template():
+    for job in run_adapter("muse_swe_gym"):
+        first = job["messages"][0]
+        if first["role"] == "system":
+            assert "reasoning strength" not in first["content"].lower()

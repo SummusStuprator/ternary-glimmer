@@ -445,8 +445,30 @@ class Source:
             job.setdefault("job", "single")
             job.setdefault("lang", None)
             job["id"] = f"{self.name}:{key}"
+            _strip_header_lines(job)
             yield job
 
+
+# Lines the chat template writes itself from the generator's arguments. A
+# system prompt that carries its own "Reasoning strength:" makes the template
+# drop the drawn effort (the row would record one effort while the teacher was
+# told another, with the wrong output cap), and a second date contradicts the
+# drawn one.
+HEADER_LINE = re.compile(r"(?im)^[ \t]*(?:reasoning (?:strength|effort)|current date|knowledge cutoff)[ \t]*:[^\n]*(?:\n|$)")
+
+
+def _strip_header_lines(job: dict) -> None:
+    msgs = job.get("messages")
+    if not msgs or msgs[0].get("role") not in ("system", "developer"):
+        return
+    content = msgs[0].get("content")
+    if not isinstance(content, str) or not HEADER_LINE.search(content):
+        return
+    content = re.sub(r"\n{3,}", "\n\n", HEADER_LINE.sub("", content)).strip()
+    if content:
+        msgs[0] = {**msgs[0], "content": content}
+    else:
+        del msgs[0]
 
 SCAN_PER_JOB = 40  # rows read per wanted job by default
 MIN_SCAN = 20_000
@@ -1515,10 +1537,14 @@ def adap_long_transduction(src, i, row):
     last = conv[-1]
     if last["role"] != "assistant":
         return
-    yield str((row.get("metadata") or {}).get("uuid") or i), {
-        "kind": "long", "lang": None, "job": "agentcut",
-        "messages": conv[:-1],
-        "ref": last.get("content") if isinstance(last.get("content"), str) else None}
+    ref = last.get("content") if isinstance(last.get("content"), str) else None
+    job = {"kind": "long", "lang": None, "job": "agentcut", "messages": conv[:-1], "ref": ref}
+    if ref:
+        # The answer rewrites a long input, so it runs about as long as the reference
+        # (69K characters on average): size the output cap from it, with room to
+        # reason, instead of the effort caps, which would cut most answers off.
+        job["max_new"] = min(32768, max(8192, len(ref) // 3 + 4096))
+    yield str((row.get("metadata") or {}).get("uuid") or i), job
 
 
 def _text_window(text: str, words: list, first: int, size: int) -> str:

@@ -1790,6 +1790,7 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
     ctx.vllm = args.backend == "vllm"
     jobs = pack_jobs(args, random.Random(f"{args.seed}:{args.shard}:mix"), done)
     props = wait_for_server(args.server_url, args.server_wait)
+    fit_slot(args, props)
     slots = int(props.get("total_slots") or 1)
     workers = max(1, args.concurrency or slots)
     vision = bool((props.get("modalities") or {}).get("vision"))
@@ -1964,6 +1965,16 @@ def wait_for_server(url: str, minutes: float) -> dict:
         if time.monotonic() > deadline:
             raise SystemExit(f"llama-server at {url} not ready after {minutes:g} min")
         time.sleep(5)
+
+
+def fit_slot(args, props: dict) -> None:
+    """Never plan for longer sequences than the server's slots hold: a smaller
+    per-slot context in /props lowers --max-model-len (and says so)."""
+    n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+    if isinstance(n_ctx, int) and 0 < n_ctx < args.max_model_len:
+        print(f"shard {args.shard}: the server's slots hold {n_ctx} tokens, so --max-model-len "
+              f"{args.max_model_len} becomes {n_ctx}", flush=True)
+        args.max_model_len = n_ctx
 
 
 def server_complete(url: str, ids: list[int], max_tokens: int, sampling: dict, stop_ids: list[int], seed: int,
@@ -2181,6 +2192,7 @@ class _RequestPool:
 
 def run_server(args, writer, items, sample, stop_ids, out_of_time):
     props = wait_for_server(args.server_url, args.server_wait)
+    fit_slot(args, props)
     slots = int(props.get("total_slots") or 1)
     workers = args.concurrency or slots
     writer.start_clock()

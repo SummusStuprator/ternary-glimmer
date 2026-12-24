@@ -161,7 +161,9 @@ if [ -n "$MMPROJ_PATH" ]; then
     [ -f "$MMPROJ_PATH" ] || { log "MMPROJ_PATH=$MMPROJ_PATH does not exist"; exit 2; }
     server_extra+=(--mmproj "$MMPROJ_PATH" --image-max-tokens 4096)
 fi
-gen_extra=()
+# the generator sizes prompts and answer caps to the server's slot; without this it would
+# use the config's max_model_len (8192 unless set) and skip every longer prompt
+gen_extra=(--max-model-len "$SLOT_CTX")
 if [ -n "$PACKS_DIR" ]; then
     [ -d "$PACKS_DIR" ] || { log "PACKS_DIR=$PACKS_DIR does not exist"; exit 2; }
     # each profile takes its own length band of every source; the long machines are a

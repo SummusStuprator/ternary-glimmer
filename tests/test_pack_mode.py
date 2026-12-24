@@ -532,3 +532,12 @@ def test_bands_split_every_job_between_profiles():
                   "tools": [{"type": "function", "function": {"name": "f", "description": "d" * generate.BAND_CHARS}}]}
     assert generate.job_band(short) == "short"
     assert generate.job_band(long_doc) == "long" and generate.job_band(long_tools) == "long"
+
+
+def test_fit_slot_lowers_the_planned_length_to_the_servers_slots(capsys):
+    args = SimpleNamespace(shard=0, max_model_len=131072)
+    generate.fit_slot(args, {"default_generation_settings": {"n_ctx": 32768}})
+    assert args.max_model_len == 32768 and "becomes 32768" in capsys.readouterr().out
+    generate.fit_slot(args, {"default_generation_settings": {"n_ctx": 524288}})  # never raised
+    generate.fit_slot(args, {})
+    assert args.max_model_len == 32768

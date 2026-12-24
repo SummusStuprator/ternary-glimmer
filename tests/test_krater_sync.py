@@ -96,6 +96,7 @@ import os, sys
 a = sys.argv[1:]
 out, shard = a[a.index("--out-dir") + 1], int(a[a.index("--shard") + 1])
 assert a.count("--shard") == 1 and a[a.index("--num-shards") + 1] == "15", a
+assert a[a.index("--max-model-len") + 1] == "32768", a
 path = os.path.join(out, "selfgen-%02d.jsonl" % shard)
 have = open(path, "rb").read().count(b"\n") if os.path.exists(path) else 0
 print("stub generator: %d rows already" % have)
