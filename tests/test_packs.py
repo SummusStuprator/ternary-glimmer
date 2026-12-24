@@ -235,8 +235,8 @@ def test_registry_refuses_a_source_without_quota(tmp_path):
 def test_fineweb2_configs_sum_to_budget():
     entries = bp.load_registry("configs/packs.yaml")
     fw = [e for e in entries if e["adapter"] == "fineweb2"]
-    assert len(fw) == 40
-    assert sum(e["quota"] for e in fw) == 30000
+    assert len(fw) == 41
+    assert sum(e["quota"] for e in fw) == 30750  # the specification's 30k plus 750 Croatian
     for e in fw:
         assert "_" in e["config"] and e["config"].split("_")[0] in bp.LANG3_TO_LANG2
 

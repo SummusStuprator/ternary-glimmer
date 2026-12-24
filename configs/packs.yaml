@@ -50,7 +50,7 @@ sources:
     licence: CC-BY-4.0
 
   # FineWeb-2: one entry per language config (ISO-639-3 codes); quotas sum
-  # to the 30k multilingual document budget of the specification.
+  # to the 30k multilingual document budget of the specification, plus 750 Croatian.
   - name: fineweb2_ces
     hf: HuggingFaceFW/fineweb-2
     config: ces_Latn
@@ -297,6 +297,15 @@ sources:
   - name: fineweb2_ron
     hf: HuggingFaceFW/fineweb-2
     config: ron_Latn
+    split: train
+    adapter: fineweb2
+    quota: 750
+    licence: ODC-By-1.0
+    options: {english_share: 0.3}
+    filters: {min_chars: 1000, max_chars: 6000}
+  - name: fineweb2_hrv
+    hf: HuggingFaceFW/fineweb-2
+    config: hrv_Latn
     split: train
     adapter: fineweb2
     quota: 750
@@ -751,7 +760,7 @@ sources:
     quota: 8000
     licence: Public-Domain         # books published before 1929
 
-  # FinePDFs-edu has one config per language: 12,000 documents, 7,000 of them not English.
+  # FinePDFs-edu has one config per language: 12,400 documents, 7,400 of them not English.
   # Languages without spaces between words are left out (the windows are cut in words).
   - name: finepdfs_eng
     hf: HuggingFaceFW/finepdfs-edu
@@ -836,6 +845,13 @@ sources:
   - name: finepdfs_kor
     hf: HuggingFaceFW/finepdfs-edu
     config: kor_Hang
+    split: train
+    adapter: finepdfs
+    quota: 400
+    licence: ODC-By-1.0
+  - name: finepdfs_hrv
+    hf: HuggingFaceFW/finepdfs-edu
+    config: hrv_Latn
     split: train
     adapter: finepdfs
     quota: 400

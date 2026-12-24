@@ -615,6 +615,7 @@ INSTRUCTIONS = {
                    "uk": "Стисло перекажи наступний текст.",
                    "pl": "Streść poniższy tekst w kilku zdaniach.",
                    "cs": "Shrň následující text v několika větách.",
+                   "hr": "Sažmi sljedeći tekst u nekoliko rečenica.",
                    "nl": "Vat de volgende tekst samen in een paar zinnen.",
                    "sv": "Sammanfatta följande text i några meningar.",
                    "fi": "Tiivistä seuraava teksti muutamalla lauseella.",
@@ -636,6 +637,7 @@ INSTRUCTIONS = {
                    "uk": "Перелічи основні тези наступного тексту.",
                    "pl": "Wypisz kluczowe punkty poniższego tekstu.",
                    "cs": "Vypiš klíčové body následujícího textu.",
+                   "hr": "Navedi glavne točke sljedećeg teksta.",
                    "nl": "Som de belangrijkste punten van de volgende tekst op.",
                    "sv": "Lista huvudpunkterna i följande text.",
                    "fi": "Listaa seuraavan tekstin keskeiset kohdat.",
@@ -657,6 +659,7 @@ INSTRUCTIONS = {
                    "uk": "Постав три запитання до наступного тексту і відповідь на них.",
                    "pl": "Zadaj trzy pytania do poniższego tekstu i odpowiedz na nie.",
                    "cs": "Polož tři otázky k následujícímu textu a odpověz na ně.",
+                   "hr": "Postavi tri pitanja o sljedećem tekstu i odgovori na njih.",
                    "nl": "Stel drie vragen bij de volgende tekst en beantwoord ze.",
                    "sv": "Ställ tre frågor om följande text och svara på dem.",
                    "fi": "Esitä kolme kysymystä seuraavasta tekstistä ja vastaa niihin.",
@@ -678,6 +681,7 @@ INSTRUCTIONS = {
                   "uk": "Поясни наступний текст простими словами.",
                   "pl": "Wyjaśnij poniższy tekst prostymi słowami.",
                   "cs": "Vysvětli následující text jednoduchými slovy.",
+                  "hr": "Objasni sljedeći tekst jednostavnim riječima.",
                   "nl": "Leg de volgende tekst uit in eenvoudige woorden.",
                   "sv": "Förklara följande text med enkla ord.",
                   "fi": "Selitä seuraava teksti yksinkertaisilla sanoilla.",
@@ -699,6 +703,7 @@ INSTRUCTIONS = {
                    "uk": "Переклади наступний текст англійською.",
                    "pl": "Przetłumacz poniższy tekst na angielski.",
                    "cs": "Přelož následující text do angličtiny.",
+                   "hr": "Prevedi sljedeći tekst na engleski.",
                    "nl": "Vertaal de volgende tekst naar het Engels.",
                    "sv": "Översätt följande text till engelska.",
                    "fi": "Käännä seuraava teksti englanniksi.",
@@ -808,7 +813,7 @@ LANG3_TO_LANG2 = {
     "arb": "ar", "hin": "hi", "ben": "bn", "hun": "hu", "ell": "el", "heb": "he",
     "tha": "th", "dan": "da", "nob": "no", "ron": "ro", "kaz": "kk", "uzn": "uz",
     "kat": "ka", "hye": "hy", "slk": "sk", "slv": "sl", "lit": "lt", "lvs": "lv",
-    "ekk": "et", "bod": "bo", "mya": "my", "yue": "zh",
+    "ekk": "et", "bod": "bo", "mya": "my", "yue": "zh", "hrv": "hr",
 }
 
 
