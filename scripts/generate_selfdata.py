@@ -168,6 +168,34 @@ def _mapping(value):
     return value if isinstance(value, dict) else None
 
 
+
+def template_messages(msgs: list) -> list | None:
+    """`msgs` as the chat template takes them. The template renders tool-call
+    arguments only from a mapping (its sandbox has no JSON parser), while packs
+    keep the OpenAI format's JSON strings: a copy with every call's arguments
+    parsed, or None when one of them is not a JSON object."""
+    out = []
+    for m in msgs:
+        calls = m.get("tool_calls") if isinstance(m, dict) else None
+        if calls:
+            fixed = []
+            for call in calls:
+                fn = (call or {}).get("function") or {}
+                args = fn.get("arguments")
+                if args is None or (isinstance(args, str) and not args.strip()):
+                    args = {}
+                if not isinstance(args, dict):
+                    try:
+                        args = _mapping(args)
+                    except (RecursionError, MemoryError):
+                        args = None
+                if args is None:
+                    return None
+                fixed.append({**call, "function": {**fn, "arguments": args}})
+            m = {**m, "tool_calls": fixed}
+        out.append(m)
+    return out
+
 TOOLS_XML = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL | re.IGNORECASE)
 TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 TOOL_CALL_SCHEMA = re.compile(
@@ -918,6 +946,10 @@ class Ctx:
             tkw[self.args.strength_key] = effort
         if tools:
             tkw["tools"] = tools
+        msgs = template_messages(msgs)
+        if msgs is None:
+            self.notes["jobs with tool arguments that are not JSON objects"] += 1
+            return None
         try:
             out = self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=tokenize, **tkw)
         except Exception:  # noqa: BLE001 - the pack row cannot be rendered

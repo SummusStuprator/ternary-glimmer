@@ -513,23 +513,32 @@ def terminal_pivot() -> list[dict]:
 
 
 def hermes_traces() -> list[dict]:
-    tools = json.dumps([{"type": "function", "function": {"name": "clarify",
-                                                          "description": "Ask the user",
-                                                          "parameters": {"properties": {}}}}])
+    """Hermes format as the real rows have it: calls as <tool_call> text, results wrapped in
+    <tool_response>, the tool signatures in the system prompt (and, in some configs, in `tools`)."""
+    sig = [{"type": "function", "function": {"name": "clarify", "description": "Ask the user",
+                                             "parameters": {"properties": {"q": {"type": "string"}}}}}]
+    system = ("You are a function calling AI model. You are provided with function signatures within "
+              "<tools> </tools> XML tags. You may call one or more functions to assist with the user "
+              "query.\n<tools>\n" + json.dumps(sig) + "\n</tools>\nFor each function call return a json "
+              "object with function name and arguments within <tool_call> </tool_call> XML tags.")
+
+    def call(q):
+        return "<tool_call>\n" + json.dumps({"name": "clarify", "arguments": {"q": q}}) + "\n</tool_call>"
+
+    def result(body):
+        return "<tool_response>\n" + json.dumps({"name": "clarify", "content": body}) + "\n</tool_response>"
     return [
         {"id": "ht-1",
          "conversations": [
-            {"from": "system", "value": "You are a function calling AI model."},
+            {"from": "system", "value": system},
             {"from": "human", "value": "Find the staging deployment config."},
-            {"from": "gpt", "value": THINK_O + "\nI should search sessions.\n" + THINK_C
-             + "\n{\"name\": \"clarify\", \"arguments\": {\"q\": \"staging\"}}"},
-            {"from": "tool", "value": "results: none"},
-            {"from": "gpt", "value": THINK_O + " try another query " + THINK_C
-             + "\n{\"name\": \"clarify\", \"arguments\": {\"q\": \"deploy\"}}"},
-            {"from": "tool", "value": "results: one hit"},
+            {"from": "gpt", "value": THINK_O + "\nI should search sessions.\n" + THINK_C + "\n" + call("staging")},
+            {"from": "tool", "value": result("results: none")},
+            {"from": "gpt", "value": THINK_O + " try another query " + THINK_C + "\n" + call("deploy")},
+            {"from": "tool", "value": result("results: one hit")},
             {"from": "gpt", "value": "Found the config."},
          ],
-         "tools": tools, "category": "Agent Tools", "subcategory": "Memory",
+         "tools": json.dumps(sig), "category": "Agent Tools", "subcategory": "Memory",
          "task": "Look through past sessions"},
     ]
 

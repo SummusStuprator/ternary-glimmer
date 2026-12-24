@@ -446,6 +446,7 @@ class Source:
             job.setdefault("lang", None)
             job["id"] = f"{self.name}:{key}"
             _strip_header_lines(job)
+            _pair_tool_results(job)
             yield job
 
 
@@ -469,6 +470,50 @@ def _strip_header_lines(job: dict) -> None:
         msgs[0] = {**msgs[0], "content": content}
     else:
         del msgs[0]
+
+
+def _generator():
+    """scripts/generate_selfdata.py, whose Hermes-to-native converter the Hermes adapter uses
+    (imported as a package module in tests, from this script's directory when run)."""
+    try:
+        from scripts import generate_selfdata as gen
+    except ImportError:
+        import generate_selfdata as gen
+    return gen
+
+
+def _pair_tool_results(job: dict) -> None:
+    """Give every tool result that names neither its call nor its tool the call it answers,
+    in order: the chat template needs a name or a tool_call_id for each result, and an id it
+    cannot match is printed as the tool's name."""
+    msgs = job.get("messages")
+    if not msgs:
+        return
+    pending: list = []
+    for k, m in enumerate(msgs):
+        role = m.get("role")
+        if role == "assistant":
+            pending = [c for c in (m.get("tool_calls") or []) if isinstance(c, dict)]
+        elif role == "tool":
+            tcid = m.get("tool_call_id")
+            if tcid:
+                pending = [c for c in pending if c.get("id") != tcid]
+                if not m.get("name"):
+                    continue
+            if m.get("name") and tcid:
+                continue
+            call = pending.pop(0) if pending else None
+            if call is None:
+                continue
+            fixed = dict(m)
+            name = (call.get("function") or {}).get("name")
+            if name and not fixed.get("name"):
+                fixed["name"] = name
+            if call.get("id") and not fixed.get("tool_call_id"):
+                fixed["tool_call_id"] = call["id"]
+            msgs[k] = fixed
+        else:
+            pending = []
 
 SCAN_PER_JOB = 40  # rows read per wanted job by default
 MIN_SCAN = 20_000
@@ -1431,10 +1476,16 @@ def adap_terminal_pivot(src, i, row):
 
 @adapter("hermes_traces")
 def adap_hermes_traces(src, i, row):
-    """Function-calling traces from two model configs, two cuts each."""
-    msgs = row.get("conversations") or []
-    tools = _native_tools(row.get("tools")) or []
-    conv = _clean_tool_messages(msgs)
+    """Function-calling traces in the Hermes format (calls written as <tool_call> text, results
+    wrapped in <tool_response>), rebuilt into the native calls and results the teacher's chat
+    template renders, with the XML tool instructions taken out of the system prompt; two cuts
+    each. A trace that cannot be rebuilt faithfully is dropped."""
+    gen = _generator()
+    tools = _native_tools(row.get("tools")) or _native_tools(gen._extract_xml_tools(row)) or []
+    native = gen.normalize_trajectory(row)
+    if not native:
+        return
+    conv = _clean_tool_messages(native)
     conv = _drop_calls_to_undefined(conv, tools or None)
     if len(conv) < 4:
         return
@@ -1937,8 +1988,12 @@ def write_attribution(out_dir: str, sources: list[dict]):
 
 
 def _builder_sha() -> str:
-    with open(__file__, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+    """This file and the generator module the Hermes adapter borrows from."""
+    h = hashlib.sha256()
+    for path in (__file__, os.path.join(os.path.dirname(os.path.abspath(__file__)), "generate_selfdata.py")):
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
 
 
 def _cache_key(entry: dict, scale, seed) -> str:

@@ -44,6 +44,9 @@ TEMPLATE = """
         {%- if m.tool_calls -%}
             {%- if m.content -%}{{- '<|start|>assistant to=commentary<|message|>' ~ m.content ~ '<|eom|>' -}}{%- endif -%}
             {%- for tc in m.tool_calls -%}
+                {%- if tc.function.arguments is not mapping -%}
+                    {{- raise_exception('arguments must be a mapping, as in the teacher template') -}}
+                {%- endif -%}
                 {{- '<|start|>assistant to=' ~ tc.function.name ~ '<|message|><atem:function_calls>'
                    ~ tc.function.arguments | tojson ~ '</atem:function_calls>' -}}
                 {{- ('<|eot|>' if loop.last else '<|eom|>') -}}
@@ -83,6 +86,10 @@ def generate_jinja(source, msgs, add_generation_prompt, kwargs):
     from jinja2.sandbox import SandboxedEnvironment
     env = SandboxedEnvironment(autoescape=False)
     env.filters["tojson"] = json.dumps
+
+    def raise_exception(message):
+        raise ValueError(message)
+    env.globals["raise_exception"] = raise_exception
     return env.from_string(source).render(
         messages=msgs, add_generation_prompt=add_generation_prompt, **kwargs)
 
@@ -541,3 +548,31 @@ def test_fit_slot_lowers_the_planned_length_to_the_servers_slots(capsys):
     generate.fit_slot(args, {"default_generation_settings": {"n_ctx": 524288}})  # never raised
     generate.fit_slot(args, {})
     assert args.max_model_len == 32768
+
+
+def test_template_messages_parses_tool_arguments_without_touching_the_job():
+    msgs = [{"role": "user", "content": "list files"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd": "ls"}'}},
+                {"id": "c2", "type": "function", "function": {"name": "noop", "arguments": ""}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "a.py"}]
+    out = generate.template_messages(msgs)
+    assert out[1]["tool_calls"][0]["function"]["arguments"] == {"cmd": "ls"}
+    assert out[1]["tool_calls"][1]["function"]["arguments"] == {}
+    assert msgs[1]["tool_calls"][0]["function"]["arguments"] == '{"cmd": "ls"}'  # the pack job is unchanged
+    msgs[1]["tool_calls"][0]["function"]["arguments"] = "[1, 2]"
+    assert generate.template_messages(msgs) is None
+
+
+def test_agent_jobs_with_json_string_arguments_render(tmp_path):
+    tok = TemplateTokenizer()
+    ctx = make_ctx(tok, tmp_path)
+    msgs = [{"role": "user", "content": "list files"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd": "ls"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "a.py"}]
+    ids = ctx.render(msgs, effort="low")
+    assert ids and '"cmd": "ls"' in tok.decode(ids)
+    msgs[1]["tool_calls"][0]["function"]["arguments"] = "not json"
+    assert ctx.render(msgs, effort="low") is None
+    assert ctx.notes["jobs with tool arguments that are not JSON objects"] == 1

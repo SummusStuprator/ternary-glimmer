@@ -970,3 +970,58 @@ def test_muse_swe_gym_system_prompt_leaves_the_effort_to_the_template():
         first = job["messages"][0]
         if first["role"] == "system":
             assert "reasoning strength" not in first["content"].lower()
+
+
+def test_hermes_traces_become_native_calls_and_results():
+    for job in run_adapter("hermes_traces"):
+        text = json.dumps(job["messages"])
+        assert "<tool_call>" not in text and "<tool_response>" not in text and "<tools>" not in text
+        calls = {}
+        for m in job["messages"]:
+            for c in m.get("tool_calls") or []:
+                assert isinstance(c["function"]["arguments"], dict)
+                calls[c["id"]] = c["function"]["name"]
+            if m["role"] == "tool":
+                assert calls.get(m["tool_call_id"]) == m["name"] == "clarify"
+        assert calls and job["tools"][0]["function"]["name"] == "clarify"
+
+
+def test_tool_results_are_paired_with_their_calls_in_order():
+    job = {"messages": [
+        {"role": "user", "content": "run two things"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "ls", "arguments": "{}"}},
+            {"id": "b", "type": "function", "function": {"name": "cat", "arguments": "{}"}}]},
+        {"role": "tool", "content": "x"},
+        {"role": "tool", "content": "y"},
+        {"role": "user", "content": "again"},
+        {"role": "tool", "content": "stray"}]}
+    bp._pair_tool_results(job)
+    t1, t2, stray = job["messages"][2], job["messages"][3], job["messages"][5]
+    assert (t1["tool_call_id"], t1["name"], t2["tool_call_id"], t2["name"]) == ("a", "ls", "b", "cat")
+    assert "tool_call_id" not in stray and "name" not in stray  # nothing to pair it with
+
+
+def _template_problems(job: dict) -> list[str]:
+    """What the teacher's chat template would refuse or misrender in a pack job."""
+    out = []
+    msgs = job.get("messages") or []
+    if msgs and msgs[0].get("role") in ("system", "developer") and isinstance(msgs[0].get("content"), str) \
+            and "reasoning strength:" in msgs[0]["content"].lower():
+        out.append("system prompt sets the reasoning strength")
+    for m in msgs:
+        for c in m.get("tool_calls") or []:
+            args = (c.get("function") or {}).get("arguments")
+            if not isinstance(args, dict) and not isinstance(json.loads(args) if isinstance(args, str) and args.strip() else {}, dict):
+                out.append("tool arguments are not an object")
+        if m.get("role") == "tool" and not (m.get("name") or m.get("tool_call_id")):
+            out.append("tool result without a name or call id")
+        if m.get("role") == "assistant" and job.get("tools") and "<tool_call>" in str(m.get("content")):
+            out.append("calls written as text next to native tools")
+    return out
+
+
+@pytest.mark.parametrize("name", sorted(n for n in bp.ADAPTERS if (FIXTURES / f"{n}.jsonl").exists()))
+def test_every_adapter_writes_jobs_the_template_renders(name):
+    for job in run_adapter(name):
+        assert not _template_problems(job), (job["id"], _template_problems(job))
