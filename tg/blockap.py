@@ -31,8 +31,17 @@ import time
 import zlib
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
-from .stream import LINEARS, NORMS, Stack, length_batches, pack_codes, student_params
+from .stream import (
+    LINEARS,
+    NORMS,
+    Stack,
+    layer_forward,
+    length_batches,
+    pack_codes,
+    student_params,
+)
 
 STOP = {"flag": False}
 
@@ -194,6 +203,41 @@ def load_calibration(pattern: str, *, tokens: int, max_len: int, seed: int, rank
     return [s for _, s in mine], [k for k, _ in mine], digest.hexdigest()[:16], have
 
 
+def long_rows(pattern: str, *, holdout: bool):
+    """(kind, ids) of the long-text rows (tg.longtext), files in name order. Their own `holdout`
+    flag, set when they were built, decides which are held out: there are too few of them for a
+    hash to hold any out reliably."""
+    for path in row_files(pattern):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                ids = row.get("input_ids")
+                if ids and bool(row.get("holdout")) == holdout:
+                    yield str(row.get("kind") or "long"), ids
+
+
+def load_long(pattern: str, *, tokens: int, lengths: list[int], rank: int, world: int):
+    """Long calibration sequences: the training rows of `pattern`, each cut to its first L tokens
+    with L taking the values of `lengths` in turn, until `tokens` are collected for the machine
+    (no row is used twice). Sequence j goes to rank j % world, as in load_calibration. Returns
+    this rank's sequences, their kinds, a hash of the whole selection and the machine's tokens."""
+    picked, have = [], 0
+    for n, (kind, ids) in enumerate(long_rows(pattern, holdout=False)):
+        if have >= tokens:
+            break
+        seq = ids[: lengths[n % len(lengths)]]
+        picked.append((kind, seq))
+        have += len(seq)
+    digest = hashlib.sha256()
+    for kind, seq in picked:
+        digest.update(kind.encode())
+        digest.update(torch.tensor(seq, dtype=torch.int64).numpy().tobytes())
+    mine = picked[rank::world]
+    return [s for _, s in mine], [k for k, _ in mine], digest.hexdigest()[:16], have
+
+
 class Streams:
     """The teacher and student hidden-state streams of this rank's sequences (pinned bf16)."""
 
@@ -230,6 +274,31 @@ class Streams:
 
     def gather_den(self, batch: list[int]) -> torch.Tensor:
         return torch.cat([self.den[o:o + n] for o, n in self.rows(batch)])
+
+
+LOSS_CHUNK = 8192  # tokens per piece of the block loss
+
+
+def _loss_piece(o, t, x, w):
+    o, t, x = o.float(), t.float(), x.float()
+    sse = torch.where(w, ((o - t) ** 2).sum(-1), 0.0).sum()
+    cos = torch.where(w, torch.nn.functional.cosine_similarity(o - x, t - x, dim=-1), 0.0).sum()
+    return torch.stack([sse, cos])
+
+
+def block_loss(out: torch.Tensor, target: torch.Tensor, x: torch.Tensor, mask: torch.Tensor,
+               chunk: int = LOSS_CHUNK) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sum over real tokens of ||out - target||^2, and the mean cosine between the residual
+    updates (out - x) and (target - x). In pieces of `chunk` tokens, each recomputed in the
+    backward pass, so no fp32 copy of a long batch is ever kept."""
+    o, t, xs = (v.reshape(-1, v.shape[-1]) for v in (out, target, x))
+    w = mask.reshape(-1).bool()
+    total = None
+    for s in range(0, o.shape[0], chunk):
+        args = (o[s:s + chunk], t[s:s + chunk], xs[s:s + chunk], w[s:s + chunk])
+        part = checkpoint(_loss_piece, *args, use_reentrant=False) if o.requires_grad else _loss_piece(*args)
+        total = part if total is None else total + part
+    return total[0], total[1] / w.sum().clamp_min(1)
 
 
 def batch_context(stack: Stack, x: torch.Tensor, mask: torch.Tensor) -> dict:
@@ -358,15 +427,15 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teach
             with torch.no_grad():
                 t_on_s = stack.run(i, teacher_gpu, x_s, ctx)
             target = t_on_s if target_mode == "symmetric" else alpha * target.float() + (1 - alpha) * t_on_s.float()
+        x_in, kw = x_s.float() if dev.type != "cuda" else x_s, stack.layer_kwargs(i, ctx)
         with amp, torch.set_grad_enabled(grad):
-            out = layer(x_s.float() if dev.type != "cuda" else x_s, attention_mask=ctx["masks"][
-                stack.config.layer_types[i]], position_embeddings=ctx["rope"] if stack.config.layer_rope_theta[i]
-                else None, position_ids=ctx["pos"])
-        real = mask.bool()
-        o, t, xs = out.float()[real], target.float()[real], x_s.float()[real]
+            if x_s.shape[0] * x_s.shape[1] > stack.long_tokens:  # long: attention and FFN pieces recomputed
+                out = layer_forward(layer, x_in, kw, chunk=stack.mlp_chunk)
+            else:
+                out = layer(x_in, **kw)
         den = streams.gather_den(batch).to(dev).sum().clamp_min(1e-6)
-        mse = ((o - t) ** 2).sum() / den
-        cos = torch.nn.functional.cosine_similarity(o - xs, t - xs, dim=-1).mean()
+        sse, cos = block_loss(out, target, x_s, mask)
+        mse = sse / den
         return mse + cos_w * (1 - cos), mse.detach()
 
     before = sum(loss_on(b, grad=False)[1].item() for b in batches[: min(4, len(batches))])
@@ -412,11 +481,19 @@ def advance(stack: Stack, i: int, streams: Streams, buf: torch.Tensor, params: d
         x, mask = streams.gather(buf, batch, dev)
         with torch.no_grad():
             y = stack.run(i, params, x, batch_context(stack, x, mask))
-        if record_den:
-            d = ((y.float() - x.float()) ** 2).sum(-1)
+        if record_den:  # in pieces: an fp32 copy of a long batch would not fit next to it
+            d = torch.cat([((y[:, s:s + LOSS_CHUNK].float() - x[:, s:s + LOSS_CHUNK].float()) ** 2).sum(-1)
+                           for s in range(0, y.shape[1], LOSS_CHUNK)], dim=1)
             for b, (o, n) in enumerate(streams.rows(batch)):
                 streams.den[o:o + n].copy_(d[b, :n].cpu())
         streams.scatter(buf, batch, y)
+
+
+def stack_options(cfg: dict) -> dict:
+    """Stack's attention implementation and long-sequence settings (configs: `stack:`)."""
+    return {"attention": get(cfg, "stack.attention", "auto"),
+            "long_tokens": int(get(cfg, "stack.long_tokens", 16384)),
+            "mlp_chunk": int(get(cfg, "stack.chunk_tokens", 8192))}
 
 
 def config_hash(cfg: dict) -> str:
@@ -461,7 +538,8 @@ def main(argv=None) -> int:
     state_dir = get(cfg, "paths.state")
     os.makedirs(state_dir, exist_ok=True)
     stack = Stack(get(cfg, "paths.teacher"), dist.device, head=False,
-                  dtype=torch.float32 if get(cfg, "blockap.fp32", False) else torch.bfloat16)
+                  dtype=torch.float32 if get(cfg, "blockap.fp32", False) else torch.bfloat16,
+                  **stack_options(cfg))
     check_excludes(stack, cfg)
     hidden = stack.config.hidden_size
     tokens = int(get(cfg, "blockap.calib_tokens", 3_000_000))
@@ -475,11 +553,20 @@ def main(argv=None) -> int:
     # the ranks read the memory at different moments; they must split the same token count
     tokens = dist.min_int(tokens)
     micro = int(get(cfg, "blockap.micro_tokens", 8192))
+    long_pattern = get(cfg, "blockap.long_data")
+    long_tokens = int(tokens * float(get(cfg, "blockap.long_share", 0.2))) if long_pattern else 0
     seqs, kinds, calib, have = load_calibration(
-        get(cfg, "blockap.data"), tokens=tokens,
+        get(cfg, "blockap.data"), tokens=tokens - long_tokens,
         max_len=min(int(get(cfg, "blockap.max_len", 4096)), micro),
         seed=int(get(cfg, "seed", 0)), rank=dist.rank, world=dist.world,
         holdout_every=int(get(cfg, "e2eqp.holdout_every", 200)))
+    if long_tokens:
+        lseqs, lkinds, lcalib, lhave = load_long(
+            long_pattern, tokens=long_tokens, rank=dist.rank, world=dist.world,
+            lengths=[int(n) for n in get(cfg, "blockap.long_lengths", [16384, 32768, 65536])])
+        if lhave < long_tokens // 2:
+            log(f"only {lhave} long-text tokens for the {long_tokens} wanted", dist.rank)
+        seqs, kinds, calib, have = seqs + lseqs, kinds + lkinds, f"{calib}+{lcalib}", have + lhave
     log(f"calibration {calib}: {have} tokens, {len(seqs)} sequences on rank 0 "
         f"({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))})", dist.rank)
     streams = Streams(seqs, hidden, pin=dist.device.type == "cuda", dtype=stack.dtype)

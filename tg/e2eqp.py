@@ -38,11 +38,21 @@ from .blockap import (
     interleaved_lines,
     is_holdout,
     log,
+    long_rows,
     lr_at,
     row_files,
+    stack_options,
 )
 from .quant import EPS
-from .stream import LINEARS, NORMS, Stack, dequant, length_batches, unpack_codes
+from .stream import (
+    LINEARS,
+    NORMS,
+    Stack,
+    dequant,
+    host_checkpoint,
+    length_batches,
+    unpack_codes,
+)
 
 STOP = {"flag": False}
 
@@ -107,13 +117,24 @@ class Student:
             out[f"{n}.weight"] = self.norms[i * len(NORMS) + j]
         return out
 
+    def trainables(self, i: int) -> list[torch.Tensor]:
+        """The scales and norms of layer i."""
+        k = self._scale_at[i]
+        return [*(self.scales[k + j] for j in range(len(self.layout[i]))),
+                *(self.norms[i * len(NORMS) + j] for j in range(len(NORMS)))]
+
     def forward(self, ids: torch.Tensor, attn: torch.Tensor, *, ckpt: bool = True) -> torch.Tensor:
         x = self.stack.embed(ids)
         ctx = batch_context(self.stack, x, attn.to(self.device))
+        # a long batch keeps each layer's input in pinned host memory instead of on the GPU
+        long = ids.numel() > self.stack.long_tokens
         for i in range(self.stack.n_layers):
             def run(h, i=i):
                 return self.stack.run(i, self.layer_params(i), h, ctx)
-            x = checkpoint(run, x, use_reentrant=False) if ckpt and torch.is_grad_enabled() else run(x)
+            if ckpt and torch.is_grad_enabled():
+                x = host_checkpoint(run, x, self.trainables(i)) if long else checkpoint(run, x, use_reentrant=False)
+            else:
+                x = run(x)
         return torch.func.functional_call(self.stack.norm, {"weight": self.final_norm}, (x,), strict=True)
 
     def save_states(self, state_dir: str, out_dir: str) -> None:
@@ -142,7 +163,37 @@ def seq_len(cfg: dict) -> int:
 
 def rows(cfg: dict, *, holdout: bool):
     """(kind, ids) of generated rows with token ids, all files read in turn; a row is held out for
-    evaluation by its own bytes (blockap.is_holdout), so stage A skips the same rows."""
+    evaluation by its own bytes (blockap.is_holdout), so stage A skips the same rows. With
+    e2eqp.long_data, training rows also include long-text rows (their first long_max_len tokens)
+    for long_share of the tokens; those repeat when they run out."""
+    short = generated_rows(cfg, holdout=holdout)
+    pattern = get(cfg, "e2eqp.long_data")
+    share = float(get(cfg, "e2eqp.long_share", 0.25)) if pattern and not holdout else 0.0
+    if share <= 0:
+        yield from short
+        return
+    cut = int(get(cfg, "e2eqp.long_max_len", 32768))
+    longs, n_short, n_long, fresh = long_rows(pattern, holdout=False), 0, 0, True
+    while True:
+        if longs is not None and n_long < share * (n_short + n_long):
+            item = next(longs, None)
+            if item is None:  # used up: again from the start, unless there were none at all
+                longs, fresh = (None, True) if fresh else (long_rows(pattern, holdout=False), True)
+                continue
+            fresh = False
+            kind, ids = item
+            ids = ids[:cut]
+            n_long += len(ids)
+            yield kind, ids
+            continue
+        item = next(short, None)
+        if item is None:
+            return
+        n_short += len(item[1])
+        yield item
+
+
+def generated_rows(cfg: dict, *, holdout: bool):
     every, n = int(get(cfg, "e2eqp.holdout_every", 200)), seq_len(cfg)
     for line in interleaved_lines(row_files(get(cfg, "e2eqp.data"))):
         if is_holdout(line, every) != holdout:
@@ -259,7 +310,48 @@ def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
            for k, v in zip(kinds, sums, strict=False)}
     tot = [sum(v[i] for v in sums) for i in range(3)]
     out["all"] = {"kl": tot[0] / max(tot[2], 1), "top1": tot[1] / max(tot[2], 1), "tokens": int(tot[2])}
+    if get(cfg, "e2eqp.long_data"):
+        out["long"] = evaluate_long(stack, student, cfg, dist)
     return out
+
+
+def position_buckets(n: int, edges: list[int]) -> list[tuple[int, int]]:
+    """[a, b) token ranges of a sequence of n tokens: 0-edges[0], edges[0]-edges[1], ..."""
+    out, a = [], 0
+    for b in [*edges, n]:
+        b = min(b, n)
+        if b > a:
+            out.append((a, b))
+            a = b
+    return out
+
+
+def evaluate_long(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
+    """KL(T=1) and top-1 agreement by position on held-out long-text rows (their first
+    long_eval_len tokens), forward only: whether the student still reads far back as the
+    teacher does. Buckets end at 4K, 32K and 128K tokens."""
+    dev = dist.device
+    n = int(get(cfg, "e2eqp.long_eval_len", 131072))
+    want = int(get(cfg, "e2eqp.long_eval_rows", 8))
+    held = [ids[:n] for _, ids in long_rows(get(cfg, "e2eqp.long_data"), holdout=True)][:want]
+    edges = [4096, 32768, 131072]
+    names = [f"{a // 1024}K-{b // 1024}K" for a, b in position_buckets(max(edges) * 8, edges)]
+    sums = torch.zeros((len(names), 3), dtype=torch.float64, device=dev)
+    for ids in held[dist.rank::dist.world]:
+        st = teacher_hidden(stack, [ids], dev, len(ids))
+        x_ids, attn = pad(st, [0])
+        t_h, _ = st.gather(st.x_t, [0], dev)
+        with torch.no_grad():
+            s_h = student.forward(x_ids, attn, ckpt=False)
+            for k, (a, b) in enumerate(position_buckets(len(ids), edges)):
+                # the window [a, b] predicts tokens a+1 .. b
+                stats = losses.agreement_stats(s_h[:, a:b + 1], t_h[:, a:b + 1], x_ids[:, a:b + 1].to(dev),
+                                               s_head=stack.head, t_head=stack.head)
+                sums[k] += torch.tensor([stats["kl"], stats["top1"], stats["n"]], dtype=torch.float64, device=dev)
+        del st, t_h, s_h
+    sums = dist.all_sum(sums).cpu().tolist()
+    return {name: {"kl": v[0] / max(v[2], 1), "top1": v[1] / max(v[2], 1), "tokens": int(v[2])}
+            for name, v in zip(names, sums, strict=True) if v[2]}
 
 
 def main(argv=None) -> int:
@@ -278,7 +370,7 @@ def main(argv=None) -> int:
     out_dir = get(cfg, "paths.e2e", os.path.join(state_dir, "e2e"))
     os.makedirs(out_dir, exist_ok=True)
     stack = Stack(get(cfg, "paths.teacher"), dev, dtype=torch.float32 if get(cfg, "blockap.fp32", False)
-                  else torch.bfloat16)
+                  else torch.bfloat16, **stack_options(cfg))
     student = Student(stack, state_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)))
     lr = float(get(cfg, "e2eqp.lr", 1e-5))
     opt = torch.optim.AdamW([{"params": list(student.scales), "lr": lr},
@@ -322,20 +414,27 @@ def main(argv=None) -> int:
             kl = losses.kd_kl(s_h, t_h, mask=mask, s_head=stack.head, t_head=stack.head)
             if not math.isfinite(kl.item()):
                 raise FloatingPointError(f"non-finite KL at step {meta['step']}")
-            (kl / accum).backward()
+            n_tok = int(mask.sum().item())
+            # summed over tokens here and divided by the step's tokens below: every token of a step
+            # weighs the same, so a long row counts by its length, not as one more micro-batch
+            (kl * n_tok).backward()
             pending += 1
-            local_tokens += int(mask.sum().item())
+            local_tokens += n_tok
             if pending < accum:  # every rank runs the same micro-batches, so they step together
                 continue
+            # summed over the ranks, so every rank sees the same count and stops at the same step
+            step_tokens = int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())
+            # the schedule runs on tokens: steps with long rows hold more of them
             for g, base in zip(opt.param_groups, base_lrs, strict=True):
-                g["lr"] = base * lr_at(meta["step"], total_steps)
-            dist.all_mean([p.grad for p in params if p.grad is not None])
+                g["lr"] = base * lr_at(meta["tokens"] + step_tokens - 1, budget)
+            grads = [p.grad for p in params if p.grad is not None]
+            dist.all_mean(grads)
+            torch._foreach_mul_(grads, dist.world / max(step_tokens, 1))
             gnorm = torch.nn.utils.clip_grad_norm_(params, float(get(cfg, "e2eqp.clip", 1.0)))
             opt.step()
             opt.zero_grad(set_to_none=False)
             meta["step"] += 1
-            # summed over the ranks, so every rank sees the same count and stops at the same step
-            meta["tokens"] += int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())
+            meta["tokens"] += step_tokens
             pending, local_tokens = 0, 0
             if meta["step"] % int(get(cfg, "e2eqp.log_every", 10)) == 0:
                 rate = (meta["tokens"] - tokens0) / max(time.monotonic() - t0, 1e-9)

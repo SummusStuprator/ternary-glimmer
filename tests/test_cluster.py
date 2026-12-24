@@ -360,6 +360,8 @@ def test_cluster_job_export_copies_the_student(tmp_path):
     for name in ("layer_000.pt", "layer_001.pt", "final_norm.pt", "eval.json"):
         (state / "e2e" / name).write_text("x")
     (state / "layer_000.json").write_text("{}")
+    (tmp_path / "ckpt" / "long").mkdir()
+    (tmp_path / "ckpt" / "long" / "long-00.jsonl").write_text("")  # long text built by an earlier stage
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {**os.environ, "STAGE": "export", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
            "KRATER_OUTPUT_DIR": str(tmp_path / "out"), "PYTHON": sys.executable, "NGPU": "1",
@@ -373,6 +375,8 @@ def test_cluster_job_export_copies_the_student(tmp_path):
         run = yaml.safe_load(f)
     assert os.path.normpath(run["paths"]["state"]) == os.path.normpath(state)
     assert run["blockap"]["data"].endswith("/**/*.jsonl")
+    for stage in ("blockap", "e2eqp"):
+        assert run[stage]["long_data"].replace("\\", "/").endswith("ckpt/long/long-*.jsonl")
 
 
 def test_available_ram_counts_the_page_cache(tmp_path):

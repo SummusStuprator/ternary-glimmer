@@ -10,7 +10,10 @@
 # resumes); STAGE=export copies the compact student (packed codes, scales, norms) and its evaluation to
 # KRATER_OUTPUT_DIR/student. scripts/cluster_export.py turns that into a Hugging Face checkpoint on a
 # machine with room for one. Generated rows come from ROWS_DIR, or from the Hugging Face dataset
-# ROWS_REPO (downloaded into ROWS_DIR). Each stage exits 0 when it is finished or was stopped cleanly.
+# ROWS_REPO (downloaded into ROWS_DIR). Long-text rows (tg.longtext: code repositories and books in
+# the teacher's chat template, for long-context training) are built once into LONG_DIR, next to the
+# state, so every stage and every resume reads the same ones; LONG_TEXT=0 trains without them.
+# Each stage exits 0 when it is finished or was stopped cleanly.
 set -euo pipefail
 
 STAGE="${STAGE:?set STAGE to blockap, e2eqp, eval or export}"
@@ -31,6 +34,8 @@ fi
 STATE_DIR="${STATE_DIR:?set STATE_DIR (or run inside a Krater job)}"
 OUTPUT_DIR="${OUTPUT_DIR:-$STATE_DIR/output}"
 ROWS_DIR="${ROWS_DIR:-/tmp/rows}"
+LONG_DIR="${LONG_DIR:-$(dirname "$STATE_DIR")/long}"
+LONG_TEXT="${LONG_TEXT:-1}"
 log() { echo "[cluster_job $STAGE] $*"; }
 mkdir -p "$STATE_DIR" "$OUTPUT_DIR" "$ROWS_DIR"
 export PYTHONPATH="$TG_DIR${PYTHONPATH:+:$PYTHONPATH}"
@@ -53,18 +58,26 @@ from huggingface_hub import snapshot_download
 snapshot_download(sys.argv[1], repo_type="dataset", local_dir=sys.argv[2], allow_patterns=["*.jsonl"])
 PY
     fi
+    if [ "$LONG_TEXT" != 0 ]; then
+        log "long text -> $LONG_DIR"
+        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" || log "long text not built; training without it"
+    fi
 fi
 
 run_cfg="$STATE_DIR/../cluster-run.yaml"
-"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" <<'PY'
+long_rows=""
+[ "$LONG_TEXT" != 0 ] && [ -f "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
+"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" <<'PY'
 import sys
 import yaml
-src, dst, teacher, state, rows = sys.argv[1:]
+src, dst, teacher, state, rows, long_rows = sys.argv[1:]
 with open(src, encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 cfg.setdefault("paths", {}).update(teacher=teacher, state=state)
 for stage in ("blockap", "e2eqp"):
     cfg.setdefault(stage, {})["data"] = f"{rows}/**/*.jsonl"  # every jsonl below ROWS_DIR
+    if long_rows:
+        cfg[stage]["long_data"] = long_rows
 with open(dst, "w", encoding="utf-8") as f:
     yaml.safe_dump(cfg, f)
 PY

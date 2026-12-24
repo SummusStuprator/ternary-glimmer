@@ -20,6 +20,7 @@ import os
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
            "self_attn.gate_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
@@ -113,7 +114,8 @@ def student_params(state: dict, device, *, teacher_layer: dict | None = None,
 class Stack:
     """The text model's skeleton plus the small pieces that live on the GPU."""
 
-    def __init__(self, model_dir: str, device, *, head: bool = True, dtype=torch.bfloat16):
+    def __init__(self, model_dir: str, device, *, head: bool = True, dtype=torch.bfloat16,
+                 attention: str = "sdpa", long_tokens: int = 16384, mlp_chunk: int = 8192):
         from transformers import AutoConfig
         from transformers.models.muse_glimmer import modeling_muse_glimmer as M
 
@@ -121,9 +123,16 @@ class Stack:
         self.device = torch.device(device)
         self.dtype = dtype  # of teacher weights and hidden states; bf16 except in parity tests
         self.weights = TeacherWeights(model_dir)
+        from .attention import register_varlen, resolve_attention
         tc = text_config_of(AutoConfig.from_pretrained(model_dir))
-        tc._attn_implementation = "sdpa"
+        # varlen: FlashAttention-2 over each row, memory linear in the length and no n x n mask, so
+        # long sequences fit; sdpa builds dense masks (exact on CPU, for tests and short rows)
+        tc._attn_implementation = resolve_attention(attention, self.device)
+        if tc._attn_implementation == "varlen":
+            register_varlen()
         self.config = tc
+        # a batch with more tokens than long_tokens runs layer by layer in pieces (layer_forward)
+        self.long_tokens, self.mlp_chunk = int(long_tokens), int(mlp_chunk)
         with torch.device("meta"):
             self.layers = nn.ModuleList(M.MuseGlimmerTextDecoderLayer(tc, i) for i in range(tc.num_hidden_layers))
         for layer in self.layers:
@@ -155,19 +164,28 @@ class Stack:
             create_causal_mask,
             create_sliding_window_causal_mask,
         )
-        kw = {"config": self.config, "inputs_embeds": x, "attention_mask": attn, "cache": None,
-              "position_ids": pos}
-        return {"masks": {"full_attention": create_causal_mask(**kw),
-                          "sliding_attention": create_sliding_window_causal_mask(**kw)},
-                "rope": self.rotary(x, pos), "pos": pos}
+        if self.config._attn_implementation == "varlen":
+            # Rows are right-padded and attention is causal, so no real token ever sees a pad: the
+            # kernel runs each row whole and needs no mask (pad positions are never read).
+            masks = {"full_attention": None, "sliding_attention": None}
+        else:
+            kw = {"config": self.config, "inputs_embeds": x, "attention_mask": attn, "cache": None,
+                  "position_ids": pos}
+            masks = {"full_attention": create_causal_mask(**kw),
+                     "sliding_attention": create_sliding_window_causal_mask(**kw)}
+        return {"masks": masks, "rope": self.rotary(x, pos), "pos": pos}
+
+    def layer_kwargs(self, i: int, ctx: dict) -> dict:
+        return {"attention_mask": ctx["masks"][self.config.layer_types[i]],
+                "position_embeddings": ctx["rope"] if self.config.layer_rope_theta[i] else None,
+                "position_ids": ctx["pos"]}
 
     def run(self, i: int, params: dict, x: torch.Tensor, ctx: dict) -> torch.Tensor:
         """Decoder layer i with the given weights."""
-        return torch.func.functional_call(
-            self.layers[i], params, (x,),
-            {"attention_mask": ctx["masks"][self.config.layer_types[i]],
-             "position_embeddings": ctx["rope"] if self.config.layer_rope_theta[i] else None,
-             "position_ids": ctx["pos"]}, strict=True)
+        kw = self.layer_kwargs(i, ctx)
+        if x.shape[0] * x.shape[1] > self.long_tokens:
+            return layer_forward(self.layers[i], x, kw, params=params, chunk=self.mlp_chunk)
+        return torch.func.functional_call(self.layers[i], params, (x,), kw, strict=True)
 
     def teacher_params(self, i: int, *, cpu: dict | None = None) -> dict[str, torch.Tensor]:
         cpu = cpu if cpu is not None else self.weights.layer(i)
@@ -176,6 +194,85 @@ class Stack:
 
     def final(self, h: torch.Tensor) -> torch.Tensor:
         return self.norm(h)
+
+
+BLOCKS = ("input_layernorm", "self_attn", "post_attention_layernorm", "pre_feedforward_layernorm", "mlp",
+          "post_feedforward_layernorm")
+
+
+def layer_forward(layer: nn.Module, x: torch.Tensor, attn_kw: dict, *, params: dict | None = None,
+                  chunk: int = 8192) -> torch.Tensor:
+    """layer(x, **attn_kw) for a long sequence: the same computation as the decoder layer's own
+    forward, with the feed-forward block (position-wise) run over pieces of `chunk` tokens, and with
+    gradients on, the attention block and every piece recomputed in the backward pass instead of
+    kept. Peak memory then grows with the attention block only.
+
+    With `params`, the layer's weights come from that dict (torch.func.functional_call, as in
+    Stack.run). Each recomputed block receives the weights as an argument: functional_call swaps
+    weights in only for its own duration, so a recompute in the backward pass would otherwise run
+    on the module's placeholders."""
+    def call(name, p, *args, **kw):
+        mod = getattr(layer, name)
+        return mod(*args, **kw) if p is None else torch.func.functional_call(mod, p, args, kw, strict=True)
+
+    blocks = {n: None for n in BLOCKS} if params is None else \
+        {n: {k[len(n) + 1:]: v for k, v in params.items() if k.startswith(n + ".")} for n in BLOCKS}
+
+    n = x.shape[-2]
+    step = n if chunk <= 0 else max(1, chunk // max(x.shape[0], 1))
+
+    def pieces(fn, h):
+        """fn over pieces of the sequence (fn is position-wise), joined again."""
+        parts = [fn(h[..., s:s + step, :]) for s in range(0, n, step)]
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-2)
+
+    def attention(h, p):
+        # the norms are position-wise too: in pieces, their fp32 intermediates stay small
+        a = pieces(lambda c: call("input_layernorm", p["input_layernorm"], c), h)
+        a, _ = call("self_attn", p["self_attn"], hidden_states=a, **attn_kw)
+        return pieces(lambda c: call("post_attention_layernorm", p["post_attention_layernorm"], c), a)
+
+    def feed_forward(h, p):
+        m = call("pre_feedforward_layernorm", p["pre_feedforward_layernorm"], h)
+        m = call("mlp", p["mlp"], m)
+        return call("post_feedforward_layernorm", p["post_feedforward_layernorm"], m)
+
+    def run(fn, *args):
+        return checkpoint(fn, *args, use_reentrant=False) if torch.is_grad_enabled() else fn(*args)
+
+    h = x + run(attention, x, blocks)
+    parts = [run(feed_forward, h[..., s:s + step, :], blocks) for s in range(0, n, step)]
+    return h + (parts[0] if len(parts) == 1 else torch.cat(parts, dim=-2))
+
+
+class _HostCheckpoint(torch.autograd.Function):
+    """y = fn(x), keeping only x for the backward pass, in pinned host memory: the backward pass
+    copies it back, runs fn again with gradients and back-propagates through it. Gradients of the
+    parameters fn uses reach their .grad directly (as with a reentrant checkpoint); `params` only
+    tie y to them, so y needs a gradient even when x does not (the first layer's input)."""
+
+    @staticmethod
+    def forward(ctx, x, fn, *params):
+        ctx.fn, ctx.device, ctx.x_grad = fn, x.device, x.requires_grad
+        ctx.host = torch.empty(x.shape, dtype=x.dtype, pin_memory=x.is_cuda)
+        ctx.host.copy_(x.detach(), non_blocking=True)  # stream-ordered: done before x's memory is reused
+        with torch.no_grad():
+            return fn(x.detach())
+
+    @staticmethod
+    def backward(ctx, grad):
+        x = ctx.host.to(ctx.device, non_blocking=True).requires_grad_(ctx.x_grad)
+        ctx.host = None
+        with torch.enable_grad():
+            y = ctx.fn(x)
+        torch.autograd.backward(y, grad)
+        return (x.grad if ctx.x_grad else None, None) + (None,) * (len(ctx.needs_input_grad) - 2)
+
+
+def host_checkpoint(fn, x: torch.Tensor, params: list[torch.Tensor]) -> torch.Tensor:
+    """fn(x) for a long sequence in training: like a checkpoint, but the saved input lives in
+    pinned host memory, so a stack of long layers keeps no hidden states on the GPU."""
+    return _HostCheckpoint.apply(x, fn, *params)
 
 
 def padded_batch(seqs: list[list[int]], pad_id: int = 0):

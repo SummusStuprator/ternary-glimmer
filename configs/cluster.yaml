@@ -9,6 +9,11 @@ paths:
   state: /tmp/state              # per-layer student state; KRATER_CHECKPOINT_DIR/state in a job
   # e2e: <state>/e2e             # stage B output (defaults to a subfolder of state)
 
+stack:
+  attention: auto                # varlen (FlashAttention-2, no masks, memory linear in length) on CUDA; sdpa elsewhere
+  long_tokens: 16384             # a batch with more tokens runs each layer in pieces (attention block, then FFN)
+  chunk_tokens: 8192             # tokens per piece; the pieces are recomputed in the backward pass
+
 quant:
   group_size: 256                # one scale per 256 inputs: the block size of TQ1_0 / TQ2_0, so free at export
   ste_window: 1.5                # straight-through window of the learned-scale path (ParetoQ)
@@ -31,6 +36,9 @@ blockap:
   alpha: 1.0
   train_excluded: true           # k_proj and v_proj train in full precision too
   save_latent: none              # int8: also keep a latent that reproduces the codes (+0.5 GB per layer)
+  # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh: code and books (tg.longtext)
+  long_share: 0.2                # of calib_tokens: long-text sequences, whole, as their own steps
+  long_lengths: [16384, 32768, 65536]  # in turn; 64K peaks at about 21 GB on a 24 GB GPU
 
 e2eqp:
   data: /tmp/rows/*.jsonl
@@ -47,3 +55,8 @@ e2eqp:
   holdout_every: 200             # 1 row in 200 (by a hash of the row) is held out; stage A skips them too
   eval_rows: 64                  # spread over the kinds; each costs a teacher and a student pass
   log_every: 10
+  # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh
+  long_share: 0.25               # of the training tokens: long-text rows (each step weighs every token alike)
+  long_max_len: 32768            # their first 32K tokens; each layer input waits in pinned host memory
+  long_eval_len: 131072          # forward-only KL by position (0-4K, 4K-32K, 32K-128K) on held-out long text
+  long_eval_rows: 8
