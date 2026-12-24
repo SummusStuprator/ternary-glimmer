@@ -897,11 +897,12 @@ def row_meta(job: dict, date: str, effort: str, sample: int | None, prompt_index
 
 # ------------------------------------------------------- pack job execution
 
-SENTINEL = "SENTINEL"  # marks the user turn while sampling a self-instruct user message
 SELF_MAX_TRIES = 8      # rejected self samples before the job is dropped
 SELF_WINDOW = 20000     # accepted self prompts kept for near-duplicate checks
-ANSWER_MARKERS = ("sure,", "the answer is", "here is", "here's", "i cannot", "i'm sorry",
-                  "as an ai", "to answer", "of course")
+# openings of a reply about the request rather than the message it asked for
+SELF_PREFACES = ("sure,", "sure!", "sure.", "of course", "certainly", "here is a message",
+                 "here's a message", "here is one", "here's one", "i cannot", "i can't", "i'm sorry",
+                 "as an ai")
 # The fixed media marker llama-server replaces with each image (LLAMA_MEDIA_MARKER when set).
 MEDIA_MARKER = os.environ.get("LLAMA_MEDIA_MARKER", "<__media__>")
 IMAGE_RE = re.compile(r"<\|patch\|>")
@@ -1180,30 +1181,41 @@ def answer_text_from_tokens(tok, tokens) -> str:
     return tok.decode(tokens) if tokens else ""
 
 
-def _self_system(rng) -> str:
-    """One domain x language instruction for Magpie-style user-message sampling.
-    Drawn from a config list (`generate.self_prompts`) when set; otherwise from
-    the built-in instruction list."""
-    prompts = getattr(_self_system, "list", None)
-    if prompts is None:
+def _self_requests() -> list[str]:
+    """The self-instruct requests: a config list (`generate.self_prompts`, one
+    per line, or TG_SELF_PROMPTS as JSON) when set, else the built-in one."""
+    requests = getattr(_self_instruction, "list", None)
+    if requests is None:
         loaded = json.loads(os.environ.get("TG_SELF_PROMPTS", "null"))
         if isinstance(loaded, list) and loaded:
-            prompts = loaded
-        elif isinstance(getattr(_self_system, "file", None), str):
-            with open(_self_system.file, encoding="utf-8") as f:
-                prompts = [line.strip() for line in f if line.strip()]
-            if not prompts:
-                raise SystemExit(f"no self-sampling instructions in {_self_system.file}")
+            requests = [str(r) for r in loaded]
+        elif isinstance(getattr(_self_instruction, "file", None), str):
+            with open(_self_instruction.file, encoding="utf-8") as f:
+                requests = [line.strip() for line in f if line.strip()]
+            if not requests:
+                raise SystemExit(f"no self-instruct requests in {_self_instruction.file}")
         else:
-            _self_system.list = []
-            return _builtin_self_system(rng)
-        _self_system.list = prompts
-    return rng.choice(prompts) if prompts else _builtin_self_system(rng)
+            requests = [SELF_REQUEST]
+        _self_instruction.list = requests
+    return requests
 
 
-# Built-in Magpie system prompts: an assistant-directed domain x language
-# instruction, so the teacher's sampled user turns cover many fields and
-# languages. A config list (generate.self_prompts) replaces them.
+def _self_instruction(rng) -> str:
+    """One request for a user message, with a domain and a language drawn into
+    its {domain} and {lang} fields."""
+    lang = rng.choices([name for name, _ in SELF_LANGS], weights=[w for _, w in SELF_LANGS])[0]
+    domain = rng.choice(SELF_DOMAINS)
+    return rng.choice(_self_requests()).replace("{domain}", domain).replace("{lang}", lang)
+
+
+# The built-in self-instruct request, filled with a domain and a language so the
+# teacher's own user messages cover many fields and languages. With the real
+# teacher it gives realistic messages that end on their own (a question, a
+# request with its background, data or text pasted in), in a few hundred tokens.
+SELF_REQUEST = ("Write one message that a real person might send to an AI assistant for help with "
+                "{domain}. Write it in {lang}, the way people really write: it can be a quick question, "
+                "a detailed request with context, or something pasted in to work on. Return only the "
+                "message, nothing else.")
 SELF_DOMAINS = (
     "everyday cooking and nutrition", "travel planning", "home repair and maintenance",
     "personal finance and budgeting", "gardening", "pets and animal care", "health and fitness",
@@ -1228,42 +1240,45 @@ SELF_LANGS = (
     ("Hebrew", 1), ("Persian", 1), ("Thai", 1), ("Bengali", 1), ("Swahili", 1), ("Romanian", 1),
     ("Hungarian", 1),
 )
+SELF_REQUEST_MAX = 1024  # low-effort reasoning plus the message; real ones end within a few hundred
+QUOTES = {'"': '"', "\u201c": "\u201d", "\u201e": "\u201c", "\u00ab": "\u00bb", "\u300c": "\u300d"}
 
 
-def _builtin_self_system(rng) -> str:
-    lang = rng.choices([name for name, _ in SELF_LANGS], weights=[w for _, w in SELF_LANGS])[0]
-    return (f"You are a helpful assistant. Most people who write to you need help with "
-            f"{rng.choice(SELF_DOMAINS)}, and they usually write in {lang}.")
+def unquote(text: str) -> str:
+    """The text without one pair of quotes around all of it (and none inside)."""
+    text = text.strip()
+    close = QUOTES.get(text[:1])
+    if close and len(text) > 2 and text.endswith(close) and text[0] not in text[1:-1] \
+            and close not in text[1:-1]:
+        return text[1:-1].strip()
+    return text
 
 
 def self_flow(job, ctx, date, effort, sample_no):
-    """self (Magpie): sample a user message from the teacher itself, then
-    answer it as a fresh conversation. The sampled user text is kept in the
-    row (it is the teacher's own output). The pre-query prefix is sent as
-    token ids, so the server adds no second BOS and stops at the end-of-message
-    token like any other request."""
+    """self: the teacher writes the user message itself, then answers it as a
+    fresh conversation. Stage 1 asks it, at low effort, for a message a real
+    person might send about a drawn domain in a drawn language; the request
+    never enters the row, the message does (it is the teacher's own output).
+    Sampling at the user position instead (Magpie) does not work with this
+    teacher: it loops and never ends the turn. A rejected message (cut off,
+    a reply rather than a message, or close to one already written) is asked
+    for again with a new domain and language."""
     rng = random.Random(f"{ctx.args.seed}:self:{job['id']}:{sample_no}")
-    system = _self_system(rng)
-    prefix = ctx.render([{"role": "system", "content": system},
-                         {"role": "user", "content": SENTINEL}], date=date, tokenize=False)
-    if not isinstance(prefix, str) or SENTINEL not in prefix:
-        ctx.notes["self templates unusable"] += 1
-        return None
-    head, tail = prefix.split(SENTINEL, 1)
-    stop_str = tail.split("<|start|>", 1)[0] or "<|eot|>"
-    head_ids = ctx.tok.encode(head, add_special_tokens=False)
     for attempt in range(SELF_MAX_TRIES):
-        tokens, text, finish = yield Ask(ids=head_ids, max_new=512, tag="sample",
-                                         seed=ctx.seed_of(job["id"], sample_no, 100 + attempt),
-                                         sampling={"temperature": 1.0, "top_p": 1.0, "top_k": 0})
-        question = (text or "").split(stop_str, 1)[0].strip()
+        ids = ctx.render([{"role": "user", "content": _self_instruction(rng)}], effort="low", date=date)
+        if ids is None or len(ids) > ctx.room():
+            ctx.notes["jobs unrenderable"] += 1
+            return None
+        tokens, text, finish = yield Ask(ids=ids, max_new=SELF_REQUEST_MAX, tag="sample",
+                                         seed=ctx.seed_of(job["id"], sample_no, 100 + attempt))
+        question = unquote(history_answer(text)["content"]) if tokens and finish != "length" else ""
         low = question.lower()
-        if (finish == "length" or len(question) < 12 or "<|" in question
-                or any(low.startswith(m) for m in ANSWER_MARKERS) or ctx.near_duplicate(question)):
+        if (len(question) < 12 or "<|" in question
+                or any(low.startswith(m) for m in SELF_PREFACES) or ctx.near_duplicate(question)):
             ctx.notes["self samples rejected"] += 1
             continue
         ctx.remember(question)
-        conv = [{"role": "system", "content": system}, {"role": "user", "content": question}]
+        conv = [{"role": "user", "content": question}]
         ids = ctx.render(conv, effort=effort, date=date)
         if ids is None:
             ctx.notes["jobs unrenderable"] += 1
@@ -2304,7 +2319,8 @@ def main():
                     help=f"pack mode: only jobs up to (short) or over (long) {BAND_CHARS:,} characters, "
                          "so machines with short and long slots split every source between them")
     ap.add_argument("--self-prompts", default=None,
-                    help="pack mode: file holding one Magpie sampling instruction per line")
+                    help="pack mode: file holding one self-instruct request per line; "
+                         "{domain} and {lang} are filled in")
     ap.add_argument("--efforts-by-kind", default="{}",
                     help='pack mode: per-kind effort weights as JSON, e.g. {"code": ".15/.35/.35/.15"}')
     ap.add_argument("--max-new-by-effort", default="{}",
@@ -2392,7 +2408,7 @@ def generate_shard(args, path: str, lock: ShardLock, start_time: float) -> None:
         print(f"{path}: already has {written} tokens")
         return
     if getattr(args, "self_prompts", None):
-        _self_system.file = args.self_prompts
+        _self_instruction.file = args.self_prompts
 
     tok = AutoTokenizer.from_pretrained(args.model)
     rng = random.Random(f"{args.seed}:{args.shard}:{written}")

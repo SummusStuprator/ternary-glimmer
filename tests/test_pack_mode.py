@@ -263,43 +263,77 @@ def test_chain_flow_strips_prior_reasoning_from_history(tmp_path):
     assert bytes(row.new).decode() == "to=user<|message|>Second<|eot|>" + chr(7)
 
 
-def test_self_flow_samples_a_user_message_then_answers_it(tmp_path, monkeypatch):
+def test_self_flow_asks_for_a_user_message_then_answers_it(tmp_path, monkeypatch):
     tok = TemplateTokenizer()
     ctx = make_ctx(tok, tmp_path, efforts=json.dumps({"self": "1/0/0/0"}))
-    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Ask about cooking pasta."]))
-    generate._self_system.list = None  # a previous test may have cached the list
+    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Write a message about {domain} in {lang}."]))
+    generate._self_instruction.list = None  # a previous test may have cached the list
     j = job("a", "s1", kind="self", job_type="self")
-    questions = iter(["How do I cook pasta al dente?", "How do I cook rice?"])
-    kinds = []
+    asks = []
     def complete(ask, sampling):
-        kinds.append("sample" if ask.tag == "sample" else "answer")
+        asks.append((ask.tag, bytes(ask.ids).decode()))
         if ask.tag == "sample":
-            return list(next(questions).encode()) + [7], "stop"
+            return list(b"to=self<|message|>A cook.<|eom|>to=user<|message|>"
+                        b"\"How do I cook pasta al dente?\"<|eot|>") + [7], "stop"
         return list(b"to=user<|message|>Boil salty water.<|eot|>") + [7], "stop"
     row = generate.drive_job(j, 1, ctx, complete)
-    assert kinds == ["sample", "answer"]
+    assert [tag for tag, _ in asks] == ["sample", ""]
+    request = asks[0][1]
+    assert "Write a message about " in request and "{domain}" not in request and "{lang}" not in request
+    prompt = bytes(row.ids).decode()
+    # the request and the teacher's reasoning about it never enter the row; the message does, unquoted
+    assert "Write a message" not in prompt and "A cook." not in prompt
     assert row.meta["user"] == "How do I cook pasta al dente?"
-    assert b"How do I cook pasta al dente?" in bytes(row.ids)
+    assert prompt.count("How do I cook pasta al dente?") == 1 and '"How do I' not in prompt
     assert row.meta["effort"] == "low"
-    # the sampled user text is the teacher's: it lands in the row
-    assert bytes(row.ids).decode().count("How do I cook pasta al dente?") == 1
 
 
 def test_self_flow_rejects_bad_samples(tmp_path, monkeypatch):
     tok = TemplateTokenizer()
     ctx = make_ctx(tok, tmp_path)
-    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Ask about cooking."]))
-    generate._self_system.list = None
+    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Write a message about {domain}."]))
+    generate._self_instruction.list = None
     j = job("a", "s2", kind="self", job_type="self")
-    bad = ["The answer is 42.", "short", "Sure, here is the recipe."] * 4  # all rejected
+    ctx.remember("How long should I boil an egg for a soft yolk and a firm white?")
+    bad = [("Sure, here is a message you could send.", "stop"), ("short", "stop"),
+           ("I can't write that.", "stop"), ("A message that was cut off in the middle of", "length"),
+           ("How long should I boil an egg for a soft yolk and a firm white?", "stop"),  # near duplicate
+           ("", "stop"), ("Here is one: what is a roux?", "stop"), ("Of course! What is a roux?", "stop")]
     answers = iter(bad)
+    requests = set()
     def complete(ask, sampling):
         if ask.tag == "sample":
-            return list(next(answers).encode()) + [7], "stop"
+            requests.add(bytes(ask.ids).decode())
+            text, finish = next(answers)
+            return list(f"to=user<|message|>{text}<|eot|>".encode()) + [7], finish
         raise AssertionError("no answer request should happen")
     row = generate.drive_job(j, 1, ctx, complete)
-    assert row is None  # answer-like and too-short samples are all rejected
+    assert row is None
     assert ctx.notes["self samples rejected"] == generate.SELF_MAX_TRIES
+    assert ctx.notes["self jobs dropped after rejected samples"] == 1
+    assert len(requests) > 1  # a retry draws a new domain
+
+
+def test_self_instruction_fills_domain_and_language_and_keeps_other_braces(monkeypatch):
+    import random
+    monkeypatch.setenv("TG_SELF_PROMPTS", json.dumps(["Help with {domain} in {lang}, e.g. {x: 1}."]))
+    generate._self_instruction.list = None
+    text = generate._self_instruction(random.Random(1))
+    assert "{domain}" not in text and "{lang}" not in text and "{x: 1}" in text
+    monkeypatch.delenv("TG_SELF_PROMPTS")
+    generate._self_instruction.list = None
+    text = generate._self_instruction(random.Random(1))
+    assert text.startswith("Write one message that a real person might send") and "{" not in text
+    generate._self_instruction.list = None
+
+
+def test_unquote_strips_only_a_pair_around_the_whole_message():
+    assert generate.unquote('"How do I cook rice?"') == "How do I cook rice?"
+    assert generate.unquote("\u201cWie koche ich Reis?\u201d") == "Wie koche ich Reis?"
+    assert generate.unquote("\u00abComment cuire le riz ?\u00bb") == "Comment cuire le riz ?"
+    kept = '"Hi Sarah," is how my email starts. Can you make it "friendlier"?'
+    assert generate.unquote(kept) == kept
+    assert generate.unquote('"') == '"'
 
 
 def test_persona_flow_two_stages_and_clean_row(tmp_path):
