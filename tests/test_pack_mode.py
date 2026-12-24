@@ -610,3 +610,28 @@ def test_agent_jobs_with_json_string_arguments_render(tmp_path):
     msgs[1]["tool_calls"][0]["function"]["arguments"] = "not json"
     assert ctx.render(msgs, effort="low") is None
     assert ctx.notes["jobs with tool arguments that are not JSON objects"] == 1
+
+
+def test_split_answer_reads_the_teacher_tool_calls():
+    # shapes the real teacher wrote in the end-to-end test: a call is addressed to its tool by name
+    bare = (' to=bash<|message|><atem:function_calls>\n<atem:invoke name="bash">\n'
+            '<atem:parameter name="command">sed -n \'352,362p\' monai/data/utils.py</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls><|eot|>')
+    reasoning, content, calls = generate.split_answer(bare)
+    assert reasoning is None and content == ""
+    assert calls == [{"id": "call_0", "type": "function",
+                      "function": {"name": "bash", "arguments": {"command": "sed -n '352,362p' monai/data/utils.py"}}}]
+    no_args = (' to=browser_snapshot<|message|><atem:function_calls>\n<atem:invoke name="browser_snapshot">\n'
+               '</atem:invoke>\n</atem:function_calls><|eot|>')
+    assert generate.split_answer(no_args)[2][0]["function"] == {"name": "browser_snapshot", "arguments": {}}
+    full = (' to=self<|message|>Need the missing values.<|eom|><|start|>assistant to=commentary<|message|>'
+            'Checking the data quality.<|eom|><|start|>assistant to=python<|message|><atem:function_calls>\n'
+            '<atem:invoke name="python">\n<atem:parameter name="code">print(df.isnull().sum())</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls><|eot|>')
+    reasoning, content, calls = generate.split_answer(full)
+    assert reasoning == "Need the missing values." and content == "Checking the data quality."
+    assert calls[0]["function"]["name"] == "python"
+    msg = generate.history_answer(full)
+    assert msg["tool_calls"] == calls and msg["reasoning_content"] == "Need the missing values."
+    # an empty message to a tool, with no call in it, is still structure the template cannot produce
+    assert generate.split_answer(" to=bash<|message|><|eot|>") is None

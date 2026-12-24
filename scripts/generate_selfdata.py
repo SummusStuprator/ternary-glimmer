@@ -1057,8 +1057,8 @@ def split_answer(text: str):
             body = (body[:hit.start()] + body[hit.end():]).strip()
         if body:
             content.append(body)
-        elif block.group(1).strip() not in ("user", "commentary", "tool", "self", ""):
-            return None
+        elif not hit and block.group(1).strip() not in ("user", "commentary", "tool", "self", ""):
+            return None  # an empty message to a tool; a call is addressed to its tool by name
     if text[pos:].strip():
         return None
     if not content and not calls:
