@@ -187,6 +187,105 @@ def test_blockap_two_ranks_match_one(tiny, tmp_path):
     assert meta["metrics"]["loss_after"] < meta["metrics"]["loss_before"]
 
 
+def test_blockap_exclude_patterns_see_layer_index_and_kind(tiny, tmp_path):
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl")
+    cfg = cluster_cfg(tmp_path, path, epochs=1)
+    with open(cfg) as f:
+        c = yaml.safe_load(f)
+    c["quant"]["exclude"] = ["global.self_attn.k_proj", "1.mlp.down_proj"]  # layer 3 is the first global one
+    with open(cfg, "w") as f:
+        f.write(yaml.safe_dump(c))
+    assert blockap.main(["--config", cfg, "--layers", "4"]) == 0
+    st = [torch.load(tmp_path / "state" / f"layer_{i:03d}.pt", weights_only=True) for i in range(4)]
+    assert "self_attn.k_proj.codes" in st[0] and "self_attn.k_proj.codes" in st[2]
+    assert "self_attn.k_proj.codes" not in st[3] and "self_attn.k_proj.weight" in st[3]
+    assert "mlp.down_proj.codes" not in st[1] and "mlp.down_proj.codes" in st[0]
+
+
+def test_blockap_refuses_exclude_patterns_that_match_nothing(tiny, tmp_path):
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl")
+    cfg = cluster_cfg(tmp_path, path)
+    with open(cfg) as f:
+        c = yaml.safe_load(f)
+    c["quant"]["exclude"] = ["k_proj", "glbal.self_attn.v_proj"]
+    with open(cfg, "w") as f:
+        f.write(yaml.safe_dump(c))
+    with pytest.raises(SystemExit, match="glbal"):
+        blockap.main(["--config", cfg, "--layers", "1"])
+
+
+def test_fit_window_keeps_the_first_token_and_the_end():
+    ids = list(range(100))
+    assert blockap.fit_window(ids, 200) == ids
+    w = blockap.fit_window(ids, 10)
+    assert w == [0, *range(91, 100)] and len(w) == 10
+
+
+def test_held_out_rows_are_disjoint_and_evaluation_spreads_over_files_and_kinds(tmp_path):
+    from tg import e2eqp
+    write_rows(tmp_path / "rows-00.jsonl", n=60, seed=1)
+    g = torch.Generator().manual_seed(2)
+    with open(tmp_path / "rows-zz-long.jsonl", "w", encoding="utf-8") as f:  # sorts last, like selfgen-long
+        f.writelines(json.dumps({"kind": "agent", "input_ids": torch.randint(3, 256, (300,), generator=g).tolist()}) + "\n" for _ in range(30))
+    cfg = {"e2eqp": {"data": str(tmp_path / "rows*.jsonl"), "max_len": 128, "micro_tokens": 64,
+                     "holdout_every": 3, "eval_rows": 8}}
+    train = [ids for _k, ids in e2eqp.rows(cfg, holdout=False)]
+    held = [ids for _k, ids in e2eqp.rows(cfg, holdout=True)]
+    assert train and held and len(train) + len(held) == 90
+    assert not {tuple(x) for x in train} & {tuple(x) for x in held}
+    assert max(len(x) for x in train + held) == 64  # capped at the micro-batch, not max_len
+    ev = e2eqp.eval_rows(cfg)
+    assert len(ev) == 8 and {k for k, _ in ev} == {"agent", "chat", "code", "math"}
+    assert [ids for _k, ids in ev] == [ids for _k, ids in e2eqp.eval_rows(cfg)]  # every rank picks the same
+    chunked = [ids for buf, _ in e2eqp.chunks({"e2eqp": {**cfg["e2eqp"], "chunk_tokens": 100}}, 0, 1, 0)
+               for ids in buf]
+    assert chunked == train
+    # stage A skips the held-out rows and reads only a few times the tokens it needs
+    read = []
+    real = blockap.interleaved_lines
+
+    def counting(files):
+        for line in real(files):
+            read.append(line)
+            yield line
+    blockap.interleaved_lines = counting
+    try:
+        seqs, _kinds, _h, _have = blockap.load_calibration(str(tmp_path / "rows*.jsonl"), tokens=200, max_len=64,
+                                                           seed=0, rank=0, world=1, holdout_every=3)
+    finally:
+        blockap.interleaved_lines = real
+    assert not {tuple(x) for x in seqs} & {tuple(x) for x in held}
+    assert len(read) < 90
+
+
+@pytest.mark.skipif(os.name == "nt", reason="gloo process groups need a POSIX launcher here")
+def test_e2eqp_two_ranks_with_uneven_rows_finish_together(tiny, tmp_path):
+    import subprocess
+    import sys
+    path, _ = tiny
+    for k in range(2):
+        write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    # rows of 20-60 tokens split over two ranks: their token counts differ at every step
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 128,
+                    "chunk_tokens": 400, "tokens": 3000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 6,
+                    "codes_on_gpu": True, "log_every": 1, "grad_accum": 2}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    for mod in ("tg.blockap", "tg.e2eqp"):
+        r = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
+                            "-m", mod, "--config", cfg_path], capture_output=True, text=True, timeout=900,
+                           check=False, env=env)
+        assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-4000:]
+    res = json.loads((tmp_path / "state" / "e2e" / "eval.json").read_text())
+    assert res["all"]["tokens"] > 0
+
+
 def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path):
     from tg import e2eqp
     path, _ = tiny
@@ -197,7 +296,7 @@ def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path):
         cfg = yaml.safe_load(f)
     cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 256,
                     "chunk_tokens": 800, "tokens": 6000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 8,
-                    "codes_on_gpu": True, "log_every": 1}
+                    "codes_on_gpu": True, "log_every": 1, "grad_accum": 2}
     with open(cfg_path, "w") as f:
         f.write(yaml.safe_dump(cfg))
     assert blockap.main(["--config", cfg_path]) == 0

@@ -158,6 +158,8 @@ apptainer run --nv --env STAGE=blockap,ROWS_DIR=/data/selfgen -B /data train.sif
 
 On Krater the command is `/opt/tg/scripts/cluster_job.sh` with `STAGE` set to `blockap`, `e2eqp`, `eval` or `export`, in that order. The teacher (about 60 GB of safetensors) is downloaded into `MODEL_DIR` (`/tmp/teacher`), so ask for about 80 GB of disk. The state lives in `KRATER_CHECKPOINT_DIR/state`: about 0.13 GB per finished layer, 7 GB for the whole student (twice that once stage B has written its copy), and a job that is moved continues at the next unfinished layer. `STAGE=export` copies the student to `KRATER_OUTPUT_DIR/student`, and `scripts/cluster_export.py` turns it into a Hugging Face checkpoint on any machine with room for one. Stage A keeps about 80 GB of hidden states in pinned host memory, so it wants the whole machine.
 
+The two stages need few rows: stage A uses 3M tokens and stage B 8M, a few hours of output from the whole cluster. So the first student need not wait for the generation to finish. Once the rows written so far can reach a training job (through `ROWS_DIR` or `ROWS_REPO`), run stage A and then stage B on one machine while the others keep generating. Stage B's evaluation (KL and top-1 agreement for each kind) then arrives about a day after the start, and shows where the remaining time is best spent: more rows, a longer stage B, or variants such as which projections stay in full precision.
+
 ## Without the container
 
 The launcher only needs `llama-server` (llama.cpp b13548 or later, built with CUDA) and Python with `apptainer/requirements.txt`:

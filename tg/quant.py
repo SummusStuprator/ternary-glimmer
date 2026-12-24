@@ -294,10 +294,13 @@ class _TernaryMatmul(torch.autograd.Function):
             leaves = [t.detach().requires_grad_(True) if t is not None and need else None
                       for t, need in zip((x, weight, scale, bias), ctx.needs_input_grad[:4])]
             if leaves[1] is None and leaves[2] is None:
-                qw = weight  # only the input and bias train; no quantized-weight graph needed
-            else:
+                # only the input and bias train: the forward's ternary weight, as a constant
+                with torch.no_grad():
+                    qw = _quantized_weight_graph(weight, scale, mode, window, group_size, grad_g)
+            else:  # a frozen weight or scale enters as the constant the forward used
                 qw = _quantized_weight_graph(leaves[1] if leaves[1] is not None else weight,
-                                             leaves[2], mode, window, group_size, grad_g)
+                                             leaves[2] if leaves[2] is not None else scale,
+                                             mode, window, group_size, grad_g)
             redone = F.linear(leaves[0] if leaves[0] is not None else x, qw,
                               leaves[3] if leaves[3] is not None else bias)
             targets = [t for t in leaves if t is not None]

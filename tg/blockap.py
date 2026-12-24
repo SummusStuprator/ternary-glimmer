@@ -19,6 +19,7 @@ streams through the finished layers and continues.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import hashlib
 import json
@@ -27,6 +28,7 @@ import os
 import random
 import signal
 import time
+import zlib
 
 import torch
 
@@ -93,27 +95,70 @@ class Dist:
 
 # ------------------------------------------------------------------ calibration data
 
-def load_calibration(pattern: str, *, tokens: int, max_len: int, seed: int, rank: int, world: int,
-                     min_len: int = 16):
-    """Token sequences from generated rows (`input_ids`), stratified by `kind`.
-
-    Kinds take turns in a seeded order until `tokens` are collected for the whole machine; rows
-    without token ids (image rows) are skipped. Sequence j goes to rank j % world. Returns this
-    rank's sequences, their kinds and a hash of the whole selection (checked on resume)."""
+def row_files(pattern: str) -> list[str]:
     files = sorted(glob.glob(pattern, recursive=True))
     if not files:
-        raise SystemExit(f"no calibration rows match {pattern}")
+        raise SystemExit(f"no generated rows match {pattern}")
+    return files
+
+
+def interleaved_lines(files: list[str]):
+    """The non-empty lines of all files, one file after another in turn, so any prefix of the
+    stream samples every shard and both length bands (the long band's files sort last)."""
+    with contextlib.ExitStack() as stack:
+        live = [stack.enter_context(open(p, encoding="utf-8")) for p in files]
+        while live:
+            still = []
+            for f in live:
+                line = f.readline()
+                while line and not line.strip():
+                    line = f.readline()
+                if line:
+                    still.append(f)
+                    yield line
+            live = still
+
+
+def is_holdout(line: str, every: int) -> bool:
+    """Held out for evaluation, decided by the row's own bytes, so every reader agrees in any
+    order and without parsing the row."""
+    return every > 0 and zlib.crc32(line.strip().encode("utf-8")) % every == 0
+
+
+def fit_window(ids: list[int], n: int) -> list[int]:
+    """At most n tokens of a row: a longer one keeps its first token (the BOS the attention sink
+    sits on) and its last n - 1, which end with the teacher's own answer. A row longer than the
+    micro-batch would otherwise make a batch bigger than the memory plan allows."""
+    return ids if len(ids) <= n else ids[:1] + ids[len(ids) - n + 1:]
+
+
+CALIB_POOL = 4  # rows read for calibration: this many times the tokens needed, then stratified
+
+
+def load_calibration(pattern: str, *, tokens: int, max_len: int, seed: int, rank: int, world: int,
+                     min_len: int = 16, holdout_every: int = 0):
+    """Token sequences from generated rows (`input_ids`), stratified by `kind`.
+
+    Rows are read from all files in turn until CALIB_POOL times `tokens` are in hand (so a folder
+    holding the whole generation is neither read nor kept in memory in full), skipping the rows
+    stage B holds out for evaluation and rows without token ids (image rows). Kinds then take turns
+    in a seeded order until `tokens` are collected for the whole machine. Sequence j goes to rank
+    j % world. Returns this rank's sequences, their kinds and a hash of the whole selection
+    (checked on resume)."""
     by_kind: dict[str, list[list[int]]] = {}
-    for path in files:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                ids = row.get("input_ids")
-                if not ids or len(ids) < min_len:
-                    continue
-                by_kind.setdefault(str(row.get("kind") or "chat"), []).append(ids[:max_len])
+    pool = 0
+    for line in interleaved_lines(row_files(pattern)):
+        if is_holdout(line, holdout_every):
+            continue
+        row = json.loads(line)
+        ids = row.get("input_ids")
+        if not ids or len(ids) < min_len:
+            continue
+        seq = fit_window(ids, max_len)
+        by_kind.setdefault(str(row.get("kind") or "chat"), []).append(seq)
+        pool += len(seq)
+        if pool >= CALIB_POOL * tokens:
+            break
     rng = random.Random(seed)
     for rows in by_kind.values():
         rng.shuffle(rows)
@@ -178,6 +223,26 @@ def batch_context(stack: Stack, x: torch.Tensor, mask: torch.Tensor) -> dict:
 
 # ------------------------------------------------------------------ student layer
 
+def excludes(cfg: dict) -> list[str]:
+    return list(get(cfg, "quant.exclude", ["k_proj", "v_proj"]) or ())
+
+
+def layer_kind(stack: Stack, i: int) -> str:
+    """"local" (sliding window) or "global" (full attention), as tg.model names them."""
+    return "local" if stack.config.layer_types[i] == "sliding_attention" else "global"
+
+
+def check_excludes(stack: Stack, cfg: dict) -> None:
+    """Refuse quant.exclude patterns that match no linear of any layer (a typo would otherwise
+    quantize what it meant to keep)."""
+    from .quant import name_matches
+    names = [p + n for i in range(stack.n_layers) for p in (f"{i}.", f"{layer_kind(stack, i)}.")
+             for n in LINEARS]
+    unmatched = [x for x in excludes(cfg) if not any(name_matches(n, x) for n in names)]
+    if unmatched:
+        raise SystemExit(f"quant.exclude pattern(s) matched no decoder linears: {unmatched}")
+
+
 def build_student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, device):
     """A trainable fp32 copy of decoder layer i with ternary linears (fitted grouped scales)."""
     from transformers.models.muse_glimmer import modeling_muse_glimmer as M
@@ -185,7 +250,7 @@ def build_student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, devi
     from .quant import TernaryLinear, convert_linears
     layer = M.MuseGlimmerTextDecoderLayer(stack.config, i).to(device=device, dtype=torch.float32)
     layer.load_state_dict({k: v.float() for k, v in teacher_cpu.items()}, strict=True)
-    convert_linears(layer, exclude=list(get(cfg, "quant.exclude", ["k_proj", "v_proj"]) or ()),
+    convert_linears(layer, exclude=excludes(cfg), prefixes=(f"{i}.", f"{layer_kind(stack, i)}."),
                     mode="lsq", scale_init=get(cfg, "quant.scale_init", "fitted"),
                     group_size=get(cfg, "quant.group_size", 256),
                     ste_window=float(get(cfg, "quant.ste_window", 1.5)), fused=True)
@@ -305,7 +370,7 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teach
             opt.step()
             step += 1
             seen += sum(streams.lengths[j] for j in batch)
-            if STOP["flag"]:
+            if dist.min_int(0 if STOP["flag"] else 1) == 0:  # every rank stops at the same step
                 raise KeyboardInterrupt("stopped during layer training")
     after = sum(loss_on(b, grad=False)[1].item() for b in batches[: min(4, len(batches))])
     state = layer_state(layer, ternary, save_latent=get(cfg, "blockap.save_latent", "int8") == "int8",
@@ -381,6 +446,7 @@ def main(argv=None) -> int:
     os.makedirs(state_dir, exist_ok=True)
     stack = Stack(get(cfg, "paths.teacher"), dist.device, head=False,
                   dtype=torch.float32 if get(cfg, "blockap.fp32", False) else torch.bfloat16)
+    check_excludes(stack, cfg)
     hidden = stack.config.hidden_size
     tokens = int(get(cfg, "blockap.calib_tokens", 3_000_000))
     need = 2 * 2 * hidden * tokens  # two bf16 buffers per token, the whole machine
@@ -393,13 +459,15 @@ def main(argv=None) -> int:
         log(f"{need / 2**30:.0f} GiB of streams do not fit {avail / 2**30:.0f} GiB free; "
             f"using {fit} calibration tokens", dist.rank)
         tokens = fit
+    micro = int(get(cfg, "blockap.micro_tokens", 8192))
     seqs, kinds, calib, have = load_calibration(
-        get(cfg, "blockap.data"), tokens=tokens, max_len=int(get(cfg, "blockap.max_len", 4096)),
-        seed=int(get(cfg, "seed", 0)), rank=dist.rank, world=dist.world)
+        get(cfg, "blockap.data"), tokens=tokens,
+        max_len=min(int(get(cfg, "blockap.max_len", 4096)), micro),
+        seed=int(get(cfg, "seed", 0)), rank=dist.rank, world=dist.world,
+        holdout_every=int(get(cfg, "e2eqp.holdout_every", 200)))
     log(f"calibration {calib}: {have} tokens, {len(seqs)} sequences on rank 0 "
         f"({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))})", dist.rank)
     streams = Streams(seqs, hidden, pin=dist.device.type == "cuda", dtype=stack.dtype)
-    micro = int(get(cfg, "blockap.micro_tokens", 8192))
     for batch in length_batches(streams.lengths, micro):
         rows = [streams.seqs[j] for j in batch]
         n = max(len(r) for r in rows)
@@ -438,7 +506,7 @@ def main(argv=None) -> int:
                 f"flips {metrics['flip_rate']:.3%}, zeros {metrics['zero_fraction']:.3f}, "
                 f"{metrics['tokens_per_s']:.0f} tok/s, {metrics['seconds']:.0f} s", dist.rank)
             del teacher
-            if STOP["flag"]:
+            if dist.min_int(0 if STOP["flag"] else 1) == 0:
                 log("stopped after a finished layer", dist.rank)
                 return 0
     except KeyboardInterrupt:

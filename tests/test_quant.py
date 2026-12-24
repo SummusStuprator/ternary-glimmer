@@ -386,6 +386,35 @@ def test_fused_matmul_matches_unfused_outputs_and_gradients():
                 torch.testing.assert_close(fused.scale.grad, plain.scale.grad, rtol=1e-5, atol=1e-6)
 
 
+def test_fused_matmul_with_frozen_weight_or_scale_matches_unfused():
+    # frozen layers (only the input gradient flows) and a frozen scale under a trained weight
+    torch.manual_seed(8)
+    cases = [("absmean", (False,)), ("lsq", (False, False)), ("lsq", (True, False)), ("lsq", (False, True))]
+    for mode, trains in cases:
+        fused = TernaryLinear(64, 8, mode=mode, group_size=16, ste_window=1.5, fused=True)
+        plain = TernaryLinear(64, 8, mode=mode, group_size=16, ste_window=1.5, fused=False)
+        plain.load_state_dict(fused.state_dict())
+        params = ("weight", "scale")[:len(trains)]
+        for m in (fused, plain):
+            for name, on in zip(params, trains, strict=True):
+                getattr(m, name).requires_grad_(on)
+        x = torch.randn(5, 64)
+        g = torch.randn(5, 8)
+        grads = []
+        for m in (fused, plain):
+            xi = x.clone().requires_grad_(True)
+            out = m(xi)
+            (out * g).sum().backward()
+            grads.append((out.detach(), xi.grad, *(getattr(m, n).grad for n in params)))
+        (out_f, *gf), (out_p, *gp) = grads
+        assert torch.equal(out_f, out_p), (mode, trains)
+        for a, b in zip(gf, gp, strict=True):
+            if b is None:
+                assert a is None, (mode, trains)
+            else:
+                torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6, msg=lambda m, c=(mode, trains): f"{c}: {m}")
+
+
 def test_fused_matmul_under_bf16_autocast_matches_unfused():
     # fp32 latent weights with bf16 activations under autocast (the two-GPU Block-AP setup)
     torch.manual_seed(5)

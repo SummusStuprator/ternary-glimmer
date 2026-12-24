@@ -17,7 +17,6 @@ State (scales, norms, optimizer, data cursor) is saved atomically every few minu
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import math
 import os
@@ -29,7 +28,19 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from . import losses
-from .blockap import Dist, Streams, advance, batch_context, get, log, lr_at
+from .blockap import (
+    Dist,
+    Streams,
+    advance,
+    batch_context,
+    fit_window,
+    get,
+    interleaved_lines,
+    is_holdout,
+    log,
+    lr_at,
+    row_files,
+)
 from .stream import LINEARS, NORMS, Stack, dequant, length_batches, unpack_codes
 
 STOP = {"flag": False}
@@ -116,35 +127,50 @@ class Student:
         os.replace(path + ".tmp", path)
 
 
-def read_rows(pattern: str, max_len: int, *, holdout: bool, holdout_every: int):
-    """(kind, ids) of generated rows in a fixed file and line order; every `holdout_every`-th row
-    is held out for evaluation."""
-    files = sorted(glob.glob(pattern, recursive=True))
-    if not files:
-        raise SystemExit(f"no rows match {pattern}")
-    n = 0
-    for path in files:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                ids = row.get("input_ids")
-                if not ids or len(ids) < 2:
-                    continue
-                n += 1
-                if (n % holdout_every == 0) == holdout:
-                    yield str(row.get("kind") or "chat"), ids[:max_len]
+def seq_len(cfg: dict) -> int:
+    """The longest sequence trained or evaluated: max_len, but never more than the micro-batch
+    (a longer row would make a batch bigger than the memory plan; see fit_window)."""
+    return min(int(get(cfg, "e2eqp.max_len", 8192)), int(get(cfg, "e2eqp.micro_tokens", 4096)))
+
+
+def rows(cfg: dict, *, holdout: bool):
+    """(kind, ids) of generated rows with token ids, all files read in turn; a row is held out for
+    evaluation by its own bytes (blockap.is_holdout), so stage A skips the same rows."""
+    every, n = int(get(cfg, "e2eqp.holdout_every", 200)), seq_len(cfg)
+    for line in interleaved_lines(row_files(get(cfg, "e2eqp.data"))):
+        if is_holdout(line, every) != holdout:
+            continue
+        row = json.loads(line)
+        ids = row.get("input_ids")
+        if ids and len(ids) >= 2:
+            yield str(row.get("kind") or "chat"), fit_window(ids, n)
+
+
+EVAL_POOL = 4  # held-out rows read per evaluation row, before the kinds take turns
+
+
+def eval_rows(cfg: dict) -> list[tuple[str, list[int]]]:
+    """The held-out rows to evaluate on, the same on every rank: EVAL_POOL times eval_rows are read
+    from all files in turn, then the kinds take turns, so rare kinds and the long band count too."""
+    want = int(get(cfg, "e2eqp.eval_rows", 64))
+    by_kind: dict[str, list[list[int]]] = {}
+    for n, (kind, ids) in enumerate(rows(cfg, holdout=True), 1):
+        by_kind.setdefault(kind, []).append(ids)
+        if n >= EVAL_POOL * want:
+            break
+    out = []
+    while len(out) < want and any(by_kind.values()):
+        for kind in sorted(by_kind):
+            if by_kind[kind] and len(out) < want:
+                out.append((kind, by_kind[kind].pop(0)))
+    return out
 
 
 def chunks(cfg: dict, rank: int, world: int, cursor: int):
     """This rank's chunks of training sequences, skipping the first `cursor` rows (resume)."""
-    max_len = int(get(cfg, "e2eqp.max_len", 8192))
     size = int(get(cfg, "e2eqp.chunk_tokens", 262144))
-    every = int(get(cfg, "e2eqp.holdout_every", 200))
     buf, have, k = [], 0, 0
-    for k, (_kind, ids) in enumerate(read_rows(get(cfg, "e2eqp.data"), max_len, holdout=False,
-                                                holdout_every=every)):
+    for k, (_kind, ids) in enumerate(rows(cfg, holdout=False)):
         if k < cursor or k % world != rank:
             continue
         buf.append(ids)
@@ -205,13 +231,11 @@ def load_ckpt(path: str, student: Student, opt) -> dict:
 def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
     """KL(T=1) and top-1 agreement per kind on the held-out rows, summed over the ranks."""
     dev, micro = dist.device, int(get(cfg, "e2eqp.micro_tokens", 4096))
-    rows = list(read_rows(get(cfg, "e2eqp.data"), int(get(cfg, "e2eqp.max_len", 8192)), holdout=True,
-                          holdout_every=int(get(cfg, "e2eqp.holdout_every", 200))))
-    rows = rows[: int(get(cfg, "e2eqp.eval_rows", 64))]
-    kinds = sorted({k for k, _ in rows})
+    held = eval_rows(cfg)
+    kinds = sorted({k for k, _ in held})
     sums = torch.zeros((max(len(kinds), 1), 3), dtype=torch.float64, device=dev)
     for ki, kind in enumerate(kinds):
-        mine = [ids for j, (k, ids) in enumerate(rows) if k == kind and j % dist.world == dist.rank]
+        mine = [ids for j, (k, ids) in enumerate(held) if k == kind and j % dist.world == dist.rank]
         if not mine:
             continue
         st = teacher_hidden(stack, mine, dev, micro)
@@ -264,15 +288,18 @@ def main(argv=None) -> int:
         log(json.dumps(res), dist.rank)
         return 0
     micro = int(get(cfg, "e2eqp.micro_tokens", 4096))
+    accum = max(1, int(get(cfg, "e2eqp.grad_accum", 1)))  # micro-batches per optimizer step
     budget = int(get(cfg, "e2eqp.tokens", 20_000_000))
-    total_steps = max(1, budget // (micro * dist.world))
+    total_steps = max(1, budget // (micro * dist.world * accum))
     save_every = 60 * float(get(cfg, "e2eqp.save_every_minutes", 20))
     last_save, t0, tokens0 = time.monotonic(), time.monotonic(), meta["tokens"]
     params = student.params()
     done = False
-    rows = chunks(cfg, dist.rank, dist.world, meta["cursor"])
+    pending, local_tokens = 0, 0  # micro-batches and this rank's tokens since the last step
+    opt.zero_grad(set_to_none=False)
+    data = chunks(cfg, dist.rank, dist.world, meta["cursor"])
     while True:
-        item = next(rows, None)
+        item = next(data, None)
         if dist.min_int(0 if item is None else 1) == 0:
             break  # some rank has no rows left
         seqs, next_cursor = item
@@ -281,26 +308,32 @@ def main(argv=None) -> int:
         n = dist.min_int(len(batches))
         random.Random(f"{get(cfg, 'seed', 0)}:{meta['cursor']}").shuffle(batches)
         for batch in batches[:n]:
-            for g, base in zip(opt.param_groups, base_lrs, strict=True):
-                g["lr"] = base * lr_at(meta["step"], total_steps)
             ids, attn = pad(st, batch)
             t_h, mask = st.gather(st.x_t, batch, dev)
             s_h = student.forward(ids, attn)
             kl = losses.kd_kl(s_h, t_h, mask=mask, s_head=stack.head, t_head=stack.head)
-            opt.zero_grad(set_to_none=False)
-            kl.backward()
+            if not math.isfinite(kl.item()):
+                raise FloatingPointError(f"non-finite KL at step {meta['step']}")
+            (kl / accum).backward()
+            pending += 1
+            local_tokens += int(mask.sum().item())
+            if pending < accum:  # every rank runs the same micro-batches, so they step together
+                continue
+            for g, base in zip(opt.param_groups, base_lrs, strict=True):
+                g["lr"] = base * lr_at(meta["step"], total_steps)
             dist.all_mean([p.grad for p in params if p.grad is not None])
             gnorm = torch.nn.utils.clip_grad_norm_(params, float(get(cfg, "e2eqp.clip", 1.0)))
             opt.step()
+            opt.zero_grad(set_to_none=False)
             meta["step"] += 1
-            meta["tokens"] += int(mask.sum().item()) * dist.world
+            # summed over the ranks, so every rank sees the same count and stops at the same step
+            meta["tokens"] += int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())
+            pending, local_tokens = 0, 0
             if meta["step"] % int(get(cfg, "e2eqp.log_every", 10)) == 0:
                 rate = (meta["tokens"] - tokens0) / max(time.monotonic() - t0, 1e-9)
                 eta = (budget - meta["tokens"]) / max(rate, 1e-9) / 3600
                 log(f"step {meta['step']}/{total_steps} kl {kl.item():.4f} grad {gnorm.item():.3f} "
                     f"{rate:.0f} tok/s, ETA {eta:.1f} h", dist.rank)
-            if not math.isfinite(kl.item()):
-                raise FloatingPointError(f"non-finite KL at step {meta['step']}")
             stop_now = dist.min_int(0 if STOP["flag"] else 1) == 0
             if meta["tokens"] >= budget or (args.max_steps and meta["step"] >= args.max_steps) or stop_now:
                 done = not stop_now
