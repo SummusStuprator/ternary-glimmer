@@ -443,6 +443,8 @@ class Source:
             yield i, row
 
     def passes(self, job: dict) -> bool:
+        if _unanswered_tool_result(job):
+            return False
         n = job_chars(job)
         if self.min_chars and n < self.min_chars:
             return False
@@ -541,6 +543,20 @@ def _pair_tool_results(job: dict) -> None:
             msgs[k] = fixed
         else:
             pending = []
+
+
+def _unanswered_tool_result(job: dict) -> bool:
+    """A tool result that no call asked for: the turn before its run of results is not an
+    assistant turn with calls (a few source traces skip the call and go straight to results)."""
+    prev = None
+    for m in job.get("messages") or []:
+        if m.get("role") == "tool":
+            if prev is None or prev.get("role") != "assistant" or not prev.get("tool_calls"):
+                return True
+        else:
+            prev = m
+    return False
+
 
 SCAN_PER_JOB = 40  # rows read per wanted job by default
 MIN_SCAN = 20_000

@@ -1028,6 +1028,24 @@ def test_tool_results_are_paired_with_their_calls_in_order():
     assert "tool_call_id" not in stray and "name" not in stray  # nothing to pair it with
 
 
+def test_a_trace_whose_results_no_call_asked_for_is_dropped():
+    row = fixture_rows("hermes_traces")[0]
+    conv = row["conversations"]
+    # as a few NousResearch traces are: the request, its results and the answer, but no call
+    broken = {**row, "conversations": [m for m in conv if "<tool_call>" not in m["value"]]}
+    src = bp.Source({"name": "t", "adapter": "hermes_traces", "quota": 5, "licence": "T"}, 1.0, 1234)
+    good, bad = run_adapter("hermes_traces", [row]), run_adapter("hermes_traces", [broken])
+    assert good and all(src.passes(j) for j in good)
+    assert bad and not any(src.passes(j) for j in bad)
+    assert bp._unanswered_tool_result({"messages": [
+        {"role": "user", "content": "a"}, {"role": "tool", "content": "b"}]})
+    assert not bp._unanswered_tool_result({"messages": [
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}, {"id": "2"}]},
+        {"role": "tool", "content": "b"}, {"role": "tool", "content": "c"},
+        {"role": "assistant", "content": "done"}]})
+
+
 def _template_problems(job: dict) -> list[str]:
     """What the teacher's chat template would refuse or misrender in a pack job."""
     out = []
