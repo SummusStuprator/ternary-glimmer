@@ -62,8 +62,10 @@ class Dedupe:
 
     def seen(self, text: str, use_prefix: bool = True) -> bool:
         norm = " ".join(re.findall(r"[^\W_]+", text.lower()))
-        if not norm:
-            return False  # nothing to compare: self jobs carry no text until the teacher writes it
+        if not norm:  # punctuation or symbols only (a chat prompt of "."): compared as written
+            norm = "\0" + " ".join(text.split())
+            if norm == "\0":
+                return False  # nothing to compare: self jobs carry no text until the teacher writes it
         hit = _blake(norm) in self.exact
         if not hit:
             self.exact.add(_blake(norm))
@@ -2005,13 +2007,14 @@ def build_source(entry: dict, scale: float, seed, contam: Contaminator,
     if not src.fixture:
         summary["revision"] = dataset_revision(entry["hf"]) if entry.get("hf") else ""
     try:
-        dedupe = Dedupe()
+        dedupe, ids = Dedupe(), set()
         for index, row in src.stream():
             for job in src.jobs(index, row):
                 if not src.passes(job):
                     src.stats["filtered"] += 1
                     continue
-                if dedupe.seen(job_text(job), use_prefix=prefix_dedupe(job) and src.prefix_dedupe):
+                if job["id"] in ids or dedupe.seen(job_text(job),
+                                                   use_prefix=prefix_dedupe(job) and src.prefix_dedupe):
                     src.stats["dupe"] += 1
                     continue
                 if contam.hit(job):
@@ -2020,6 +2023,7 @@ def build_source(entry: dict, scale: float, seed, contam: Contaminator,
                 group = "chains" if job["job"] == "chain" and "chains" in src.quota.caps else "jobs"
                 if src.quota.add(group, job.get("lang") or "", _finish(job)):
                     src.stats["kept"] += 1
+                    ids.add(job["id"])
                 else:
                     src.stats["quota_full_skips"] += 1
     except Exception as e:  # noqa: BLE001 - one broken source must not stop the build

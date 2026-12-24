@@ -1085,10 +1085,12 @@ def test_swe_smith_tool_runs_get_definitions_from_their_calls():
     assert results and all(m["tool_call_id"] in ("t1", "t2") for m in results)
 
 
-def test_dedupe_never_drops_a_job_without_text():
+def test_dedupe_never_drops_a_job_without_text_but_compares_punctuation_as_written():
     d = bp.Dedupe()
-    assert not d.seen("") and not d.seen("") and not d.seen("  ...  ")
+    assert not d.seen("") and not d.seen("") and not d.seen("   ")
     assert not d.seen("a real prompt") and d.seen("a real prompt")
+    assert not d.seen(".") and d.seen(" . ") and not d.seen("..") and not d.seen("\u061f\u061f")
+    assert d.seen("\u061f\u061f") and d.seen("A real prompt?!")  # words still compare by words
 
 
 def test_build_keeps_every_self_job(built):
