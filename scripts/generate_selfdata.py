@@ -1962,17 +1962,16 @@ def run_pack_mode(args, tok, writer, sample, stop_ids, out_of_time):
             write_row(writer, live.row)
 
     def release(live):
-        """live's job is over: the next cut of its run, if one is waiting, goes out now."""
+        """live's job is over: the next cut of its run, if one is waiting, goes out now. A cut
+        that ends without a request (too long, say) passes the turn to the one after it."""
         if not live.run:
             return
         busy.discard(live.run)
         queued = waiting.get(live.run)
-        if queued:
-            job = queued.popleft()
-            if not queued:
-                del waiting[live.run]
-            if finished is None:
-                launch(job)
+        while queued and finished is None and live.run not in busy:
+            launch(queued.popleft())
+        if queued is not None and (not queued or finished is not None):
+            del waiting[live.run]
 
     try:
         while True:

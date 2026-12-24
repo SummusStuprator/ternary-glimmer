@@ -915,6 +915,37 @@ def cut_jobs(runs=12, cuts=2):
     return out
 
 
+def test_a_skipped_cut_passes_the_turn_to_the_next_cut_of_its_run(tmp_path, monkeypatch):
+    packs = tmp_path / "packs"
+    jobs = []
+    for r in range(5):  # cut1 is too long for the server, cut0 and cut2 are fine
+        for c, extra in enumerate(("", "x" * 6000, "")):
+            jobs.append(job("a", f"{r}:cut{c}", kind="code", job_type="agentcut",
+                            messages=[{"role": "user", "content": f"run {r} history{extra}"},
+                                      *[{"role": "assistant", "content": f"step {k}"} for k in range(c)]]))
+    write_packs(packs, {"a": jobs})
+    asked = []
+
+    def complete(url, ids, max_tokens, sampling, stop_ids, seed, timeout=0):
+        asked.append(bytes(ids).decode())
+        return list(b"to=user<|message|>Done.<|eot|>") + [7], "stop", 0
+
+    monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 4})
+    monkeypatch.setattr(generate, "server_complete", complete)
+    args = SimpleNamespace(dry_run=0, packs=str(packs), mix="a:1", seed=0, shard=0, num_shards=1,
+                           server_url="test", server_wait=1, concurrency=4, progress_every=0.05,
+                           request_timeout=5, efforts_by_kind="{}", max_new_by_effort="{}",
+                           backend="llama-server", template_kwargs="{}", max_model_len=4096,
+                           max_new=64, strength_key="reasoning_effort", band="all", samples=1)
+    path = tmp_path / "shard"
+    with path.open("w") as out:
+        writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
+        assert generate.run_pack_mode(args, TemplateTokenizer(), writer, {"temperature": 1.0}, [7],
+                                      lambda: False) is None
+    assert len(path.read_text().splitlines()) == 10  # cut0 and cut2 of every run
+    assert sum("step 1" in a for a in asked) == 5 and not any("x" * 6000 in a for a in asked)
+
+
 def test_cuts_of_one_agent_run_share_shard_order_date_and_effort(tmp_path):
     assert generate.run_key("hermes:77:cut1") == "hermes:77" == generate.run_key("hermes:77:cut")
     assert generate.run_key("a:cutlery") == "a:cutlery" and generate.run_key("a:5") == "a:5"
