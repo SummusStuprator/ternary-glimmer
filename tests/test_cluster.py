@@ -261,7 +261,8 @@ def test_held_out_rows_are_disjoint_and_evaluation_spreads_over_files_and_kinds(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="gloo process groups need a POSIX launcher here")
-def test_e2eqp_two_ranks_with_uneven_rows_finish_together(tiny, tmp_path):
+@pytest.mark.parametrize("long", [False, True])
+def test_e2eqp_two_ranks_with_uneven_rows_finish_together(tiny, tmp_path, long):
     import subprocess
     import sys
     path, _ = tiny
@@ -274,6 +275,15 @@ def test_e2eqp_two_ranks_with_uneven_rows_finish_together(tiny, tmp_path):
     cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 128,
                     "chunk_tokens": 400, "tokens": 3000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 6,
                     "codes_on_gpu": True, "log_every": 1, "grad_accum": 2}
+    if long:  # long rows paired across the ranks, on the piecewise path with host checkpoints
+        g = torch.Generator().manual_seed(5)
+        with open(tmp_path / "long-00.jsonl", "w", encoding="utf-8") as f:
+            for j in range(6):
+                ids = [1] + torch.randint(3, 256, (299,), generator=g).tolist()
+                f.write(json.dumps({"id": f"doc{j}", "kind": "long_code", "input_ids": ids, "holdout": j == 0}) + "\n")
+        cfg["stack"] = {"attention": "sdpa", "long_tokens": 128, "chunk_tokens": 64}
+        cfg["e2eqp"].update({"long_data": str(tmp_path / "long-*.jsonl"), "long_share": 0.25, "long_max_len": 200,
+                             "long_eval_len": 300, "long_eval_rows": 1, "tokens": 4000})
     with open(cfg_path, "w") as f:
         f.write(yaml.safe_dump(cfg))
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
@@ -284,6 +294,7 @@ def test_e2eqp_two_ranks_with_uneven_rows_finish_together(tiny, tmp_path):
         assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-4000:]
     res = json.loads((tmp_path / "state" / "e2e" / "eval.json").read_text())
     assert res["all"]["tokens"] > 0
+    assert bool(res.get("long")) == long
 
 
 def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path):
