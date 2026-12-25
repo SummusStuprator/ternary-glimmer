@@ -2141,6 +2141,20 @@ class ServerRejected(RuntimeError):
         self.code = code
 
 
+class RequestTimedOut(ServerRejected):
+    """No answer within --request-timeout. llama-server sends a non-streamed answer only when it
+    is complete, so this is one answer that took too long (a slot running slowly at the longest
+    caps), not a broken server: the same request again would take as long, so its job ends."""
+
+    def __init__(self, timeout: float):
+        RuntimeError.__init__(self, f"no answer within {timeout:.0f} s")
+        self.code = "timeout"
+
+
+def _timed_out(e: BaseException) -> bool:
+    return isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+
+
 def _post_retrying(url: str, body: dict, timeout: float, retries: int) -> dict:
     for attempt in range(retries + 1):
         try:
@@ -2151,7 +2165,9 @@ def _post_retrying(url: str, body: dict, timeout: float, retries: int) -> dict:
                 if e.code < 500:
                     raise ServerRejected(e.code, detail) from e
                 raise RuntimeError(f"llama-server answered {e.code}: {detail}") from e
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            if _timed_out(e):
+                raise RequestTimedOut(timeout) from e
             if attempt == retries:
                 raise
         time.sleep(min(2 ** attempt, 30))
@@ -2471,7 +2487,9 @@ def main():
     ap.add_argument("--server-url", default="http://127.0.0.1:8080", help="llama-server serving the teacher")
     ap.add_argument("--concurrency", type=int, default=0, help="llama-server requests at a time; 0 = its slots")
     ap.add_argument("--server-wait", type=float, default=30.0, help="minutes to wait for llama-server to load")
-    ap.add_argument("--request-timeout", type=float, default=3600.0, help="seconds per llama-server request")
+    ap.add_argument("--request-timeout", type=float, default=10800.0,
+                    help="seconds to wait for one answer; a longer one ends its job (at about 8 tokens/s per "
+                         "slot, the longest xhigh answer takes most of an hour)")
     ap.add_argument("--source", choices=("chat", "agent"), default="chat")
     ap.add_argument("--packs", default=None,
                     help="pack mode: directory holding the <source>.jsonl[.gz] pack files")

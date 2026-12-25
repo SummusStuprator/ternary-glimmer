@@ -876,15 +876,17 @@ def test_pack_mode_gives_up_on_answers_that_outlast_the_drain_limit(tmp_path, mo
     assert writer.notes["answers dropped after the drain limit"] >= 1
 
 
-def test_a_request_the_server_refuses_ends_only_its_job(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error,note", [(lambda: generate.ServerRejected(400, "failed to load image"), "400"),
+                                        (lambda: generate.RequestTimedOut(5), "timeout")])
+def test_a_request_the_server_refuses_ends_only_its_job(tmp_path, monkeypatch, error, note):
     packs = tmp_path / "packs"
     write_packs(packs, {"a": [job("a", k) for k in range(6)]})
     calls = []
 
     def complete(url, ids, max_tokens, sampling, stop_ids, seed, timeout=0):
         calls.append(seed)
-        if len(calls) == 2:  # say, an image llama-server cannot read
-            raise generate.ServerRejected(400, "failed to load image")
+        if len(calls) == 2:  # say, an image llama-server cannot read, or an answer that took too long
+            raise error()
         return list(b"to=user<|message|>Done.<|eot|>") + [7], "stop", 0
 
     monkeypatch.setattr(generate, "wait_for_server", lambda *a: {"total_slots": 1})
@@ -899,7 +901,7 @@ def test_a_request_the_server_refuses_ends_only_its_job(tmp_path, monkeypatch):
         writer = generate.ShardWriter(out, str(path), 0, 10 ** 6, 0, None, every=30)
         generate.run_pack_mode(args, TemplateTokenizer(), writer, {"temperature": 1.0}, [7], lambda: False)
     assert len(path.read_text().splitlines()) == 5
-    assert writer.notes["jobs failed (llama-server 400)"] == 1
+    assert writer.notes[f"jobs failed (llama-server {note})"] == 1
 
 
 def test_a_server_that_refuses_everything_stops_the_run(tmp_path, monkeypatch):
@@ -930,6 +932,37 @@ def test_client_errors_are_not_retried_and_say_so(monkeypatch):
     monkeypatch.setattr(generate, "_request", refuse)
     with pytest.raises(generate.ServerRejected, match="400: image too large"):
         generate._post_retrying("http://x/completion", {}, 1, 5)
+
+
+def test_an_answer_that_times_out_is_not_asked_again_but_a_dropped_connection_is(monkeypatch):
+    # The same request with the same seed would take as long again; a resumed shard would meet it
+    # again too, so it ends its own job (see run_pack_mode) instead of the shard.
+    import urllib.error
+    calls = []
+
+    def slow(url, body, timeout):
+        calls.append(timeout)
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(generate, "_request", slow)
+    monkeypatch.setattr(generate.time, "sleep", lambda s: None)
+    with pytest.raises(generate.ServerRejected, match="no answer within 7 s"):
+        generate._post_retrying("http://x/completion", {}, 7, 5)
+    with pytest.raises(generate.RequestTimedOut):
+        monkeypatch.setattr(generate, "_request", lambda *a: (_ for _ in ()).throw(TimeoutError("read")))
+        generate._post_retrying("http://x/completion", {}, 7, 5)
+    assert calls == [7]
+    calls.clear()
+
+    def drops_twice(url, body, timeout):
+        calls.append(timeout)
+        if len(calls) < 3:
+            raise urllib.error.URLError(ConnectionRefusedError("refused"))
+        return {"tokens": [1]}
+
+    monkeypatch.setattr(generate, "_request", drops_twice)
+    assert generate._post_retrying("http://x/completion", {}, 7, 5) == {"tokens": [1]}
+    assert len(calls) == 3
 
 
 def cut_jobs(runs=12, cuts=2):
