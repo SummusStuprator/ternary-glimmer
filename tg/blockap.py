@@ -93,13 +93,38 @@ class Dist:
             td.init_process_group("nccl" if self.device.type == "cuda" else "gloo", timeout=timedelta(hours=3))
             self.td = td
 
-    def all_mean(self, tensors) -> None:
+    def all_mean(self, tensors, *, bf16: bool = False) -> None:
+        if not self.enabled or not tensors:
+            return
+        from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+        # Coalesce per dtype into one contiguous collective so multi-node 1GbE runs
+        # do not stall on hundreds of sequential ring launches.
+        by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+        for t in tensors:
+            by_dtype.setdefault(t.dtype, []).append(t)
+        op = self.td.ReduceOp.AVG if self.device.type == "cuda" else self.td.ReduceOp.SUM
+        for dt, group in by_dtype.items():
+            flat = _flatten_dense_tensors(group)
+            buf = flat.to(torch.bfloat16) if (bf16 and self.device.type == "cuda" and dt == torch.float32) else flat
+            self.td.all_reduce(buf, op=op)
+            if self.device.type != "cuda":
+                buf.div_(self.world)
+            if buf is not flat:
+                flat.copy_(buf)
+            for dst, src in zip(group, _unflatten_dense_tensors(flat, group), strict=True):
+                dst.copy_(src)
+
+    def broadcast(self, t: torch.Tensor, src: int = 0) -> torch.Tensor:
         if self.enabled:
-            for t in tensors:
-                self.td.all_reduce(t, op=self.td.ReduceOp.AVG if self.device.type == "cuda"
-                                   else self.td.ReduceOp.SUM)
-                if self.device.type != "cuda":
-                    t.div_(self.world)
+            self.td.broadcast(t, src=src)
+        return t
+
+    def broadcast_obj(self, obj, src: int = 0):
+        if not self.enabled:
+            return obj
+        box = [obj if self.rank == src else None]
+        self.td.broadcast_object_list(box, src=src)
+        return box[0]
 
     def all_sum(self, t: torch.Tensor) -> torch.Tensor:
         if self.enabled:
@@ -328,18 +353,278 @@ def check_excludes(stack: Stack, cfg: dict) -> None:
         raise SystemExit(f"quant.exclude pattern(s) matched no decoder linears: {unmatched}")
 
 
-def build_student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, device):
-    """A trainable fp32 copy of decoder layer i with ternary linears (fitted grouped scales)."""
+def hessian_fitted_scale(w: torch.Tensor, h_diag: torch.Tensor, group_size: int | None,
+                         *, iters: int = 12) -> torch.Tensor:
+    """Alternating least-squares ternary scale minimizing activation-weighted MSE
+    sum_j h_j (w_j - q_j s)^2, with every candidate rounded to bf16 for exact GGUF export."""
+    from .quant import EPS, fitted_scale, resolve_group
+    g = resolve_group(w.shape[1], group_size)
+    wf = w.detach().float()
+    hf = h_diag.detach().float().to(wf.device).clamp_min(0.0)
+    s = fitted_scale(wf, group_size=g, device=wf.device)
+    if not g:
+        w3, h3, s3 = wf.unsqueeze(1), hf.view(1, 1, -1), s.unsqueeze(-1)
+    else:
+        n = wf.shape[1] // g
+        w3, h3, s3 = wf.unflatten(1, (n, g)), hf.view(1, n, g), s.unsqueeze(-1)
+    q = (w3 / s3).round().clamp(-1, 1)
+    best_s = s.clone()
+    best_err = ((w3 - q * s3).square() * h3).sum(-1)
+    for _ in range(iters):
+        denom = (q.square() * h3).sum(-1).clamp_min(1e-12)
+        cand = ((w3 * q * h3).sum(-1) / denom).to(torch.bfloat16).float().clamp_min(EPS)
+        q_next = (w3 / cand.unsqueeze(-1)).round().clamp(-1, 1)
+        err = ((w3 - q_next * cand.unsqueeze(-1)).square() * h3).sum(-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_s = torch.where(better, cand, best_s)
+        if torch.equal(cand, s) and torch.equal(q_next, q):
+            break
+        s, q = cand, q_next
+    return best_s
+
+
+@torch.no_grad()
+def gptq_ternary_linear(w: torch.Tensor, H: torch.Tensor, group_size: int | None,
+                        *, damp_frac: float = 0.01, block: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+    """GPTQ-ternary warm-start with actorder and fixed per-group (or per-row) bf16 scales.
+
+    Returns (w_latent, scales) where w_latent holds the pre-quantization compensated weights
+    so ternary_codes(w_latent, scales) reproduces the exact GPTQ ternary codes bit for bit
+    while leaving continuous latent weights ready for Block-AP fine-tuning."""
+    from .quant import resolve_group
+    wf = w.detach().float()
+    Hf = H.detach().float().to(wf.device)
+    g = resolve_group(wf.shape[1], group_size)
+    scales = hessian_fitted_scale(wf, Hf.diag(), g)
+    d = wf.shape[1]
+    s_col = scales.repeat_interleave(g, dim=1) if g else scales.expand(-1, d)
+    diag = Hf.diag().clone()
+    dead = diag <= 0
+    if dead.any():
+        Hf = Hf.clone()
+        Hf[dead, :] = 0
+        Hf[:, dead] = 0
+        Hf[dead, dead] = 1.0
+        diag = Hf.diag()
+    perm = torch.argsort(diag, descending=True)
+    invperm = torch.argsort(perm)
+    Wp = wf[:, perm].clone()
+    Hp = Hf[perm][:, perm]
+    sp = s_col[:, perm]
+    mean_d = Hp.diag().mean().clamp_min(1e-6)
+    Hinv_c = None
+    for df in (damp_frac, max(damp_frac * 5, 0.05), 0.1, 0.5, 1.0):
+        Hd = Hp.clone()
+        Hd.diagonal().add_(df * mean_d)
+        try:
+            L = torch.linalg.cholesky(Hd)
+            del Hd
+            Hinv = torch.cholesky_inverse(L)
+            del L
+            Hinv_c = torch.linalg.cholesky(Hinv, upper=True)
+            del Hinv
+            break
+        except RuntimeError:
+            continue
+    del Hp
+    if Hinv_c is None:
+        return wf, scales
+    W_lat = torch.empty_like(Wp)
+    for i1 in range(0, d, block):
+        i2 = min(i1 + block, d)
+        W1 = Wp[:, i1:i2].clone()
+        Err1 = torch.empty_like(W1)
+        Hinv1 = Hinv_c[i1:i2, i1:i2]
+        bw = i2 - i1
+        for j in range(bw):
+            col = W1[:, j]
+            s_j = sp[:, i1 + j]
+            W_lat[:, i1 + j] = col
+            q = (col / s_j).round().clamp(-1, 1) * s_j
+            err = (col - q) / Hinv1[j, j]
+            if j + 1 < bw:
+                W1[:, j + 1:].addr_(err, Hinv1[j, j + 1:], alpha=-1.0)
+            Err1[:, j] = err
+        if i2 < d:
+            Wp[:, i2:] -= Err1 @ Hinv_c[i1:i2, i2:]
+    return W_lat[:, invperm].to(w.dtype), scales
+
+
+@torch.no_grad()
+def gptq_warmstart(stack: Stack, i: int, layer, streams: Streams, cfg: dict, dist: Dist) -> dict[str, torch.Tensor]:
+    """Run sequential GPTQ-ternary initialization across the decoder layer's four linear groups
+    using the student stream X_s already in RAM. Returns {linear_name: scales} for every
+    quantized linear and updates its .weight in place to the compensated fp32 latent."""
+    from .quant import dequantize, name_matches, ternary_codes
+    dev = dist.device
+    excl = excludes(cfg)
+    prefixes = (f"{i}.", f"{layer_kind(stack, i)}.")
+    want = {n for n in LINEARS if not any(name_matches(p + n, x) for x in excl for p in prefixes)}
+    if not want:
+        return {}
+    micro = int(get(cfg, "blockap.micro_tokens", 8192))
+    all_batches = [b for b in length_batches(streams.lengths, micro) if streams.lengths[b[0]] <= micro]
+    if not all_batches:
+        all_batches = length_batches(streams.lengths, micro)
+    budget = int(get(cfg, "blockap.gptq_tokens", 131072))
+    # Spread samples across the sorted batches so short and medium sequences both contribute.
+    stride = max(1, len(all_batches) * micro // max(budget, 1))
+    sample, got = [], 0
+    for b in all_batches[::stride]:
+        sample.append(b)
+        got += sum(streams.lengths[j] for j in b)
+        if got >= budget:
+            break
+    if not sample:
+        sample = all_batches[:1]
+
+    group_size = get(cfg, "quant.group_size", 256)
+    damp = float(get(cfg, "blockap.gptq_damp", 0.01))
+    amp = torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda")
+    latents: dict[str, torch.Tensor] = {}
+    scales_out: dict[str, torch.Tensor] = {}
+
+    def finalize_group(names: list[str], H: torch.Tensor, n_tok: int) -> None:
+        tok_t = dist.all_sum(torch.tensor([n_tok], dtype=torch.float64, device=dev))
+        H = dist.all_sum(H) / tok_t.clamp_min(1.0).to(H.dtype)
+        for name in names:
+            if name not in want:
+                continue
+            mod = layer.get_submodule(name)
+            w_lat, sc = gptq_ternary_linear(mod.weight, H, group_size, damp_frac=damp)
+            dist.broadcast(w_lat)
+            dist.broadcast(sc)
+            latents[name] = w_lat.cpu()
+            scales_out[name] = sc
+            # Leave quantized weights in place so downstream groups see actual quantized activations.
+            mod.weight.copy_(dequantize(ternary_codes(w_lat, sc), sc).to(mod.weight.dtype))
+
+    def accum_gram(H: torch.Tensor, act: torch.Tensor) -> None:
+        for s in range(0, act.shape[0], LOSS_CHUNK):
+            c = act[s:s + LOSS_CHUNK].float()
+            H.addmm_(c.T, c)
+
+    # 1) Attention input: q_proj, self_attn.gate_proj
+    g1 = [n for n in ("self_attn.q_proj", "self_attn.gate_proj") if n in want]
+    if g1:
+        dim = layer.self_attn.q_proj.in_features
+        H = torch.zeros((dim, dim), dtype=torch.float32, device=dev)
+        n_tok = 0
+        for b in sample:
+            x_s, mask = streams.gather(streams.x_s, b, dev)
+            x_in = x_s.float() if dev.type != "cuda" else x_s
+            with amp:
+                a = layer.input_layernorm(x_in)
+            a_real = a.reshape(-1, dim)[mask.reshape(-1).bool()]
+            accum_gram(H, a_real)
+            n_tok += a_real.shape[0]
+        finalize_group(g1, H, n_tok)
+        del H
+
+    # 2) Attention output projection: o_proj (after q_proj / gate_proj quantized)
+    if "self_attn.o_proj" in want:
+        dim = layer.self_attn.o_proj.in_features
+        H = torch.zeros((dim, dim), dtype=torch.float32, device=dev)
+        n_tok = 0
+        cap: list[torch.Tensor] = []
+        hk = layer.self_attn.o_proj.register_forward_pre_hook(lambda _m, inp: cap.append(inp[0]))
+        try:
+            for b in sample:
+                x_s, mask = streams.gather(streams.x_s, b, dev)
+                ctx = batch_context(stack, x_s, mask)
+                x_in, kw = (x_s.float() if dev.type != "cuda" else x_s), stack.layer_kwargs(i, ctx)
+                cap.clear()
+                with amp:
+                    a = layer.input_layernorm(x_in)
+                    layer.self_attn(hidden_states=a, **kw)
+                o_real = cap[0].reshape(-1, dim)[mask.reshape(-1).bool()]
+                accum_gram(H, o_real)
+                n_tok += o_real.shape[0]
+        finally:
+            hk.remove()
+        finalize_group(["self_attn.o_proj"], H, n_tok)
+        del H
+
+    # 3) MLP input: mlp.gate_proj, mlp.up_proj (after attention quantized)
+    g3 = [n for n in ("mlp.gate_proj", "mlp.up_proj") if n in want]
+    if g3:
+        dim = layer.mlp.gate_proj.in_features
+        H = torch.zeros((dim, dim), dtype=torch.float32, device=dev)
+        n_tok = 0
+        for b in sample:
+            x_s, mask = streams.gather(streams.x_s, b, dev)
+            ctx = batch_context(stack, x_s, mask)
+            x_in, kw = (x_s.float() if dev.type != "cuda" else x_s), stack.layer_kwargs(i, ctx)
+            with amp:
+                a = layer.input_layernorm(x_in)
+                a, _ = layer.self_attn(hidden_states=a, **kw)
+                h = x_in + layer.post_attention_layernorm(a)
+                m = layer.pre_feedforward_layernorm(h)
+            m_real = m.reshape(-1, dim)[mask.reshape(-1).bool()]
+            accum_gram(H, m_real)
+            n_tok += m_real.shape[0]
+        finalize_group(g3, H, n_tok)
+        del H
+
+    # 4) MLP down_proj (after mlp.gate_proj / mlp.up_proj quantized)
+    if "mlp.down_proj" in want:
+        dim = layer.mlp.down_proj.in_features
+        H = torch.zeros((dim, dim), dtype=torch.float32, device=dev)
+        n_tok = 0
+        cap = []
+        hk = layer.mlp.down_proj.register_forward_pre_hook(lambda _m, inp: cap.append(inp[0]))
+        try:
+            for b in sample:
+                x_s, mask = streams.gather(streams.x_s, b, dev)
+                ctx = batch_context(stack, x_s, mask)
+                x_in, kw = (x_s.float() if dev.type != "cuda" else x_s), stack.layer_kwargs(i, ctx)
+                cap.clear()
+                with amp:
+                    a = layer.input_layernorm(x_in)
+                    a, _ = layer.self_attn(hidden_states=a, **kw)
+                    h = x_in + layer.post_attention_layernorm(a)
+                    m = layer.pre_feedforward_layernorm(h)
+                    layer.mlp(m)
+                d_real = cap[0].reshape(-1, dim)[mask.reshape(-1).bool()]
+                accum_gram(H, d_real)
+                n_tok += d_real.shape[0]
+        finally:
+            hk.remove()
+        finalize_group(["mlp.down_proj"], H, n_tok)
+        del H
+
+    for name, w_lat in latents.items():
+        layer.get_submodule(name).weight.copy_(w_lat.to(dev))
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    return scales_out
+
+
+def build_student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, device, *,
+                        streams: Streams | None = None, dist: Dist | None = None):
+    """A trainable fp32 copy of decoder layer i with ternary linears (fitted or GPTQ grouped scales)."""
     from transformers.models.muse_glimmer import modeling_muse_glimmer as M
 
     from .quant import TernaryLinear, convert_linears
     layer = M.MuseGlimmerTextDecoderLayer(stack.config, i).to(device=device, dtype=torch.float32)
     layer.load_state_dict({k: v.float() for k, v in teacher_cpu.items()}, strict=True)
+    init_mode = str(get(cfg, "blockap.init", "fitted")).lower()
+    gptq_scales = {}
+    if init_mode == "gptq" and streams is not None and dist is not None:
+        gptq_scales = gptq_warmstart(stack, i, layer, streams, cfg, dist)
+    elif init_mode not in ("fitted", "gptq"):
+        raise SystemExit(f"blockap.init must be fitted or gptq, got {init_mode!r}")
     convert_linears(layer, exclude=excludes(cfg), prefixes=(f"{i}.", f"{layer_kind(stack, i)}."),
-                    mode="lsq", scale_init=get(cfg, "quant.scale_init", "fitted"),
+                    mode="lsq", scale_init="absmean" if gptq_scales else get(cfg, "quant.scale_init", "fitted"),
                     group_size=get(cfg, "quant.group_size", 256),
                     ste_window=float(get(cfg, "quant.ste_window", 1.5)), fused=True)
     ternary = {n: m for n, m in layer.named_modules() if isinstance(m, TernaryLinear)}
+    if gptq_scales:
+        with torch.no_grad():
+            for n, sc in gptq_scales.items():
+                if n in ternary:
+                    ternary[n].scale.copy_(sc)
     return layer, ternary
 
 
@@ -385,10 +670,10 @@ def lr_at(step: int, total: int, warmup_frac: float = 0.05, floor: float = 0.1) 
     return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
 
 
-def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teacher_cpu: dict,
+def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict | None, teacher_cpu: dict,
                 cfg: dict, dist: Dist) -> tuple[dict, dict]:
     dev = dist.device
-    layer, ternary = build_student_layer(stack, i, teacher_cpu, cfg, dev)
+    layer, ternary = build_student_layer(stack, i, teacher_cpu, cfg, dev, streams=streams, dist=dist)
     train_excluded = bool(get(cfg, "blockap.train_excluded", True))
     codes0 = {n: m.export()[0] for n, m in ternary.items()}
     w_params, s_params, n_params = [], [], []
@@ -409,8 +694,15 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teach
         {"params": n_params, "lr": float(get(cfg, "blockap.lr_norms", 2e-5))}],
         betas=(0.9, 0.95), weight_decay=0.0)
     base_lrs = [g["lr"] for g in opt.param_groups]
-    batches = length_batches(streams.lengths, int(get(cfg, "blockap.micro_tokens", 8192)))
-    steps_per_epoch = dist.min_int(len(batches))
+    micro = int(get(cfg, "blockap.micro_tokens", 8192))
+    batches = length_batches(streams.lengths, micro)
+    # Pair long batches (sorted longest-first) and short batches separately across ranks so no
+    # card runs 64K while another runs 8K and stalls at all_mean.
+    longs = [b for b in batches if streams.lengths[b[0]] > micro]
+    shorts = [b for b in batches if streams.lengths[b[0]] <= micro]
+    n_long, n_short = dist.min_int(len(longs)), dist.min_int(len(shorts))
+    longs, shorts = longs[:n_long], shorts[:n_short]
+    steps_per_epoch = n_long + n_short
     epochs = int(get(cfg, "blockap.epochs", 2))
     total = steps_per_epoch * epochs
     target_mode = str(get(cfg, "blockap.target", "asymmetric"))
@@ -438,13 +730,30 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teach
         mse = sse / den
         return mse + cos_w * (1 - cos), mse.detach()
 
-    before = sum(loss_on(b, grad=False)[1].item() for b in batches[: min(4, len(batches))])
+    # Sample up to 4 evenly-spaced batches across the length range (avoiding 4x 64K overhead)
+    # and report their mean normalized MSE on rank 0.
+    n_probe = min(4, len(batches))
+    probe_idx = sorted({int(j * (len(batches) - 1) / max(n_probe - 1, 1)) for j in range(n_probe)}) if n_probe else []
+    probe_batches = [batches[j] for j in probe_idx]
+
+    def measure_mse() -> float:
+        if dist.rank != 0 or not probe_batches:
+            return 0.0
+        return sum(loss_on(b, grad=False)[1].item() for b in probe_batches) / len(probe_batches)
+
+    before = measure_mse()
     step, t0, seen = 0, time.monotonic(), 0
     for epoch in range(epochs):
-        order = list(range(len(batches)))
-        random.Random(f"{seed}:{i}:{epoch}").shuffle(order)
-        for k in order[:steps_per_epoch]:
-            batch = batches[k]
+        rng_ep = random.Random(f"{seed}:{i}:{epoch}")
+        long_ord = list(range(n_long))
+        short_ord = list(range(n_short))
+        rng_ep.shuffle(long_ord)
+        rng_ep.shuffle(short_ord)
+        slots = [True] * n_long + [False] * n_short
+        rng_ep.shuffle(slots)
+        li, si = iter(long_ord), iter(short_ord)
+        for is_long in slots:
+            batch = longs[next(li)] if is_long else shorts[next(si)]
             for g, base in zip(opt.param_groups, base_lrs, strict=True):
                 g["lr"] = base * lr_at(step, total)
             loss, _ = loss_on(batch, grad=True)
@@ -457,7 +766,7 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict, teach
             seen += sum(streams.lengths[j] for j in batch)
             if dist.min_int(0 if STOP["flag"] else 1) == 0:  # every rank stops at the same step
                 raise KeyboardInterrupt("stopped during layer training")
-    after = sum(loss_on(b, grad=False)[1].item() for b in batches[: min(4, len(batches))])
+    after = measure_mse()
     state = layer_state(layer, ternary, save_latent=get(cfg, "blockap.save_latent", "int8") == "int8",
                         train_excluded=train_excluded)
     flips, zeros, total_w = 0, 0, 0
@@ -568,31 +877,66 @@ def main(argv=None) -> int:
                   **stack_options(cfg))
     check_excludes(stack, cfg)
     hidden = stack.config.hidden_size
+    chash = config_hash(cfg)
     tokens = int(get(cfg, "blockap.calib_tokens", 3_000_000))
-    need = 2 * 2 * hidden * tokens  # two bf16 buffers per token, the whole machine
+    elem_bytes = 4 if stack.dtype == torch.float32 else 2
+    need = 2 * elem_bytes * hidden * tokens  # two hidden-state buffers per token, the whole machine
     avail = available_ram()
-    if avail is not None and need > 0.8 * avail:
-        fit = int(0.8 * avail / (4 * hidden))
+    if avail is not None and need > 0.65 * avail:
+        fit = int(0.65 * avail / (2 * elem_bytes * hidden))
         log(f"{need / 2**30:.0f} GiB of streams do not fit {avail / 2**30:.0f} GiB available; "
             f"using {fit} calibration tokens", dist.rank)
         tokens = fit
     # the ranks read the memory at different moments; they must split the same token count
     tokens = dist.min_int(tokens)
     micro = int(get(cfg, "blockap.micro_tokens", 8192))
-    long_pattern = get(cfg, "blockap.long_data")
-    long_tokens = int(tokens * float(get(cfg, "blockap.long_share", 0.2))) if long_pattern else 0
-    seqs, kinds, calib, have = load_calibration(
-        get(cfg, "blockap.data"), tokens=tokens - long_tokens,
-        max_len=min(int(get(cfg, "blockap.max_len", 4096)), micro),
-        seed=int(get(cfg, "seed", 0)), rank=dist.rank, world=dist.world,
-        holdout_every=int(get(cfg, "e2eqp.holdout_every", 200)))
-    if long_tokens:
-        lseqs, lkinds, lcalib, lhave = load_long(
-            long_pattern, tokens=long_tokens, rank=dist.rank, world=dist.world,
-            lengths=[int(n) for n in get(cfg, "blockap.long_lengths", [16384, 32768, 65536])])
-        if lhave < long_tokens // 2:
-            log(f"only {lhave} long-text tokens for the {long_tokens} wanted", dist.rank)
-        seqs, kinds, calib, have = seqs + lseqs, kinds + lkinds, f"{calib}+{lcalib}", have + lhave
+    gen_max = int(get(cfg, "blockap.gen_max_len", 0) or 0)
+    cal_max_len = gen_max if gen_max > 0 else min(int(get(cfg, "blockap.max_len", 4096)), micro)
+    # Persist the calibration selection so a resumed run stays identical even if new shards
+    # arrive in ROWS_DIR while stage A is running.
+    calib_path = os.path.join(state_dir, "calib.pt")
+    layer0_meta = os.path.join(state_dir, "layer_000.json")
+    if os.path.isfile(layer0_meta):
+        with open(layer0_meta, encoding="utf-8") as f:
+            if json.load(f).get("config") != chash:
+                raise SystemExit(f"{layer0_meta} was written with another config or calibration set; "
+                                 "use a fresh state directory")
+    if os.path.isfile(calib_path):
+        saved = torch.load(calib_path, weights_only=True)
+        if saved.get("config") != chash:
+            raise SystemExit(f"{calib_path} was written with another config; use a fresh state directory")
+        s_seqs, s_kinds = saved["short_seqs"], saved["short_kinds"]
+        l_seqs, l_kinds = saved["long_seqs"], saved["long_kinds"]
+        calib, have = saved["calib"], int(saved["have"])
+        seqs = s_seqs[dist.rank::dist.world] + l_seqs[dist.rank::dist.world]
+        kinds = s_kinds[dist.rank::dist.world] + l_kinds[dist.rank::dist.world]
+    else:
+        if dist.rank == 0:
+            long_pattern = get(cfg, "blockap.long_data")
+            long_tokens = int(tokens * float(get(cfg, "blockap.long_share", 0.2))) if long_pattern else 0
+            s_seqs, s_kinds, calib, have = load_calibration(
+                get(cfg, "blockap.data"), tokens=tokens - long_tokens, max_len=cal_max_len,
+                seed=int(get(cfg, "seed", 0)), rank=0, world=1,
+                holdout_every=int(get(cfg, "e2eqp.holdout_every", 200)))
+            l_seqs, l_kinds = [], []
+            if long_tokens:
+                l_seqs, l_kinds, lcalib, lhave = load_long(
+                    long_pattern, tokens=long_tokens, rank=0, world=1,
+                    lengths=[int(n) for n in get(cfg, "blockap.long_lengths", [16384, 32768, 65536])])
+                if lhave < long_tokens // 2:
+                    log(f"only {lhave} long-text tokens for the {long_tokens} wanted", dist.rank)
+                calib, have = f"{calib}+{lcalib}", have + lhave
+            torch.save({"config": chash, "calib": calib, "have": have,
+                        "short_seqs": s_seqs, "short_kinds": s_kinds,
+                        "long_seqs": l_seqs, "long_kinds": l_kinds}, calib_path + ".tmp")
+            os.replace(calib_path + ".tmp", calib_path)
+        dist.barrier()
+        saved = torch.load(calib_path, weights_only=True)
+        s_seqs, s_kinds = saved["short_seqs"], saved["short_kinds"]
+        l_seqs, l_kinds = saved["long_seqs"], saved["long_kinds"]
+        calib, have = saved["calib"], int(saved["have"])
+        seqs = s_seqs[dist.rank::dist.world] + l_seqs[dist.rank::dist.world]
+        kinds = s_kinds[dist.rank::dist.world] + l_kinds[dist.rank::dist.world]
     log(f"calibration {calib}: {have} tokens, {len(seqs)} sequences on rank 0 "
         f"({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))})", dist.rank)
     streams = Streams(seqs, hidden, pin=dist.device.type == "cuda", dtype=stack.dtype)
@@ -605,7 +949,6 @@ def main(argv=None) -> int:
         x = stack.embed(ids).cpu()
         streams.scatter(streams.x_t, batch, x)
         streams.scatter(streams.x_s, batch, x)
-    chash = config_hash(cfg)
     start = finished_layers(state_dir, chash, calib)
     end = stack.n_layers if not args.layers else min(stack.n_layers, args.layers)
     if start:
@@ -616,12 +959,18 @@ def main(argv=None) -> int:
         state = torch.load(os.path.join(state_dir, f"layer_{i:03d}.pt"), weights_only=True)
         advance(stack, i, streams, streams.x_s, student_params(state, dist.device, teacher_layer=cpu, dtype=stack.dtype),
                 dist.device, micro)
+    need_teacher_in_train = str(get(cfg, "blockap.target", "asymmetric")) != "asymmetric"
     try:
         for i in range(start, end):
             t0 = time.monotonic()
             cpu = stack.weights.layer(i)
             teacher = stack.teacher_params(i, cpu=cpu)
             advance(stack, i, streams, streams.x_t, teacher, dist.device, micro, record_den=True)
+            if not need_teacher_in_train:
+                del teacher
+                teacher = None
+                if dist.device.type == "cuda":
+                    torch.cuda.empty_cache()
             state, metrics = train_layer(stack, i, streams, teacher, cpu, cfg, dist)
             advance(stack, i, streams, streams.x_s, student_params(state, dist.device, teacher_layer=cpu, dtype=stack.dtype),
                     dist.device, micro)
@@ -633,7 +982,8 @@ def main(argv=None) -> int:
             log(f"layer {i}: loss {metrics['loss_before']:.4f} -> {metrics['loss_after']:.4f}, "
                 f"flips {metrics['flip_rate']:.3%}, zeros {metrics['zero_fraction']:.3f}, "
                 f"{metrics['tokens_per_s']:.0f} tok/s, {metrics['seconds']:.0f} s", dist.rank)
-            del teacher
+            if teacher is not None:
+                del teacher
             if dist.min_int(0 if STOP["flag"] else 1) == 0:
                 log("stopped after a finished layer", dist.rank)
                 return 0

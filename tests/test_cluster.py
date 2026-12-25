@@ -390,6 +390,38 @@ def test_cluster_job_export_copies_the_student(tmp_path):
         assert run[stage]["long_data"].replace("\\", "/").endswith("ckpt/long/long-*.jsonl")
 
 
+@pytest.mark.parametrize("env,want", [
+    ({}, "-m torch.distributed.run --standalone --nproc_per_node=2 -m tg.e2eqp --config"),
+    ({"NNODES": "3", "NODE_RANK": "1", "MASTER_ADDR": "10.0.0.5"},
+     ("-m torch.distributed.run --nnodes=3 --node_rank=1 --master_addr=10.0.0.5 --master_port=29500 "
+      "--nproc_per_node=2 -m tg.e2eqp --config")),
+    ({"RANK": "5", "LOCAL_RANK": "1", "WORLD_SIZE": "6", "MASTER_ADDR": "10.0.0.5", "MASTER_PORT": "1"},
+     "-m tg.e2eqp --config"),
+])
+def test_cluster_job_launches_one_machine_or_several(tmp_path, env, want):
+    import subprocess
+
+    from tests.test_krater_sync import _bash
+    bash = _bash()
+    if bash is None:
+        pytest.skip("no bash")
+    calls = tmp_path / "calls.txt"
+    fake = tmp_path / "python"
+    fake.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls.as_posix()}"\n', newline="\n")
+    fake.chmod(0o755)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NNODES", "NODE_RANK", "MASTER_ADDR", "MASTER_PORT")}
+    run_env = {**base, "STAGE": "e2eqp", "STATE_DIR": str(tmp_path / "state"), "PYTHON": fake.as_posix(),
+               "NGPU": "2", "ROWS_DIR": str(tmp_path / "rows"), "LONG_TEXT": "0", **env}
+    r = subprocess.run([bash, os.path.join(root, "scripts", "cluster_job.sh")], env=run_env, capture_output=True,
+                       text=True, timeout=120, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    last = calls.read_text().splitlines()[-1]
+    assert last.startswith(want), last
+    assert last.endswith("cluster-run.yaml") and "state" in last  # the run config sits in the state folder
+
+
 def test_available_ram_counts_the_page_cache(tmp_path):
     info = tmp_path / "meminfo"
     info.write_text("MemTotal:       131072000 kB\nMemFree:          2048000 kB\n"
@@ -458,3 +490,157 @@ def test_e2eqp_stops_on_every_rank_when_one_is_signalled(tiny, tmp_path):
     e2e = tmp_path / "state" / "e2e"
     assert not (e2e / "eval.json").exists()  # neither rank went on to the final evaluation
     assert any(e2e.iterdir())  # the checkpoint to resume from was written
+
+
+def test_blockap_resumes_when_new_shards_arrive(tiny, tmp_path):
+    """Persisting calib.pt lets stage A resume cleanly even after new generation shards land in ROWS_DIR."""
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl", n=24, seed=0)
+    cfg = cluster_cfg(tmp_path, path, epochs=1)
+    assert blockap.main(["--config", cfg, "--layers", "1"]) == 0
+    assert (tmp_path / "state" / "calib.pt").is_file()
+    # A new shard arrives before resume; without calib.pt this used to fail with a calibration hash mismatch.
+    write_rows(tmp_path / "rows-01.jsonl", n=24, seed=99)
+    assert blockap.main(["--config", cfg, "--layers", "2"]) == 0
+    m0 = json.loads((tmp_path / "state" / "layer_000.json").read_text())
+    m1 = json.loads((tmp_path / "state" / "layer_001.json").read_text())
+    assert m0["calibration"] == m1["calibration"]
+
+
+def test_blockap_gptq_warmstart_lowers_mse_and_runs_end_to_end(tiny, tmp_path):
+    """GPTQ-ternary warm-start reproduces exact ternary codes, lowers correlated-activation MSE,
+    and runs cleanly through blockap.main."""
+    from tg.quant import dequantize, fitted_scale, ternary_codes
+    torch.manual_seed(0)
+    u = torch.randn(64, 12) / (12 ** 0.5)
+    x = torch.randn(512, 12) @ u.T + 0.25 * torch.randn(512, 64)
+    x[:, [1, 17, 45]] *= 10.0
+    w = torch.randn(32, 64) * 0.02
+    ref = x @ w.T
+    s_plain = fitted_scale(w, group_size=16)
+    mse_plain = ((x @ dequantize(ternary_codes(w, s_plain), s_plain).T) - ref).square().mean().item()
+    H = (x.T @ x) / x.shape[0]
+    w_lat, s_gptq = blockap.gptq_ternary_linear(w, H, group_size=16)
+    mse_gptq = ((x @ dequantize(ternary_codes(w_lat, s_gptq), s_gptq).T) - ref).square().mean().item()
+    assert mse_gptq < 0.5 * mse_plain
+    # Every scale is bf16-exact (and therefore fp16-exact for GGUF export)
+    assert torch.equal(s_gptq.to(torch.bfloat16).float(), s_gptq)
+
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl", n=24, seed=1)
+    cfg = cluster_cfg(tmp_path, path, epochs=1, init="gptq", gptq_tokens=512)
+    assert blockap.main(["--config", cfg, "--layers", "2"]) == 0
+    st = torch.load(tmp_path / "state" / "layer_001.pt", weights_only=True)
+    assert "mlp.down_proj.codes" in st and "self_attn.k_proj.codes" not in st
+
+
+def test_e2eqp_mid_chunk_resume_and_new_shards_and_probe(tiny, tmp_path):
+    """Stage B resumes mid-chunk without replaying completed batches, picks up newly arrived
+    shards, and runs --probe sensitivity analysis."""
+    from tg import e2eqp
+    path, _ = tiny
+    write_rows(tmp_path / "rows-00.jsonl", n=30, seed=1)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    assert blockap.main(["--config", cfg_path]) == 0
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 128,
+                    "chunk_tokens": 2000, "tokens": 5000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 4,
+                    "codes_on_gpu": True, "log_every": 1, "grad_accum": 1}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    # Stop mid-chunk after 2 steps
+    assert e2eqp.main(["--config", cfg_path, "--max-steps", "2"]) == 0
+    ck1 = torch.load(tmp_path / "state" / "e2e" / "e2eqp.pt", weights_only=True)
+    assert ck1["meta"]["step"] == 2 and ck1["meta"]["chunk_done"] == 2 and ck1["meta"]["cursor"] == 0
+    # A new shard arrives before resume; frozen files keep cursor valid and new shard is picked up after.
+    write_rows(tmp_path / "rows-01.jsonl", n=30, seed=2)
+    assert e2eqp.main(["--config", cfg_path, "--max-steps", "4"]) == 0
+    ck2 = torch.load(tmp_path / "state" / "e2e" / "e2eqp.pt", weights_only=True)
+    assert ck2["meta"]["step"] == 4 and ck2["meta"]["tokens"] > ck1["meta"]["tokens"]
+    # Run sensitivity probe (groups)
+    assert e2eqp.main(["--config", cfg_path, "--probe", "groups"]) == 0
+    probe = json.loads((tmp_path / "state" / "e2e" / "probe_groups.json").read_text())
+    assert probe["base"]["all"]["kl"] > 0 and len(probe["candidates"]) == 12
+    assert any(c["name"] == "global.self_attn.q_proj" for c in probe["candidates"])
+
+
+def run_ranks(mod, cfg_paths, *extra, timeout=600):
+    """One process per rank without torchrun, each with its own config: ranks on separate machines,
+    each with its own state folder. CPU and gloo, so it also runs where torchrun cannot."""
+    import socket
+    import subprocess
+    import sys
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    procs = []
+    for rank, cfg in enumerate(cfg_paths):
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "RANK": str(rank), "LOCAL_RANK": "0",
+               "WORLD_SIZE": str(len(cfg_paths)), "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(port),
+               "USE_LIBUV": "0"}
+        procs.append(subprocess.Popen([sys.executable, "-m", mod, "--config", cfg, *extra], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+    try:
+        out = [p.communicate(timeout=timeout)[0] for p in procs]
+    finally:
+        for p in procs:  # ranks waiting for one that failed would wait for the collective timeout
+            if p.poll() is None:
+                p.kill()
+    return [p.returncode for p in procs], out
+
+
+def test_e2eqp_ranks_on_machines_without_the_checkpoint_resume_alike(tiny, tmp_path):
+    """Rank 0 writes stage B's checkpoint into its own machine's folder. After a restart the other
+    machines, or rank 0 itself on another machine, may lack it: the newest one is sent to every
+    rank, and training goes on exactly as if all had loaded it."""
+    import shutil
+    path, _ = tiny
+    for k in range(2):
+        write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 128,
+                    "chunk_tokens": 400, "tokens": 10 ** 6, "lr": 3e-3, "holdout_every": 5, "eval_rows": 4,
+                    "codes_on_gpu": True, "log_every": 1, "grad_accum": 2}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    assert blockap.main(["--config", cfg_path]) == 0
+    base = tmp_path / "state"
+
+    def folder(name, ckpt=True, layers=True):
+        d = tmp_path / name
+        shutil.copytree(base, d)
+        if not ckpt:
+            os.remove(d / "e2e" / "e2eqp.pt")
+        if not layers:
+            for f in d.glob("layer_*.pt"):
+                os.remove(f)
+        c = dict(cfg, paths={"teacher": path, "state": str(d)})
+        p = tmp_path / f"{name}.yaml"
+        p.write_text(yaml.safe_dump(c))
+        return str(p)
+
+    codes, out = run_ranks("tg.e2eqp", [cfg_path, cfg_path], "--max-steps", "2")
+    assert codes == [0, 0], "\n".join(out)[-4000:]
+    finals = {}
+    for case, ranks in {"shared": [folder("a"), None], "rank1_lacks": [folder("b"), folder("c", ckpt=False)],
+                        "rank0_lacks": [folder("d", ckpt=False), folder("e")]}.items():
+        ranks[1] = ranks[1] or ranks[0]
+        codes, out = run_ranks("tg.e2eqp", ranks, "--max-steps", "4")
+        assert codes == [0, 0], case + "\n" + "\n".join(out)[-4000:]
+        assert "resumed at step 2" in out[0], case  # rank 0 logs; the equal results below cover the rest
+        with open(ranks[0]) as f:
+            ck = torch.load(os.path.join(yaml.safe_load(f)["paths"]["state"], "e2e", "e2eqp.pt"), weights_only=True)
+        assert ck["meta"]["step"] == 4
+        finals[case] = ck
+    for case in ("rank1_lacks", "rank0_lacks"):
+        for key in ("scales", "norms"):
+            for a, b in zip(finals["shared"][key], finals[case][key], strict=True):
+                assert torch.equal(a, b), (case, key)
+        assert torch.equal(finals["shared"]["final_norm"], finals[case]["final_norm"]), case
+    # a machine without stage A's layers stops every rank at once instead of leaving them waiting
+    codes, out = run_ranks("tg.e2eqp", [folder("f"), folder("g", layers=False)], "--max-steps", "6", timeout=300)
+    assert codes[0] != 0 and codes[1] != 0
+    assert "missing" in out[0] and "on another machine" in out[0] and "here" in out[1]

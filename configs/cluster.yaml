@@ -24,9 +24,14 @@ blockap:
   data: /tmp/rows/*.jsonl        # generated rows (input_ids); image rows are skipped
   calib_tokens: 3000000          # for the whole machine, split over the ranks; ~80 GB of pinned streams
   max_len: 4096
+  gen_max_len: 32768             # generated rows stay whole up to 32K (longer ones keep their first token and end)
   micro_tokens: 8192             # per rank and optimizer step
+  init: fitted                   # fitted: least-squares scales, codes rounded from the teacher's weights;
+                                 # gptq: Hessian-compensated codes (GPTQ, act-order) as the start; see README
+  gptq_tokens: 131072            # per rank, for the Hessians of init: gptq
+  gptq_damp: 0.01
   epochs: 2
-  lr_weights: 2.0e-5             # latent weights (fp32 master copy of the layer)
+  lr_weights: 2.0e-5             # latent weights (fp32 master copy of the layer); see README for the trial
   lr_scales: 2.0e-5
   lr_norms: 2.0e-5
   clip: 1.0
@@ -42,13 +47,16 @@ blockap:
 
 e2eqp:
   data: /tmp/rows/*.jsonl
-  max_len: 4096                  # longer rows keep their first token and their last 4095 (see fit_window)
+  max_len: 4096                  # without gen_max_len: rows keep their first token and their last 4095 (fit_window)
+  gen_max_len: 32768             # generated rows stay whole up to 32K (agent runs, long documents); a row
+                                 # longer than micro_tokens goes the long-text way (layer inputs in host memory)
   micro_tokens: 4096             # per rank and micro-batch: fits 24 GB with every layer's codes on the GPU
   grad_accum: 4                  # micro-batches per step: 32K tokens per step on two GPUs, for a mix this varied
   chunk_tokens: 262144           # per rank: the teacher runs layer-major over one chunk at a time
   tokens: 8000000                # for the whole machine (EfficientQAT tuned scales on about 8M)
   lr: 1.0e-5                     # scales
   lr_norms: 1.0e-5
+  bf16_sync: false               # true: average gradients in bf16 (half the traffic between machines, lossy)
   clip: 1.0
   codes_on_gpu: true             # all packed codes stay on the GPU (about 6.3 GB)
   save_every_minutes: 20
@@ -62,4 +70,4 @@ e2eqp:
   long_eval_rows: 8
   answer_weight: 1.0             # >1 weighs the positions that predict the teacher's final answer more
   train_kv: false                # true: also tune k_proj/v_proj (kept in full precision) at lr_kv;
-  lr_kv: 5.0e-6                  #   +2.8 GB on the GPU, so with long_max_len 16384
+  lr_kv: 5.0e-6                  #   +2.8 GB on the GPU, so with long_max_len and gen_max_len 16384

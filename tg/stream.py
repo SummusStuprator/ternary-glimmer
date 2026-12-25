@@ -76,10 +76,22 @@ def pack_codes(codes: torch.Tensor) -> torch.Tensor:
     return (c[..., 0] | (c[..., 1] << 2) | (c[..., 2] << 4) | (c[..., 3] << 6)).contiguous()
 
 
+_UNPACK_LUT: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _unpack_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    lut = _UNPACK_LUT.get(key)
+    if lut is None:
+        idx = torch.arange(256, dtype=torch.int16)
+        lut = torch.stack([((idx >> s) & 3) - 1 for s in (0, 2, 4, 6)], dim=-1).to(device=device, dtype=dtype)
+        _UNPACK_LUT[key] = lut
+    return lut
+
+
 def unpack_codes(packed: torch.Tensor, dtype=torch.bfloat16) -> torch.Tensor:
     """Inverse of pack_codes, as `dtype` codes in {-1, 0, 1} (on packed's device)."""
-    parts = [((packed >> s) & 3) for s in (0, 2, 4, 6)]
-    return (torch.stack(parts, -1).reshape(packed.shape[0], -1).to(torch.int8) - 1).to(dtype)
+    return _unpack_lut(packed.device, dtype)[packed.int()].reshape(packed.shape[0], -1)
 
 
 def dequant(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:

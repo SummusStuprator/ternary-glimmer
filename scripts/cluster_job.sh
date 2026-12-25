@@ -16,6 +16,15 @@
 # STAGE_ARGS go to the stage's module, e.g. STAGE_ARGS="--layers 4 --set blockap.lr_weights=1e-4" for a
 # short learning-rate trial in its own state folder. Each stage exits 0 when it is finished or was
 # stopped cleanly.
+#
+# Stage B (and eval) can run on several machines at once: set NNODES, NODE_RANK (0 to NNODES-1),
+# MASTER_ADDR (node 0's address) and MASTER_PORT on each, or let the cluster start one process per GPU
+# with RANK, LOCAL_RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT set. Only the scales and norms are
+# averaged between machines (about 0.5 GB per step, seconds on 1GbE against steps of minutes). Every
+# machine needs stage A's layers in its own STATE_DIR and the same rows at the same paths; the
+# checkpoint is written by rank 0 and handed to ranks that lack it on resume. NCCL_SOCKET_IFNAME picks
+# the network interface where a machine has several. Stage A belongs on one machine: its steps take
+# about a second, and each would wait for gigabytes of gradients.
 set -euo pipefail
 
 STAGE="${STAGE:?set STAGE to blockap, e2eqp, eval or export}"
@@ -66,7 +75,7 @@ PY
     fi
 fi
 
-run_cfg="$STATE_DIR/../cluster-run.yaml"
+run_cfg="$STATE_DIR/cluster-run.yaml"  # per state folder, so trials side by side never share one
 long_rows=""
 [ "$LONG_TEXT" != 0 ] && [ -s "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
 "$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" <<'PY'
@@ -84,10 +93,24 @@ with open(dst, "w", encoding="utf-8") as f:
     yaml.safe_dump(cfg, f)
 PY
 
+# one process per GPU: the cluster's own (RANK, LOCAL_RANK and WORLD_SIZE set), or torchrun's
+launch() {
+    if [ -n "${RANK:-}" ] && [ -n "${LOCAL_RANK:-}" ] && [ -n "${WORLD_SIZE:-}" ]; then
+        exec "$PYTHON" -m "$@"
+    fi
+    if [ "${NNODES:-1}" -gt 1 ]; then
+        [ "$STAGE" = blockap ] && log "stage A on $NNODES machines: every step waits for the layer's gradients"
+        exec "$PYTHON" -m torch.distributed.run --nnodes="$NNODES" --node_rank="${NODE_RANK:?set NODE_RANK}" \
+            --master_addr="${MASTER_ADDR:?set MASTER_ADDR to node 0}" --master_port="${MASTER_PORT:-29500}" \
+            --nproc_per_node="$NGPU" -m "$@"
+    fi
+    exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m "$@"
+}
+
 case "$STAGE" in
-    blockap) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.blockap --config "$run_cfg" ${STAGE_ARGS:-} ;;
-    e2eqp) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.e2eqp --config "$run_cfg" ${STAGE_ARGS:-} ;;
-    eval) exec "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPU" -m tg.e2eqp --config "$run_cfg" --eval-only ${STAGE_ARGS:-} ;;
+    blockap) launch tg.blockap --config "$run_cfg" ${STAGE_ARGS:-} ;;
+    e2eqp) launch tg.e2eqp --config "$run_cfg" ${STAGE_ARGS:-} ;;
+    eval) launch tg.e2eqp --config "$run_cfg" --eval-only ${STAGE_ARGS:-} ;;
     export)
         src="$STATE_DIR/e2e"
         [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"

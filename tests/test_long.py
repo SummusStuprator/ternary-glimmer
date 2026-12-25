@@ -325,3 +325,24 @@ def test_stage_b_can_train_k_and_v_and_weight_answers(tiny, tmp_path):
         assert not torch.equal(after[f"{n}.weight"], before[f"{n}.weight"]), n
     ck = torch.load(tmp_path / "state" / "e2e" / "e2eqp.pt", weights_only=True)
     assert len(ck["kv"]) == 2 * 8
+
+
+def test_gen_max_len_preserves_long_generated_rows_and_pairs_matched_lengths(tmp_path):
+    """PROFILE=long generated rows stay intact up to gen_max_len instead of being chopped to
+    micro_tokens, and chunks() pairs matched lengths across ranks."""
+    g = torch.Generator().manual_seed(11)
+    with open(tmp_path / "rows-00.jsonl", "w", encoding="utf-8") as f:
+        for length in (260, 250, 140, 130):
+            ids = [1] + torch.randint(3, 256, (length - 1,), generator=g).tolist()
+            f.write(json.dumps({"kind": "agent", "input_ids": ids, "new_tokens": 20}) + "\n")
+        for _ in range(20):
+            ids = [1] + torch.randint(3, 256, (40,), generator=g).tolist()
+            f.write(json.dumps({"kind": "chat", "input_ids": ids, "new_tokens": 10}) + "\n")
+    cfg = {"e2eqp": {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "gen_max_len": 300,
+                     "micro_tokens": 64, "chunk_tokens": 1000, "holdout_every": 0}}
+    r0 = list(e2eqp.chunks(cfg, 0, 2, 0))
+    r1 = list(e2eqp.chunks(cfg, 1, 2, 0))
+    l0 = sorted([len(x) for x in r0[0][0] if len(x) > 64], reverse=True)
+    l1 = sorted([len(x) for x in r1[0][0] if len(x) > 64], reverse=True)
+    # Longest-first pairing gives rank 0 (260, 140) and rank 1 (250, 130) instead of (260, 130) vs (250, 140)
+    assert l0 == [260, 140] and l1 == [250, 130]
