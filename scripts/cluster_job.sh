@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# One stage of the single-machine training pipeline (tg.blockap, tg.e2eqp) as a Krater job.
+# One stage of the training pipeline (tg.blockap, tg.e2eqp, tg.pipeline) as a Krater job.
 #
 #   STAGE=blockap ROWS_DIR=/data/selfgen scripts/cluster_job.sh
-#   STAGE=e2eqp | STAGE=eval | STAGE=export
+#   STAGE=e2eqp | STAGE=eval | STAGE=pipeline | STAGE=pipeline-eval | STAGE=polish | STAGE=export
 #
 # The teacher is downloaded into MODEL_DIR (safetensors, config and tokenizer only, resumable; in
 # KRATER_SHARED_DIR/teacher when the machine has a shared project folder, else /tmp/teacher).
@@ -23,11 +23,29 @@
 # averaged between machines (about 0.5 GB per step, seconds on 1GbE against steps of minutes). Every
 # machine needs stage A's layers in its own STATE_DIR and the same rows at the same paths; the
 # checkpoint is written by rank 0 and handed to ranks that lack it on resume. NCCL_SOCKET_IFNAME picks
-# the network interface where a machine has several. Stage A belongs on one machine: its steps take
-# about a second, and each would wait for gigabytes of gradients.
+# the network interface where a machine has several (stage C's gloo group follows it). Stage A
+# belongs on one machine: its steps take about a second, and each would wait for gigabytes of
+# gradients.
+#
+# Stage C (STAGE=pipeline) trains everything at once with the layers spread over every GPU of every
+# machine (NNODES machines, ranks in machine order, as torchrun numbers them). It starts from stage B's
+# output, or stage A's, in each machine's STATE_DIR; only rank 0's machine reads rows. Each rank keeps
+# its exact checkpoint (fp32 weights and AdamW moments, about 5.5 GB per layer, far more than the
+# project's checkpoint store holds) in PIPE_CKPT_DIR: inside a Krater job KRATER_SHARED_DIR/pipeline-ckpt,
+# which survives between jobs on the same machine, else /tmp/pipeline-ckpt; outside one
+# STATE_DIR/pipeline-ckpt. The compact result (about 0.6 GB per layer with its int8 latents) goes to
+# STATE_DIR/pipeline, from which a moved job continues with a fresh optimizer if its exact checkpoints
+# are gone. At the end rank 0's machine also gathers every layer's codes and scales (about 0.12 GB per
+# layer); after a stop, STAGE=pipeline-gather does that from the newest checkpoints. STAGE=netprobe
+# (same NNODES settings, a minute, no downloads) measures every hop's bandwidth the way stage C uses it
+# and prices each wire setting on the slowest machine's link; run it before choosing pipeline.wire.
+# STAGE=polish (stage D, on the machine that gathered stage C's result, or on several that each hold a copy
+# of STATE_DIR/pipeline) tunes stage C's scales, norms and k_proj/v_proj once more at
+# long context, codes frozen, into STATE_DIR/polish; with STAGE_ARGS=--eval-only before it, it evaluates
+# stage C's result the same way, and STAGE=export takes the polished student unless EXPORT_FROM says otherwise.
 set -euo pipefail
 
-STAGE="${STAGE:?set STAGE to blockap, e2eqp, eval or export}"
+STAGE="${STAGE:?set STAGE to blockap, e2eqp, eval, pipeline, pipeline-eval, pipeline-gather, polish, netprobe or export}"
 TG_DIR="${TG_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 if [ -z "${PYTHON:-}" ] && [ -x /opt/venv/bin/python ]; then PYTHON=/opt/venv/bin/python; fi
 PYTHON="${PYTHON:-python3}"
@@ -47,13 +65,24 @@ OUTPUT_DIR="${OUTPUT_DIR:-$STATE_DIR/output}"
 ROWS_DIR="${ROWS_DIR:-/tmp/rows}"
 LONG_DIR="${LONG_DIR:-$(dirname "$STATE_DIR")/long}"
 LONG_TEXT="${LONG_TEXT:-1}"
+if [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
+    PIPE_CKPT_DIR="${PIPE_CKPT_DIR:-${KRATER_SHARED_DIR:-/tmp}/pipeline-ckpt}"
+fi
+PIPE_CKPT_DIR="${PIPE_CKPT_DIR:-$STATE_DIR/pipeline-ckpt}"
 log() { echo "[cluster_job $STAGE] $*"; }
 mkdir -p "$STATE_DIR" "$OUTPUT_DIR" "$ROWS_DIR"
 export PYTHONPATH="$TG_DIR${PYTHONPATH:+:$PYTHONPATH}"
 # stage B allocates many differently sized blocks; this keeps fragmentation from costing a GB or two
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
-if [ "$STAGE" != export ]; then
+# when the cluster starts one process per GPU, each runs this script: the processes of a machine set
+# up one at a time, and the later ones find the downloads and the long text done
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${SETUP_LOCK:-/tmp/tg-setup-$(id -u).lock}"
+    flock 9
+fi
+
+if [ "$STAGE" != export ] && [ "$STAGE" != netprobe ]; then
     log "teacher $TEACHER_REPO -> $MODEL_DIR"
     "$PYTHON" - "$TEACHER_REPO" "$MODEL_DIR" <<'PY'
 import sys
@@ -61,7 +90,10 @@ from huggingface_hub import snapshot_download
 snapshot_download(sys.argv[1], local_dir=sys.argv[2],
                   allow_patterns=["*.safetensors", "*.json", "*.jinja", "tokenizer*", "*.model", "*.txt"])
 PY
-    if [ -n "${ROWS_REPO:-}" ]; then
+    # the pipeline's rank 0 reads every row and sends each step's to the others: other machines skip them
+    rows_here=1
+    case "$STAGE" in pipeline|pipeline-eval|pipeline-gather) [ "${NODE_RANK:-0}" = 0 ] || rows_here=0 ;; esac
+    if [ -n "${ROWS_REPO:-}" ] && [ "$rows_here" = 1 ]; then
         log "rows $ROWS_REPO -> $ROWS_DIR"
         "$PYTHON" - "$ROWS_REPO" "$ROWS_DIR" <<'PY'
 import sys
@@ -69,7 +101,7 @@ from huggingface_hub import snapshot_download
 snapshot_download(sys.argv[1], repo_type="dataset", local_dir=sys.argv[2], allow_patterns=["*.jsonl"])
 PY
     fi
-    if [ "$LONG_TEXT" != 0 ]; then
+    if [ "$LONG_TEXT" != 0 ] && [ "$rows_here" = 1 ]; then
         log "long text -> $LONG_DIR"
         "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" || log "long text not built; training without it"
     fi
@@ -78,10 +110,11 @@ fi
 run_cfg="$STATE_DIR/cluster-run.yaml"  # per state folder, so trials side by side never share one
 long_rows=""
 [ "$LONG_TEXT" != 0 ] && [ -s "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
-"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" <<'PY'
+"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" "$PIPE_CKPT_DIR" <<'PY'
+import os
 import sys
 import yaml
-src, dst, teacher, state, rows, long_rows = sys.argv[1:]
+src, dst, teacher, state, rows, long_rows, ckpt = sys.argv[1:]
 with open(src, encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 cfg.setdefault("paths", {}).update(teacher=teacher, state=state)
@@ -89,9 +122,28 @@ for stage in ("blockap", "e2eqp"):
     cfg.setdefault(stage, {})["data"] = f"{rows}/**/*.jsonl"  # every jsonl below ROWS_DIR
     if long_rows:
         cfg[stage]["long_data"] = long_rows
-with open(dst, "w", encoding="utf-8") as f:
+cfg.setdefault("pipeline", {})["data"] = f"{rows}/**/*.jsonl"
+if long_rows:
+    cfg["pipeline"]["long_data"] = long_rows
+cfg["pipeline"]["ckpt_dir"] = ckpt
+tmp = f"{dst}.{os.getpid()}.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
     yaml.safe_dump(cfg, f)
+os.replace(tmp, dst)
 PY
+if command -v flock >/dev/null 2>&1; then
+    flock -u 9
+    exec 9>&-
+fi
+
+# stage C also moves whole files over a gloo group, which picks its interface on its own
+if [ -n "${NCCL_SOCKET_IFNAME:-}" ] && [ -z "${GLOO_SOCKET_IFNAME:-}" ]; then
+    export GLOO_SOCKET_IFNAME="$NCCL_SOCKET_IFNAME"
+fi
+
+# torchrun passes a SIGTERM on to the ranks but kills them 30 seconds later by default; the ranks
+# need most of the cluster's grace (3.5 minutes) to finish the step under way and save
+export TORCH_ELASTIC_SHUTDOWN_TIMEOUT="${TORCH_ELASTIC_SHUTDOWN_TIMEOUT:-200}"
 
 # one process per GPU: the cluster's own (RANK, LOCAL_RANK and WORLD_SIZE set), or torchrun's
 launch() {
@@ -111,8 +163,19 @@ case "$STAGE" in
     blockap) launch tg.blockap --config "$run_cfg" ${STAGE_ARGS:-} ;;
     e2eqp) launch tg.e2eqp --config "$run_cfg" ${STAGE_ARGS:-} ;;
     eval) launch tg.e2eqp --config "$run_cfg" --eval-only ${STAGE_ARGS:-} ;;
+    pipeline) launch tg.pipeline --config "$run_cfg" ${STAGE_ARGS:-} ;;
+    pipeline-eval) launch tg.pipeline --config "$run_cfg" --eval-only ${STAGE_ARGS:-} ;;
+    pipeline-gather) launch tg.pipeline --config "$run_cfg" --gather ${STAGE_ARGS:-} ;;
+    # stage D: stage C's scales, norms and k_proj/v_proj at long context, codes frozen (config: polish:);
+    # STAGE_ARGS=--eval-only before it measures stage C's result on the same evaluation
+    polish) launch tg.e2eqp --config "$run_cfg" --polish ${STAGE_ARGS:-} ;;
+    netprobe) launch tg.netprobe ${STAGE_ARGS:-} ;;
     export)
-        src="$STATE_DIR/e2e"
+        # the latest stage that finished: D (polish), C (its folder holds the whole model only once gathered,
+        # with the last rank's final norm), B, A; EXPORT_FROM=<folder> chooses another
+        src="${EXPORT_FROM:-$STATE_DIR/polish}"
+        [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/pipeline"
+        [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/e2e"
         [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"
         mkdir -p "$OUTPUT_DIR/student"
         log "copying the student from $src"

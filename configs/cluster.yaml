@@ -19,19 +19,26 @@ quant:
   ste_window: 1.5                # straight-through window of the learned-scale path (ParetoQ)
   scale_init: fitted             # least-squares ternary fit per group, never worse than absmean
   exclude: [k_proj, v_proj]      # kept in full precision (Q8_0 at export, +0.15 GB); 2 KV heads are fragile
+  scale_clip: 0                  # the scale's gradient is the code: the forward's own derivative (stage A loss
+                                 # -1% on the real layers; held-out OOD KL -4% in the small-model trials)
 
 blockap:
   data: /tmp/rows/*.jsonl        # generated rows (input_ids); image rows are skipped
   calib_tokens: 3000000          # for the whole machine, split over the ranks; ~80 GB of pinned streams
   max_len: 4096
   gen_max_len: 32768             # generated rows stay whole up to 32K (longer ones keep their first token and end)
-  micro_tokens: 8192             # per rank and optimizer step
+  micro_tokens: 4096             # per rank and optimizer step (8 real layers, held-out KL after stage A then B:
+                                 #   8192 0.2561 / 0.2372, 4096 0.2359 / 0.2197: twice the steps)
   init: fitted                   # fitted: least-squares scales, codes rounded from the teacher's weights;
                                  # gptq: Hessian-compensated codes (GPTQ, act-order) as the start; see README
   gptq_tokens: 131072            # per rank, for the Hessians of init: gptq
   gptq_damp: 0.01
-  epochs: 2
-  lr_weights: 2.0e-5             # latent weights (fp32 master copy of the layer); see README for the trial
+  epochs: 4                      # 2: 0.2561 / 0.2372, 4: 0.2260 / 0.2107; 4 with micro 4096 and the dead zone:
+                                 #   0.2189 / 0.2042, in 2.3 times the time (8 layers on an H100: 16 instead of 7 min);
+                                 #   after 8M tokens of stage C 0.1766 instead of 0.1906
+  lr_weights: 2.0e-5             # latent weights (fp32 master copy of the layer); see README for the trial;
+                                 #   all rates at 5e-5 with micro 4096 and the dead zone: 2 epochs 0.2284 / 0.2110,
+                                 #   4 epochs 0.2255 / 0.2081 (worse than 0.2042 at these rates)
   lr_scales: 2.0e-5
   lr_norms: 2.0e-5
   clip: 1.0
@@ -40,9 +47,15 @@ blockap:
                                  # symmetric: teacher layer on the student's input; mix: alpha*Y_t + (1-alpha)*that
   alpha: 1.0
   train_excluded: true           # k_proj and v_proj train in full precision too
-  save_latent: none              # int8: also keep a latent that reproduces the codes (+0.5 GB per layer)
+  save_latent: int8              # also keep where each weight sits within its ternary bucket (+0.45 GB per
+                                 # layer): stage C starts its latent weights there; none saves the space
+  deadzone: 0.25                 # the zero codes' latents pass through at 0.25 of their size, down to 0 by 60%
+  deadzone_anneal_frac: 0.6      #   of each layer's steps (real layers: KL 0.2555 vs 0.2560 after stage A,
+                                 #   0.2367 vs 0.2371 after B, 0.1953 vs 0.1960 after 8M tokens of stage C)
   # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh: code and books (tg.longtext)
-  long_share: 0.2                # of calib_tokens: long-text sequences, whole, as their own steps
+  long_share: 0.3                # of calib_tokens: long-text sequences, whole, as their own steps. General
+                                 # text in the calibration set is what keeps OOD text and long context (small-
+                                 # model trials: 25% prose cut OOD perplexity by 39% and 8K KL by 36%)
   long_lengths: [16384, 32768, 65536]  # in turn; 64K peaks at about 21 GB on a 24 GB GPU
 
 e2eqp:
@@ -71,3 +84,76 @@ e2eqp:
   answer_weight: 1.0             # >1 weighs the positions that predict the teacher's final answer more
   train_kv: false                # true: also tune k_proj/v_proj (kept in full precision) at lr_kv;
   lr_kv: 5.0e-6                  #   +2.8 GB on the GPU, so with long_max_len and gen_max_len 16384
+
+polish:                          # stage D (tg.e2eqp --polish, STAGE=polish): these over e2eqp's settings, from
+  tokens: 16000000               # stage C's result. Scales, norms and k_proj/v_proj once more at long context, codes
+  long_share: 0.75               # frozen: in small-model trials, 6% of stage C's tokens with 8K rows cut the KL at
+  long_max_len: 16384            # 4K-8K positions by 6.1% and on out-of-domain text by 3.6%, in-domain KL unchanged
+  gen_max_len: 16384             # (scales and norms alone: 3.7% and 2.0%). Compare its eval.json with
+  train_kv: true                 # STAGE=polish STAGE_ARGS=--eval-only run before it
+  lr: 1.0e-5
+  lr_norms: 1.0e-5
+  lr_kv: 5.0e-6
+
+pipeline:                        # stage C (tg.pipeline): every weight end to end, layers spread over all GPUs
+  # data: /tmp/rows/**/*.jsonl   # set by cluster_job.sh; only rank 0 reads rows
+  # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh: books and code, each cut to its first micro-batch
+  long_share: 0.2                # of the tokens: keeps general text in the mix (a narrow mix forgets more
+                                 # out-of-domain text and long context, in the small-model trials)
+  init: auto                     # stage B's output, else stage A's; latents from paths.state (blockap.save_latent)
+  micro_tokens: 4096             # one row per micro-batch, its last 4096 tokens (the teacher's answer stays whole)
+  micro_batches: auto            # each step's count from the measured gradient noise B: M = sqrt(B q), where q is
+  micro_min: 8                   #   the pipeline's fill and drain in micro-batch times (about 27 with 28 GPUs). On
+  micro_max: 128                 #   8 real layers B was 2 to 18 micro-batches of 4K tokens, and 32 per step did far
+                                 #   worse than 8 at the same tokens; a fixed 128 (524K tokens) would idle only 17%
+                                 #   but need several times the tokens while B stays that small
+  recompute: auto                # a rank with more micro-batches in flight than keep_graphs recomputes its forward,
+  keep_graphs: 2                 #   one layer at a time from each layer's kept input
+  stash_host: false              # true: those layer inputs wait in host memory (for many layers per GPU)
+  optimizer: auto                # cpu on CUDA: fp32 masters and AdamW moments in host memory (~5.5 GB per layer)
+  host_weights: true             # fp32 latents in host memory too, 3.7 instead of 5.5 GB per layer on the GPU, at
+                                 # the same speed (A10G bench: 2 layers 11.7 GB with 27 micro-batches in flight,
+                                 # 16.7 GB at 8K tokens; 3 layers with 19 in flight 15.8 GB)
+  cache_ternary: true            # ternary weights computed once per step, their gradient gathered over the step
+  wire: int6                     # between machines: the teacher's state as int6 of its difference from the
+  wire_grad: int6                #   student's, the gradient as int6 (one scale per 128 values): 87 MB a micro-batch
+  wire_scope: cross              #   and hop instead of 101 with int8. On 8 real layers coded at every boundary, int6
+                                 #   for both ended level with the exact run (holdout KL 0.2195 vs 0.2190 after 8M
+                                 #   tokens, int8 0.2191); int4 for both cost 0.8 to 2%
+  wire_state: e5m7               # the student's state in 13 bits a value: exact on the real model's states
+  lr_weights: 5.0e-5             # real layers, 8M tokens: 1e-5/2e-5/5e-5/1e-4 -> holdout KL 0.235/0.219/0.213/0.227
+  lr_scales: 2.0e-5
+  lr_norms: 2.0e-5
+  lr_dense: 1.0e-5               # k_proj, v_proj (full precision, used as they are): 0.1894 vs 0.1906 at lr_weights
+  init_margin: 0.15              # every latent starts 0.15 scale inside its code's bucket (codes unchanged): stage
+                                 # A's int8 latents leave ~1% of the weights on a threshold, and the first steps
+                                 # flipped 0.6% of all codes (KL 0.22 -> 3). Real layers, 8M tokens, holdout KL:
+                                 # no margin 0.2105, 0.05: 0.1960, 0.15: 0.1906. A weight needs about
+                                 # margin x scale / lr steps to reach a threshold: ~40 here, ~100 at lr 2e-5
+  hysteresis: 0.0                # holding codes until 0.1 scale past a threshold: 0.1976 / 0.2029 with margin
+                                 #   0.05 / 0.15 (better until 6M, worse at the end)
+  overlap: false                 # true: no flush between steps (PipeDream-2BW), each gradient applied one step
+  predict: false                 #   late; use it with predict: true and lr_dense = lr_scales = 5e-6. On 8 real
+                                 #   layers the late gradient still cost 6 to 7% KL at the same tokens (0.2035 vs
+                                 #   0.1906 at 8M; no predict 12% worse over steps 36-70), about what the drain it
+                                 #   saves is worth here, so the flushed pipeline stays the default
+  weight_decay: 0.0
+  betas: [0.9, 0.95]
+  lr_floor: 0.1
+  schedule: wsd                  # level after the warmup, then 1 - sqrt down to lr_floor over the last decay_tokens
+  warmup_tokens: 2.0e7           #   of `tokens`. To end the run sooner, set tokens to the tokens done plus
+  decay_tokens: 4.0e8            #   decay_tokens (the log shows them) and resume: the rate never jumps
+  clip: 1.0
+  temperature: 1.0
+  hidden_layers: []              # e.g. [13, 26, 39]: + hidden_weight x (1 - cosine) at these layers' outputs,
+  hidden_weight: 0.0             #   annealed to zero by hidden_anneal_frac of the tokens
+  tokens: 3.0e9                  # the schedule's length: about 210 h at 4,000 tok/s; a run may stop and resume
+  answer_weight: 1.0
+  holdout_every: 200
+  eval_rows: 64
+  eval_every_tokens: 5.0e7
+  save_every_minutes: 30         # exact checkpoint of every rank, on its own disk (PIPE_CKPT_DIR)
+  keep_checkpoints: 2
+  export_every_minutes: 120      # compact layers (stage A's format) into paths.pipeline, for a moved job
+  export_latent: true            # with int8 latents (0.6 instead of 0.12 GB per layer in the checkpoint store)
+  log_every: 1

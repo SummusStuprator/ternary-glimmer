@@ -163,6 +163,26 @@ def test_blockap_trains_and_resumes(tiny, tmp_path):
         torch.testing.assert_close(resumed[k], straight[k], atol=0, rtol=0)
 
 
+
+def test_blockap_dead_zone_residual_trains_and_leaves_ternary_layers(tiny, tmp_path):
+    """blockap.deadzone changes the training (the zero codes' latents act while it lasts) and the
+    saved layer is the usual one: codes, scales and a latent that reproduces the codes."""
+    path, _ = tiny
+    got = {}
+    for dz in (0.0, 0.3):
+        d = tmp_path / f"dz{dz}"
+        d.mkdir()
+        write_rows(d / "rows-00.jsonl")
+        assert blockap.main(["--config", cluster_cfg(d, path, deadzone=dz, deadzone_anneal_frac=0.5),
+                             "--layers", "1"]) == 0
+        meta = json.loads((d / "state" / "layer_000.json").read_text())
+        assert meta["metrics"]["loss_after"] < meta["metrics"]["loss_before"]
+        got[dz] = torch.load(d / "state" / "layer_000.pt", weights_only=True)
+    st = got[0.3]
+    codes = unpack_codes(st["mlp.down_proj.codes"], torch.int8)
+    assert torch.equal((st["mlp.down_proj.latent"].float() / 64).round().clamp(-1, 1).to(torch.int8), codes)
+    assert not torch.equal(got[0.0]["mlp.down_proj.latent"], st["mlp.down_proj.latent"])
+
 def test_blockap_refuses_a_changed_config(tiny, tmp_path):
     path, _ = tiny
     write_rows(tmp_path / "rows-00.jsonl")
@@ -644,3 +664,63 @@ def test_e2eqp_ranks_on_machines_without_the_checkpoint_resume_alike(tiny, tmp_p
     codes, out = run_ranks("tg.e2eqp", [folder("f"), folder("g", layers=False)], "--max-steps", "6", timeout=300)
     assert codes[0] != 0 and codes[1] != 0
     assert "missing" in out[0] and "on another machine" in out[0] and "here" in out[1]
+
+
+def test_cluster_job_runs_the_network_probe_without_downloads(tmp_path):
+    import subprocess
+
+    from tests.test_krater_sync import _bash
+    bash = _bash()
+    if bash is None:
+        pytest.skip("no bash")
+    calls = tmp_path / "calls.txt"
+    fake = tmp_path / "python"
+    fake.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls.as_posix()}"\n', newline="\n")
+    fake.chmod(0o755)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NNODES", "NODE_RANK", "MASTER_ADDR", "MASTER_PORT")}
+    run_env = {**base, "STAGE": "netprobe", "STATE_DIR": str(tmp_path / "state"), "PYTHON": fake.as_posix(),
+               "NGPU": "2", "ROWS_DIR": str(tmp_path / "rows"), "LONG_TEXT": "1", "NNODES": "15", "NODE_RANK": "0",
+               "MASTER_ADDR": "10.0.0.5"}
+    r = subprocess.run([bash, os.path.join(root, "scripts", "cluster_job.sh")], env=run_env, capture_output=True,
+                       text=True, timeout=120, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = calls.read_text().splitlines()
+    assert not any("Muse-Glimmer" in ln or "tg.longtext" in ln for ln in lines), lines  # no downloads
+    assert lines[-1].endswith("--nproc_per_node=2 -m tg.netprobe"), lines[-1]
+
+
+def test_polish_starts_from_stage_c_and_tunes_kv_with_codes_frozen(tiny, tmp_path):
+    """Stage D (e2eqp --polish): from paths.pipeline (here stage B's result standing in for stage C's)
+    to paths.polish, with the polish: section over e2eqp's settings; k_proj/v_proj train, codes stay,
+    and the trained final norm is where it starts."""
+    from tg import e2eqp
+    path, _ = tiny
+    for k in range(2):
+        write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
+    cfg_path = cluster_cfg(tmp_path, path, epochs=1)
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["e2eqp"] = {"data": str(tmp_path / "rows*.jsonl"), "max_len": 64, "micro_tokens": 256,
+                    "chunk_tokens": 800, "tokens": 4000, "lr": 3e-3, "holdout_every": 5, "eval_rows": 8,
+                    "codes_on_gpu": True, "log_every": 1, "grad_accum": 2}
+    cfg["paths"]["pipeline"] = str(tmp_path / "state" / "e2e")
+    cfg["polish"] = {"tokens": 4000, "train_kv": True, "lr_kv": 1e-3}
+    with open(cfg_path, "w") as f:
+        f.write(yaml.safe_dump(cfg))
+    assert blockap.main(["--config", cfg_path]) == 0
+    assert e2eqp.main(["--config", cfg_path]) == 0
+    src = tmp_path / "state" / "e2e"
+    k0 = json.loads((src / "eval.json").read_text())
+    assert e2eqp.main(["--config", cfg_path, "--polish"]) == 0
+    out = tmp_path / "state" / "polish"
+    k1 = json.loads((out / "eval.json").read_text())
+    assert k1["all"]["kl"] < k0["all"]["kl"]
+    before = torch.load(src / "layer_000.pt", weights_only=True)
+    after = torch.load(out / "layer_000.pt", weights_only=True)
+    for key, v in before.items():
+        if key.endswith(".codes"):
+            assert torch.equal(after[key], v), key
+    assert any(not torch.equal(after[k], before[k]) for k in after if k.endswith(("k_proj.weight", "v_proj.weight")))
+    assert (out / "final_norm.pt").is_file()

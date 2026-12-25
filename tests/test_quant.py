@@ -231,6 +231,34 @@ def test_ste_window_widens_the_gradient_window():
         assert got == expect_grad, (window, got)
 
 
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("clip", [1.0, 0.0])
+def test_scale_clip_gives_the_scale_its_own_gradient_and_keeps_the_weight_window(fused, clip):
+    """quant.scale_clip c: per weight, d q / d s is code - w/s inside |w/s| <= c and the code
+    beyond (the window alone gives code - w/s up to 1.5): 1.0 is LSQ's own clip, 0 the code
+    alone (the forward's derivative with the codes held). The weights' gradient and the forward
+    value are unchanged."""
+    vals = torch.tensor([0.3, -0.7, 0.9, 1.2, -1.4, 1.6, -2.0, 0.0])
+    x = torch.ones(1, 8)
+    out = {}
+    for c in (None, clip):
+        t = TernaryLinear(8, 1, bias=False, mode="lsq", ste_window=1.5, scale_clip=c, fused=fused)
+        with torch.no_grad():
+            t.weight.copy_(vals.unsqueeze(0))
+            t.scale.fill_(1.0)
+        y = t(x)
+        y.sum().backward()
+        out[c] = (y.detach(), t.weight.grad.clone(), t.scale.grad.clone())
+    assert torch.equal(out[None][0], out[clip][0]) and torch.equal(out[None][1], out[clip][1])
+    codes = vals.round().clamp(-1, 1)
+    inside = vals.abs() <= clip
+    g = 1 / 8 ** 0.5  # LSQ's gradient scale for 8 weights per scale
+    want = torch.where(inside, codes - vals, codes).sum() * g
+    assert torch.allclose(out[clip][2].sum(), want, atol=1e-6), (out[clip][2], want)
+    window = (codes - torch.where(vals.abs() <= 1.5, vals, torch.zeros_like(vals))).sum() * g
+    assert torch.allclose(out[None][2].sum(), window, atol=1e-6)
+
+
 def _ref_windowed_lsq(w, scale, window, grad_g):
     """Reference windowed-STE LSQ path with grouped scales, plain autograd."""
     s = (scale.detach() + (scale - scale.detach()) * grad_g).abs().clamp_min(1e-5).to(w.dtype)
@@ -470,3 +498,48 @@ def test_from_linear_on_meta_keeps_every_param_on_meta():
     m = TernaryLinear.from_linear(lin, mode="lsq", group_size=8, sub_norm=True)
     assert m.weight is lin.weight and m.bias is lin.bias
     assert all(p.device.type == "meta" for p in m.parameters())
+
+
+def test_dead_zone_residual_adds_the_zero_codes_latents_and_matches_between_paths():
+    """deadzone d: a weight with code 0 passes d * w (and d of its gradient); the codes and the
+    other weights are unchanged, the fused matmul agrees with the plain one, and 0 is ternary."""
+    torch.manual_seed(5)
+    for group_size, clip in ((None, 0.0), (16, None), (16, 1.0)):
+        kw = {"mode": "lsq", "group_size": group_size, "scale_clip": clip}
+        fused = TernaryLinear(64, 8, fused=True, **kw)
+        plain = TernaryLinear(64, 8, fused=False, **kw)
+        with torch.no_grad():
+            w = torch.randn(8, 64) * 0.5
+            s = torch.rand(8, 1 if group_size is None else 4) + 0.5
+            for m in (fused, plain):
+                m.weight.copy_(w)
+                m.scale.copy_(s)
+        ternary = plain.quantized_weight().detach()
+        zero = plain.export()[0] == 0
+        assert zero.any() and (~zero).any()
+        for m in (fused, plain):
+            m.deadzone = 0.25
+        qw = plain.quantized_weight().detach()
+        torch.testing.assert_close(qw, ternary + 0.25 * w * zero, rtol=0, atol=1e-7)
+        assert torch.equal(plain.export()[0], fused.export()[0])
+        x = torch.randn(6, 64, requires_grad=True)
+        g = torch.randn(6, 8)
+        (fused(x) * g).sum().backward()
+        x2 = x.detach().clone().requires_grad_(True)
+        (plain(x2) * g).sum().backward()
+        torch.testing.assert_close(fused.weight.grad, plain.weight.grad, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(fused.scale.grad, plain.scale.grad, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(x.grad, x2.grad, rtol=1e-5, atol=1e-6)
+        # the residual's share of the weight gradient: d times the plain gradient, on the zeros only
+        base = TernaryLinear(64, 8, fused=False, **kw)
+        with torch.no_grad():
+            base.weight.copy_(w)
+            base.scale.copy_(s)
+        x3 = x.detach().clone()
+        (base(x3) * g).sum().backward()
+        dense = g.t() @ x3  # d(loss)/d(effective weight)
+        torch.testing.assert_close(plain.weight.grad - base.weight.grad, 0.25 * dense * zero, rtol=1e-4, atol=1e-5)
+    with pytest.raises(ValueError):
+        m = TernaryLinear(16, 4, mode="absmean", fused=False)
+        m.deadzone = 0.1
+        m.quantized_weight()

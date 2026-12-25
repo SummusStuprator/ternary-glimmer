@@ -618,7 +618,8 @@ def build_student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, devi
     convert_linears(layer, exclude=excludes(cfg), prefixes=(f"{i}.", f"{layer_kind(stack, i)}."),
                     mode="lsq", scale_init="absmean" if gptq_scales else get(cfg, "quant.scale_init", "fitted"),
                     group_size=get(cfg, "quant.group_size", 256),
-                    ste_window=float(get(cfg, "quant.ste_window", 1.5)), fused=True)
+                    ste_window=float(get(cfg, "quant.ste_window", 1.5)),
+                    scale_clip=get(cfg, "quant.scale_clip"), fused=True)
     ternary = {n: m for n, m in layer.named_modules() if isinstance(m, TernaryLinear)}
     if gptq_scales:
         with torch.no_grad():
@@ -629,19 +630,15 @@ def build_student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, devi
 
 
 def int8_latent(w: torch.Tensor, scale: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
-    """round(w / s * 64) in int8, nudged so that clamp(round(latent / 64), -1, 1) == codes."""
+    """round(w / s * 64) in int8, moved the least needed so that clamp(round(latent / 64), -1, 1) ==
+    codes (round halves to even: 32 is code 0, 33 code 1), for codes that are not the latent's own
+    rounding too (stage C's hysteresis keeps a code while its weight is a little past the threshold)."""
     from .quant import quotient
     lat = (quotient(w.float(), scale.float()) * 64).round().clamp(-127, 127)
-    back = (lat / 64).round().clamp(-1, 1)
-    for _ in range(3):
-        bad = back != codes.float()
-        if not bad.any():
-            break
-        lat = torch.where(bad, (lat + torch.sign(codes.float() - back)).clamp(-127, 127), lat)
-        back = (lat / 64).round().clamp(-1, 1)
-    if (back != codes.float()).any():
-        raise AssertionError("int8 latent cannot reproduce the ternary codes")
-    return lat.to(torch.int8)
+    c = codes.float()
+    lo = torch.where(c > 0, 33.0, torch.where(c < 0, -127.0, -32.0))
+    hi = torch.where(c > 0, 127.0, torch.where(c < 0, -33.0, 32.0))
+    return torch.minimum(torch.maximum(lat, lo), hi).to(torch.int8)
 
 
 def layer_state(layer, ternary: dict, *, save_latent: bool, train_excluded: bool) -> dict:
@@ -676,22 +673,26 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict | None
     layer, ternary = build_student_layer(stack, i, teacher_cpu, cfg, dev, streams=streams, dist=dist)
     train_excluded = bool(get(cfg, "blockap.train_excluded", True))
     codes0 = {n: m.export()[0] for n, m in ternary.items()}
-    w_params, s_params, n_params = [], [], []
+    w_params, s_params, n_params, d_params = [], [], [], []
     for name, p in layer.named_parameters():
         leaf = name.rsplit(".", 1)[0]
         if name.endswith(".scale"):
             s_params.append(p)
         elif any(name.startswith(n) for n in NORMS):
             n_params.append(p)
-        elif leaf in ternary or train_excluded:
+        elif leaf in ternary:
             w_params.append(p)
+        elif train_excluded:  # k_proj, v_proj in full precision
+            d_params.append(p)
         else:
             p.requires_grad_(False)
-    params = w_params + s_params + n_params
+    params = w_params + s_params + n_params + d_params
+    lr_w = float(get(cfg, "blockap.lr_weights", 2e-5))
     opt = torch.optim.AdamW([
-        {"params": w_params, "lr": float(get(cfg, "blockap.lr_weights", 2e-5))},
+        {"params": w_params, "lr": lr_w},
         {"params": s_params, "lr": float(get(cfg, "blockap.lr_scales", 2e-5))},
-        {"params": n_params, "lr": float(get(cfg, "blockap.lr_norms", 2e-5))}],
+        {"params": n_params, "lr": float(get(cfg, "blockap.lr_norms", 2e-5))},
+        *([{"params": d_params, "lr": float(get(cfg, "blockap.lr_dense", lr_w))}] if d_params else [])],
         betas=(0.9, 0.95), weight_decay=0.0)
     base_lrs = [g["lr"] for g in opt.param_groups]
     micro = int(get(cfg, "blockap.micro_tokens", 8192))
@@ -710,6 +711,14 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict | None
     cos_w = float(get(cfg, "blockap.cos_weight", 0.1))
     seed = int(get(cfg, "seed", 0))
     amp = torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda")
+    # the dead-zone residual (quant._quantized_weight_graph), down to 0 by deadzone_anneal_frac of the steps
+    dz0 = float(get(cfg, "blockap.deadzone", 0.0))
+    dz_end = max(1.0, float(get(cfg, "blockap.deadzone_anneal_frac", 0.6)) * total)
+
+    def set_deadzone(step: int) -> None:
+        lam = dz0 * max(0.0, 1.0 - step / dz_end)
+        for m in ternary.values():
+            m.deadzone = lam
 
     def loss_on(batch, *, grad: bool):
         x_s, mask = streams.gather(streams.x_s, batch, dev)
@@ -756,6 +765,7 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict | None
             batch = longs[next(li)] if is_long else shorts[next(si)]
             for g, base in zip(opt.param_groups, base_lrs, strict=True):
                 g["lr"] = base * lr_at(step, total)
+            set_deadzone(step)
             loss, _ = loss_on(batch, grad=True)
             opt.zero_grad(set_to_none=False)
             loss.backward()
@@ -766,6 +776,7 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict | None
             seen += sum(streams.lengths[j] for j in batch)
             if dist.min_int(0 if STOP["flag"] else 1) == 0:  # every rank stops at the same step
                 raise KeyboardInterrupt("stopped during layer training")
+    set_deadzone(total)  # ternary again
     after = measure_mse()
     state = layer_state(layer, ternary, save_latent=get(cfg, "blockap.save_latent", "int8") == "int8",
                         train_excluded=train_excluded)

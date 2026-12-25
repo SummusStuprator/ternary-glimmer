@@ -106,7 +106,10 @@ class Student:
                 self.scales.append(torch.nn.Parameter(st[f"{n}.scales"].to(device, torch.float32)))
             for n in NORMS:
                 self.norms.append(torch.nn.Parameter(st[f"{n}.weight"].to(device, torch.float32)))
-        self.final_norm = torch.nn.Parameter(stack.norm.weight.detach().clone().float())
+        norm = os.path.join(state_dir, "final_norm.pt")  # a trained one (stage B's export, the pipeline's)
+        self.final_norm = torch.nn.Parameter(
+            torch.load(norm, weights_only=True)["weight"].to(device, torch.float32) if os.path.isfile(norm)
+            else stack.norm.weight.detach().clone().float())
         self._scale_at, k = [], 0
         for names in self.layout:
             self._scale_at.append(k)
@@ -562,6 +565,20 @@ def probe_sensitivity(stack: Stack, student: Student, cfg: dict, dist: Dist, mod
     return {"base": base, "mode": mode, "candidates": report}
 
 
+def polish_config(cfg: dict) -> dict:
+    """Stage D's config: stage B's settings with the polish: section over them, starting from stage C's
+    result (paths.pipeline, or STATE/pipeline) and writing to paths.polish (STATE/polish)."""
+    import copy
+    cfg = copy.deepcopy(cfg)
+    state = get(cfg, "paths.state")
+    paths = cfg.setdefault("paths", {})
+    src = paths.get("pipeline") or os.path.join(state, "pipeline")
+    paths["polish"] = paths.get("polish") or os.path.join(state, "polish")
+    paths["state"], paths["e2e"] = src, paths["polish"]
+    cfg["e2eqp"] = {**cfg.get("e2eqp", {}), **(cfg.get("polish") or {})}
+    return cfg
+
+
 def main(argv=None) -> int:
     import yaml
     ap = argparse.ArgumentParser(description="E2E-QP stage of the single-machine pipeline")
@@ -570,11 +587,16 @@ def main(argv=None) -> int:
     ap.add_argument("--probe", choices=["groups", "layers"], default=None,
                     help="measure KL drop when swapping each projection group or layer back to teacher BF16")
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (tests)")
+    ap.add_argument("--polish", action="store_true",
+                    help="stage D: from stage C's result (paths.pipeline) to paths.polish, with the polish: "
+                         "section's settings over e2eqp's (long context, k_proj/v_proj, codes frozen)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override a config value, e.g. e2eqp.lr=2e-5 (repeatable)")
     args = ap.parse_args(argv)
     with open(args.config, encoding="utf-8") as f:
         cfg = apply_overrides(yaml.safe_load(f), args.set)
+    if args.polish:
+        cfg = polish_config(cfg)
     signal.signal(signal.SIGTERM, lambda *_: STOP.update(flag=True))
     dist = Dist()
     dev = dist.device

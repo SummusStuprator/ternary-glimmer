@@ -133,30 +133,57 @@ def fitted_scale(w: torch.Tensor, *, iters: int = 12, chunk_rows: int = 4096,
     return out
 
 
-def _windowed_ste(x: torch.Tensor, window: float) -> torch.Tensor:
+def _windowed_ste(x: torch.Tensor, window: float, codes: torch.Tensor | None = None) -> torch.Tensor:
     """Ternary codes in value, with straight-through gradient inside |x| <= window.
 
     The clamped window keeps the gradient of the latent quotient alive past the
     code range (ParetoQ uses 1.5); with window 1.0 this is exactly the
-    gradient of the plain clamp path.
+    gradient of the plain clamp path. `codes` replaces round(x) (stage C's hysteresis).
     """
-    codes = x.detach().round().clamp(-1, 1)
+    if codes is None:
+        codes = x.detach().round().clamp(-1, 1)
     lat = x.clamp(-window, window)
     return codes + (lat - lat.detach())
 
 
 def _quantized_weight_graph(weight: torch.Tensor, scale: torch.Tensor | None, mode: str,
-                            window: float, group_size: int | None, grad_g: float) -> torch.Tensor:
+                            window: float, group_size: int | None, grad_g: float,
+                            scale_clip: float | None = None, codes: torch.Tensor | None = None,
+                            deadzone: float = 0.0) -> torch.Tensor:
     """The quantized weight with its training gradient, from raw tensors.
 
     Used both by TernaryLinear's unfused forward and by the fused matmul's
     backward recomputation, so the two paths cannot drift apart.
+
+    With scale_clip c, the scale's gradient is code - w/s inside |w/s| <= c and the code itself
+    beyond, while the latent weight keeps its wider STE window: 1.0 is LSQ with the codes' own
+    clip, 0 the code alone (the forward's derivative with the codes held fixed). Without it the
+    scale's gradient follows the window, which beyond the clip gives code - w/s (-0.3 at w/s =
+    1.3) where the forward pass's own derivative is the code (+1). On Qwen3-0.6B QAT both beat the
+    window-wide gradient, 0 the more (held-out OOD KL 1.742 vs 1.812, 1.756 for 1.0).
+
+    With deadzone d > 0, a weight whose code is 0 also passes d times its latent value: the
+    weights in the dead zone keep acting on the output (and their gradient on the loss) while the
+    layer learns. Training anneals d to 0, so what is exported stays ternary.
     """
     if mode == "absmean":
+        if codes is not None or deadzone:
+            raise ValueError("given codes and a dead-zone residual need the lsq mode")
         s = absmean_scale(weight.detach(), group_size)
         return dequantize(ternary_codes(weight, s), s) + (weight - weight.detach())
     s = grad_scale(scale, grad_g).abs().clamp_min(EPS).to(weight.dtype)
-    return dequantize(_windowed_ste(quotient(weight, s), window), s)
+    if scale_clip is None or scale_clip == window:
+        out = dequantize(_windowed_ste(quotient(weight, s), window, codes), s)
+    else:
+        sd = s.detach()
+        out = dequantize(_windowed_ste(quotient(weight, sd), window, codes), s)  # the ternary weight; d/ds: the code
+        if scale_clip > 0:
+            lat = quotient(weight.detach(), s).clamp(-scale_clip, scale_clip)
+            out = out + dequantize(lat - lat.detach(), s)  # adds zero; gives the scale its LSQ gradient
+    if deadzone:
+        zero = (codes == 0) if codes is not None else ternary_codes(weight.detach(), s.detach()) == 0
+        out = out + deadzone * weight * zero.to(weight.dtype)
+    return out
 
 
 class RMSNorm(nn.Module):
@@ -184,7 +211,7 @@ class TernaryLinear(nn.Linear):
 
     def __init__(self, in_features, out_features, bias=True, *, mode="absmean",
                  scale_init="absmean", act_bits=None, sub_norm=False,
-                 group_size=None, ste_window=1.0, fused=True, device=None, dtype=None):
+                 group_size=None, ste_window=1.0, scale_clip=None, fused=True, device=None, dtype=None):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         if mode not in ("absmean", "lsq"):
             raise ValueError(f"unknown ternary mode {mode!r}")
@@ -197,11 +224,13 @@ class TernaryLinear(nn.Linear):
         if not isinstance(ste_window, (int, float)) or not float(ste_window) > 0:
             raise ValueError(f"ste_window must be a positive number, got {ste_window!r}")
         self.ste_window = float(ste_window)
+        self.scale_clip = None if scale_clip is None else float(scale_clip)
         self.fused = bool(fused)
         if act_bits is not None and (not isinstance(act_bits, int) or act_bits < 2):
             raise ValueError("act_bits must be an integer >= 2 or null")
         self.act_bits = act_bits
         self.quant_enabled = True
+        self.deadzone = 0.0  # set by stage A's schedule (blockap.deadzone)
         self.aliases: tuple[str, ...] = ()  # e.g. ("3.self_attn.k_proj", "global.self_attn.k_proj")
         if mode == "lsq":
             self.scale = nn.Parameter(torch.ones(out_features, n_groups, device=device, dtype=torch.float32))
@@ -237,7 +266,8 @@ class TernaryLinear(nn.Linear):
 
     def quantized_weight(self) -> torch.Tensor:
         return _quantized_weight_graph(self.weight, getattr(self, "scale", None), self.mode,
-                                       self.ste_window, self.group_size, self._lsq_grad_g())
+                                       self.ste_window, self.group_size, self._lsq_grad_g(), self.scale_clip,
+                                       deadzone=self.deadzone)
 
     def forward(self, x):
         if not self.quant_enabled:
@@ -248,7 +278,8 @@ class TernaryLinear(nn.Linear):
             x = act_quant(x, self.act_bits)
         if self.fused:
             return _TernaryMatmul.apply(x, self.weight, getattr(self, "scale", None), self.bias,
-                                        self.mode, self.ste_window, self.group_size, self._lsq_grad_g())
+                                        self.mode, self.ste_window, self.group_size, self._lsq_grad_g(),
+                                        self.scale_clip, self.deadzone)
         return F.linear(x, self.quantized_weight(), self.bias)
 
     @torch.no_grad()
@@ -260,7 +291,8 @@ class TernaryLinear(nn.Linear):
     def extra_repr(self):
         return super().extra_repr() + (f", mode={self.mode}, act_bits={self.act_bits}"
                                         + (f", group_size={self.group_size}" if self.group_size else "")
-                                        + (f", ste_window={self.ste_window:g}" if self.ste_window != 1.0 else ""))
+                                        + (f", ste_window={self.ste_window:g}" if self.ste_window != 1.0 else "")
+                                        + (f", scale_clip={self.scale_clip:g}" if self.scale_clip is not None else ""))
 
 
 class _TernaryMatmul(torch.autograd.Function):
@@ -274,10 +306,10 @@ class _TernaryMatmul(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, weight, scale, bias, mode, window, group_size, grad_g):
-        qw = _quantized_weight_graph(weight, scale, mode, window, group_size, grad_g)
+    def forward(ctx, x, weight, scale, bias, mode, window, group_size, grad_g, scale_clip=None, deadzone=0.0):
+        qw = _quantized_weight_graph(weight, scale, mode, window, group_size, grad_g, scale_clip, deadzone=deadzone)
         ctx.save_for_backward(x, weight, scale, bias)
-        ctx.meta = (mode, window, group_size, grad_g)
+        ctx.meta = (mode, window, group_size, grad_g, scale_clip, deadzone)
         # the backward recomputes under the same autocast state, so it casts exactly as here
         dev = x.device.type
         ctx.amp = (dev, torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev))
@@ -286,9 +318,9 @@ class _TernaryMatmul(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, scale, bias = ctx.saved_tensors
-        mode, window, group_size, grad_g = ctx.meta
+        mode, window, group_size, grad_g, scale_clip, deadzone = ctx.meta
         if not any(ctx.needs_input_grad[:4]):
-            return (None,) * 8
+            return (None,) * 10
         dev, amp_on, amp_dtype = ctx.amp
         with torch.enable_grad(), torch.autocast(dev, dtype=amp_dtype, enabled=amp_on):
             leaves = [t.detach().requires_grad_(True) if t is not None and need else None
@@ -296,18 +328,19 @@ class _TernaryMatmul(torch.autograd.Function):
             if leaves[1] is None and leaves[2] is None:
                 # only the input and bias train: the forward's ternary weight, as a constant
                 with torch.no_grad():
-                    qw = _quantized_weight_graph(weight, scale, mode, window, group_size, grad_g)
+                    qw = _quantized_weight_graph(weight, scale, mode, window, group_size, grad_g, scale_clip,
+                                                 deadzone=deadzone)
             else:  # a frozen weight or scale enters as the constant the forward used
                 qw = _quantized_weight_graph(leaves[1] if leaves[1] is not None else weight,
                                              leaves[2] if leaves[2] is not None else scale,
-                                             mode, window, group_size, grad_g)
+                                             mode, window, group_size, grad_g, scale_clip, deadzone=deadzone)
             redone = F.linear(leaves[0] if leaves[0] is not None else x, qw,
                               leaves[3] if leaves[3] is not None else bias)
             targets = [t for t in leaves if t is not None]
             grads = torch.autograd.grad(redone, targets, grad_out, allow_unused=True)
         by_id = {id(t): g for t, g in zip(targets, grads)}
         out = tuple(by_id.get(id(t)) for t in leaves)
-        return (*out, None, None, None, None)
+        return (*out, None, None, None, None, None, None)
 
 
 def export_from_tensors(weight: torch.Tensor, scale: torch.Tensor | None, mode: str,

@@ -202,6 +202,7 @@ def build(path: str, cfg: dict, dist: Dist, *, student: bool,
               "sub_norm": bool(get(cfg, "quant.sub_norm", False)),
               "group_size": get(cfg, "quant.group_size"),
               "ste_window": float(get(cfg, "quant.ste_window", 1.0)),
+              "scale_clip": get(cfg, "quant.scale_clip"),
               "fused": bool(get(cfg, "quant.fused", True))}
         matched_excludes: set[str] = set()
         for i, layer in enumerate(layers):

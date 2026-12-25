@@ -39,8 +39,9 @@ From: nvidia/cuda:12.8.1-runtime-ubuntu24.04
     exec /opt/tg/scripts/cluster_job.sh "$@"
 
 %test
-    /opt/venv/bin/python -c "import torch, transformers, safetensors, yaml, jinja2, tokenizers; from tg import blockap, e2eqp, longtext, stream; import torch.nn.attention.varlen; print('python ok')"
+    /opt/venv/bin/python -c "import torch, transformers, safetensors, yaml, jinja2, tokenizers; from tg import blockap, e2eqp, longtext, netprobe, pipeline, stream; import torch.nn.attention.varlen; print('python ok')"
 
 %help
-    Trains the ternary student of Muse Glimmer 1.5 30B on one machine: STAGE=blockap, e2eqp, eval or export.
+    Trains the ternary student of Muse Glimmer 1.5 30B: STAGE=blockap, e2eqp, eval, pipeline, pipeline-eval,
+    pipeline-gather, netprobe or export.
     See apptainer/README.md in the repository.
