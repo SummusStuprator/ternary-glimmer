@@ -171,12 +171,18 @@ case "$STAGE" in
     polish) launch tg.e2eqp --config "$run_cfg" --polish ${STAGE_ARGS:-} ;;
     netprobe) launch tg.netprobe ${STAGE_ARGS:-} ;;
     export)
-        # the latest stage that finished: D (polish), C (its folder holds the whole model only once gathered,
-        # with the last rank's final norm), B, A; EXPORT_FROM=<folder> chooses another
-        src="${EXPORT_FROM:-$STATE_DIR/polish}"
-        [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/pipeline"
-        [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/e2e"
-        [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"
+        # EXPORT_FROM=<folder> exports that folder as it is (stage A's is STATE_DIR itself, with no final
+        # norm: the teacher's applies); otherwise the latest stage that finished: D (polish), C (its folder
+        # holds the whole model only once gathered, with the last rank's final norm), B, A
+        if [ -n "${EXPORT_FROM:-}" ]; then
+            src="$EXPORT_FROM"
+            [ -f "$src/layer_000.pt" ] || { log "EXPORT_FROM=$src holds no layer_000.pt"; exit 2; }
+        else
+            src="$STATE_DIR/polish"
+            [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/pipeline"
+            [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/e2e"
+            [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"
+        fi
         mkdir -p "$OUTPUT_DIR/student"
         log "copying the student from $src"
         for f in "$src"/layer_*.pt "$src"/final_norm.pt "$src"/eval.json "$STATE_DIR"/layer_*.json "$run_cfg"; do

@@ -565,9 +565,11 @@ def probe_sensitivity(stack: Stack, student: Student, cfg: dict, dist: Dist, mod
     return {"base": base, "mode": mode, "candidates": report}
 
 
-def polish_config(cfg: dict) -> dict:
+def polish_config(cfg: dict, overrides: list[str] = ()) -> dict:
     """Stage D's config: stage B's settings with the polish: section over them, starting from stage C's
-    result (paths.pipeline, or STATE/pipeline) and writing to paths.polish (STATE/polish)."""
+    result (paths.pipeline, or STATE/pipeline) and writing to paths.polish (STATE/polish). The --set
+    overrides (already applied to cfg) that name e2eqp.* are applied again on top, so they win over
+    polish: as they win over the file; polish.* ones change stage D alone."""
     import copy
     cfg = copy.deepcopy(cfg)
     state = get(cfg, "paths.state")
@@ -576,7 +578,7 @@ def polish_config(cfg: dict) -> dict:
     paths["polish"] = paths.get("polish") or os.path.join(state, "polish")
     paths["state"], paths["e2e"] = src, paths["polish"]
     cfg["e2eqp"] = {**cfg.get("e2eqp", {}), **(cfg.get("polish") or {})}
-    return cfg
+    return apply_overrides(cfg, [p for p in overrides if p.startswith("e2eqp.")])
 
 
 def main(argv=None) -> int:
@@ -589,14 +591,15 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (tests)")
     ap.add_argument("--polish", action="store_true",
                     help="stage D: from stage C's result (paths.pipeline) to paths.polish, with the polish: "
-                         "section's settings over e2eqp's (long context, k_proj/v_proj, codes frozen)")
+                         "section's settings over e2eqp's (long context, k_proj/v_proj, codes frozen); "
+                         "--set e2eqp.* still wins over polish:")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override a config value, e.g. e2eqp.lr=2e-5 (repeatable)")
     args = ap.parse_args(argv)
     with open(args.config, encoding="utf-8") as f:
         cfg = apply_overrides(yaml.safe_load(f), args.set)
     if args.polish:
-        cfg = polish_config(cfg)
+        cfg = polish_config(cfg, args.set)
     signal.signal(signal.SIGTERM, lambda *_: STOP.update(flag=True))
     dist = Dist()
     dev = dist.device

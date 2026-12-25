@@ -90,7 +90,8 @@ polish:                          # stage D (tg.e2eqp --polish, STAGE=polish): th
   long_share: 0.75               # frozen: in small-model trials, 6% of stage C's tokens with 8K rows cut the KL at
   long_max_len: 16384            # 4K-8K positions by 6.1% and on out-of-domain text by 3.6%, in-domain KL unchanged
   gen_max_len: 16384             # (scales and norms alone: 3.7% and 2.0%). Compare its eval.json with
-  train_kv: true                 # STAGE=polish STAGE_ARGS=--eval-only run before it
+  train_kv: true                 # STAGE=polish STAGE_ARGS=--eval-only run before it. --set e2eqp.* also applies
+                                 # to stage D and wins over these; --set polish.* changes stage D alone
   lr: 1.0e-5
   lr_norms: 1.0e-5
   lr_kv: 5.0e-6

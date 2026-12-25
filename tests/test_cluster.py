@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 
@@ -724,3 +725,47 @@ def test_polish_starts_from_stage_c_and_tunes_kv_with_codes_frozen(tiny, tmp_pat
             assert torch.equal(after[key], v), key
     assert any(not torch.equal(after[k], before[k]) for k in after if k.endswith(("k_proj.weight", "v_proj.weight")))
     assert (out / "final_norm.pt").is_file()
+
+
+def test_polish_takes_e2eqp_overrides_over_its_section():
+    """--set e2eqp.* wins over polish: in stage D as it wins over the file; --set polish.* changes stage D."""
+    from tg import e2eqp
+    raw = {"paths": {"state": "/S"}, "e2eqp": {"tokens": 8, "lr": 1e-5, "max_len": 4096},
+           "polish": {"tokens": 16, "lr": 2e-5, "lr_kv": 5e-6}}
+    sets = ["e2eqp.tokens=123", "polish.lr_kv=1e-4", "paths.polish=/P"]
+    cfg = e2eqp.polish_config(e2eqp.apply_overrides(copy.deepcopy(raw), sets), sets)
+    assert cfg["e2eqp"]["tokens"] == 123 and cfg["e2eqp"]["lr_kv"] == 1e-4
+    assert cfg["e2eqp"]["lr"] == 2e-5 and cfg["e2eqp"]["max_len"] == 4096
+    assert os.path.normpath(cfg["paths"]["e2e"]) == os.path.normpath("/P")
+    plain = e2eqp.polish_config(copy.deepcopy(raw))
+    assert plain["e2eqp"]["tokens"] == 16 and plain["e2eqp"]["lr"] == 2e-5
+
+
+def test_cluster_job_export_from_takes_that_folder_exactly(tmp_path):
+    import subprocess
+    import sys
+
+    from tests.test_krater_sync import _bash
+    bash = _bash()
+    if bash is None:
+        pytest.skip("no bash")
+    state = tmp_path / "ckpt" / "state"
+    (state / "e2e").mkdir(parents=True)
+    for name in ("layer_000.pt", "final_norm.pt"):
+        (state / "e2e" / name).write_text("B")
+    (state / "layer_000.pt").write_text("A")  # stage A's result: no final norm
+    (tmp_path / "empty").mkdir()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "STAGE": "export", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
+           "KRATER_OUTPUT_DIR": str(tmp_path / "out"), "PYTHON": sys.executable, "NGPU": "1",
+           "ROWS_DIR": str(tmp_path / "rows"), "EXPORT_FROM": str(state)}
+
+    def job(**over):
+        return subprocess.run([bash, os.path.join(root, "scripts", "cluster_job.sh")], env={**env, **over},
+                              capture_output=True, text=True, timeout=120, check=False)
+    r = job()
+    assert r.returncode == 0, r.stdout + r.stderr
+    student = tmp_path / "out" / "student"
+    assert (student / "layer_000.pt").read_text() == "A" and not (student / "final_norm.pt").exists()
+    r = job(EXPORT_FROM=str(tmp_path / "empty"), KRATER_OUTPUT_DIR=str(tmp_path / "out2"))
+    assert r.returncode == 2 and "holds no layer_000.pt" in r.stdout + r.stderr
