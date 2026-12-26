@@ -97,7 +97,8 @@ In a Krater job (`KRATER_CHECKPOINT_DIR` is set) the launcher needs no other set
 - A job that Krater moves to another machine gets its pieces back, rebuilds the shard from them and continues where the last saved piece ends. Rows written after the last save are generated again.
 - When the run ends normally, the whole file goes to `KRATER_OUTPUT_DIR`, and Krater uploads it. Nothing has to be collected from the machines. That happens when the shard reaches its target, and also when `--max-hours` ends the run: Krater then counts the job as finished and does not resume it, so the partial shard is that job's result.
 - A new job for the same shard starts from zero, because each job has its own checkpoints. Keep only one job's output per shard: a timing run's shard repeats the first rows of the real one.
-- The model and the Hugging Face cache go in `KRATER_SHARED_DIR` when the machine keeps a shared folder for the project, so each machine downloads the model once. That needs about 35 GB of shared space. Without it, every job downloads the 30 GB model again and keeps it on its own disk, so ask for about 40 GB of disk per job.
+- When the job names the model in its Model field (`ggml-org/Muse-Glimmer-1.5-30B-GGUF:Muse-Glimmer-1.5-30B-Q8_0.gguf,mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`), Krater puts both files in `KRATER_MODEL_DIR`, and the launcher uses them there and downloads nothing.
+- Otherwise the model and the Hugging Face cache go in `KRATER_SHARED_DIR` when the machine keeps a shared folder for the project, so each machine downloads the model once. That needs about 35 GB of shared space. Without it, every job downloads the 30 GB model again and keeps it on its own disk, so ask for about 40 GB of disk per job.
 
 ## Downloading the model once
 

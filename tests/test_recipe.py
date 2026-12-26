@@ -112,3 +112,21 @@ def test_c_rejects_missing_b_and_foreign_cursor(tmp_path):
     assert pipeline.main(args) == 0
     with pytest.raises(SystemExit, match="checkpoint input settings"):
         pipeline.main(args + ["--set", "seed=99"])
+
+
+def test_the_audit_counts_answers_cut_at_their_cap_and_loops(tmp_path):
+    import random
+
+    from scripts import audit_cluster_rows as audit_rows
+    rng = random.Random(0)
+    prose = [rng.randrange(1000, 90000) for _ in range(900)]
+    loop = [7, 8, 9, 10, 11] * 200
+    assert not audit_rows.looping(prose) and audit_rows.looping(prose[:300] + loop)
+    assert not audit_rows.looping(loop[:200])  # too short to say
+    rows = [{"input_ids": [1, 2, 3] + prose, "new_tokens": 900, "effort": "low", "finish": "stop"},
+            {"input_ids": [1, 2, 4] + prose[:100] + loop, "new_tokens": 1100, "effort": "low", "finish": "length"}]
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    got = audit_rows.audit(str(path), every=10 ** 9)
+    low = got["training_groups"]["effort"]["low"]
+    assert (low["cut_at_cap"], low["looping"], got["totals"]["looping"]) == (1, 1, 1)

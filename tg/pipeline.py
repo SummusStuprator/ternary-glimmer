@@ -47,6 +47,7 @@ import math
 import os
 import queue
 import random
+import shutil
 import signal
 import socket
 import threading
@@ -1605,6 +1606,22 @@ def write_status(folder: str, meta: dict, *, writing: bool, gathered: bool) -> N
     os.replace(tmp, path)
 
 
+def step_dir(root: str, step: int) -> str:
+    """A Krater cluster's checkpoint folder for one step: step-<number>, without leading zeros."""
+    return os.path.join(root, f"step-{int(step)}")
+
+
+def step_folders(root: str) -> dict[int, str]:
+    out = {}
+    if os.path.isdir(root):
+        for name in os.listdir(root):
+            num = name[5:] if name.startswith("step-") else ""
+            path = os.path.join(root, name)
+            if num.isdigit() and num == str(int(num)) and os.path.isdir(path):
+                out[int(num)] = path
+    return out
+
+
 # ------------------------------------------------------------------ the run
 
 class Run:
@@ -1648,8 +1665,18 @@ class Run:
         state = get(cfg, "paths.state")
         self.out_dir = get(cfg, "paths.pipeline") or os.path.join(state, "pipeline")
         self.ckpt_dir = pget(cfg, "ckpt_dir") or os.path.join(state, "pipeline-ckpt")
+        # On a Krater cluster (pipeline.step_root: KRATER_CHECKPOINT_DIR) each machine writes its compact
+        # layers to step_root/step-<step>/ with DONE last, and resumes from pipeline.resume_step
+        # (KRATER_RESUME_STEP), the newest step that every machine has or can get.
+        self.step_root = pget(cfg, "step_root") or None
+        resume = pget(cfg, "resume_step")
+        self.resume_step = int(resume) if resume not in (None, "") else None
+        if self.step_root:
+            self.out_dir = None  # the step's folder, once there is one
+            os.makedirs(self.step_root, exist_ok=True)
         os.makedirs(self.ckpt_dir, exist_ok=True)
-        os.makedirs(self.out_dir, exist_ok=True)
+        if self.out_dir:
+            os.makedirs(self.out_dir, exist_ok=True)
         lo, hi = self.parts[self.stage]
         self.held = None  # codes held by pipeline.hysteresis or predicted, from an exact checkpoint
         self.held_scales = self.ahead_small = None  # pipeline.predict: the step's scales, other parameters
@@ -1818,6 +1845,8 @@ class Run:
         mine = ckpt_steps(self.ckpt_dir, self.stage, self.stages, self.rep)
         steps = self.gather(sorted(mine))
         common = set(steps[0]).intersection(*map(set, steps[1:]))
+        if self.step_root and self.resume_step is not None:
+            common = {s for s in common if s >= self.resume_step}  # older than the step Krater kept
         while common:
             step = max(common)
             ck = torch.load(mine[step], map_location="cpu", weights_only=True)
@@ -1825,6 +1854,7 @@ class Run:
             if self.dist.min_int(1 if same else 0):
                 self.check_progress(ck["meta"])
                 self.meta.update(ck["meta"])
+                self.drop_full_after(mine, step)
                 log(f"resuming at step {step} from the full checkpoints", self.dist.rank)
                 self.held = ck.get("held")
                 self.held_scales, self.ahead_small = ck.get("held_scales"), ck.get("ahead_small")
@@ -1838,6 +1868,8 @@ class Run:
             del ck
         layers = [f"layer_{i:03d}.pt" for i in range(lo, hi)] + (["final_norm.pt"] if self.stage == self.stages - 1
                                                                  else [])
+        if self.step_root:
+            return self.choose_step(lo, hi, mine, layers)
         meta_path = os.path.join(self.out_dir, "pipeline_meta.json")
         here = os.path.isfile(meta_path) and all(os.path.isfile(os.path.join(self.out_dir, f)) for f in layers)
         if self.dist.min_int(1 if here else 0):
@@ -1855,6 +1887,41 @@ class Run:
         if any(steps) or self.dist.min_int(int(not os.path.isfile(meta_path))) == 0:
             raise SystemExit("incomplete or incompatible stage C state; restore a common checkpoint or use fresh directories")
         return self.start_dirs(lo, hi)[:2] + (None, None)
+
+    def choose_step(self, lo: int, hi: int, mine: dict[int, str], layers: list[str]):
+        """On a Krater cluster without a usable full checkpoint: the compact layers of the step Krater
+        resumes from, or stage B's output when there is none. A machine that replaced a lost one has
+        no full checkpoints, so the others' are dropped instead of refused."""
+        cfg = self.cfg
+        latent = pget(cfg, "latent") or get(cfg, "paths.state")
+        if self.resume_step is None:
+            self.drop_full_after(mine, -1)
+            return self.start_dirs(lo, hi)[:2] + (None, None)
+        folder = step_dir(self.step_root, self.resume_step)
+        meta_path = os.path.join(folder, "pipeline_meta.json")
+        here = (os.path.isfile(os.path.join(folder, "DONE")) and os.path.isfile(meta_path)
+                and all(os.path.isfile(os.path.join(folder, f)) for f in layers))
+        if not self.dist.min_int(1 if here else 0):
+            raise SystemExit(f"step-{self.resume_step} (KRATER_RESUME_STEP) lacks DONE or this rank's layers on a machine")
+        with open(meta_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved.get("writing") or int(saved["step"]) != self.resume_step:
+            raise SystemExit(f"step-{self.resume_step} holds an unfinished or different step")
+        self.check_progress(saved)
+        self.meta.update(saved)
+        self.meta["rewarm_from"] = self.meta["tokens"]
+        self.drop_full_after(mine, self.resume_step)
+        self.out_dir = folder
+        log(f"resuming at step {self.resume_step} from step-{self.resume_step}; the optimizer starts afresh",
+            self.dist.rank)
+        return folder, latent, None, None
+
+    def drop_full_after(self, mine: dict[int, str], step: int) -> None:
+        """Full checkpoints newer than the start belong to a run that was given up (Krater cluster)."""
+        if self.step_root:
+            for s, path in mine.items():
+                if s > step and os.path.isfile(path):
+                    os.remove(path)
 
     def start_dirs(self, lo: int, hi: int) -> tuple[str | None, str | None]:
         cfg = self.cfg
@@ -1915,6 +1982,14 @@ class Run:
         publication = self.dist.broadcast_obj(self.meta if self.dist.rank == 0 else None)
         # one writer per machine: two ranks replacing one file at once fail on Windows
         first_here = self.hosts.index(self.hosts[self.dist.rank]) == self.dist.rank
+        if self.step_root:
+            # each step in its own folder; DONE goes first and comes back last, so Krater never takes
+            # a half-written step (a resumed run may write the step it started from once more)
+            self.out_dir = step_dir(self.step_root, publication["step"])
+            if first_here:
+                os.makedirs(self.out_dir, exist_ok=True)
+                if os.path.exists(os.path.join(self.out_dir, "DONE")):
+                    os.remove(os.path.join(self.out_dir, "DONE"))
         if first_here:
             write_status(self.out_dir, publication, writing=True, gathered=False)
         self.dist.barrier()
@@ -1954,6 +2029,28 @@ class Run:
             if self.dist.rank == 0:
                 write_status(self.out_dir, publication, writing=False, gathered=True)
             self.dist.barrier()
+        if self.step_root:
+            if first_here:
+                self.mark_done()
+                keep = max(2, int(pget(self.cfg, "keep_steps", 3)))
+                older = sorted(s for s in step_folders(self.step_root) if s < publication["step"])
+                for s in older[:max(0, len(older) - (keep - 1))]:
+                    shutil.rmtree(step_dir(self.step_root, s), ignore_errors=True)
+            self.dist.barrier()
+
+    def mark_done(self) -> None:
+        with open(os.path.join(self.out_dir, "DONE"), "w", encoding="utf-8"):
+            pass
+
+    def write_eval(self, result: dict) -> None:
+        """Rank 0: the final evaluation beside the gathered layers (a step folder loses DONE meanwhile)."""
+        done = os.path.join(self.out_dir, "DONE")
+        if self.step_root and os.path.exists(done):
+            os.remove(done)
+        with open(os.path.join(self.out_dir, "eval.json"), "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=1)
+        if self.step_root:
+            self.mark_done()
 
     # ---------------------------------------------------------- the loop
 
@@ -2034,7 +2131,9 @@ class Run:
                 pack["save"] = now - last_save > save_every
                 pack["export"] = now - last_export > export_every
             pack = self.dist.broadcast_obj(pack)
-            if pack["save"]:
+            # on a Krater cluster every compact step also has its exact checkpoint, so a restart of the
+            # same machines loses nothing
+            if pack["save"] or (pack["export"] and self.step_root):
                 self.save_full()
                 last_save = time.monotonic()
             if pack["export"]:
@@ -2411,7 +2510,7 @@ class Run:
                     self.last_eval = meta["tokens"]
                 if "done" in wants:
                     return True  # main saves and exports
-                if "save" in wants:
+                if "save" in wants or ("export" in wants and self.step_root):
                     self.save_full()
                     self.last_save, self.served["save"] = time.monotonic(), meta["step"]
                 if "export" in wants:
@@ -2700,8 +2799,7 @@ def main(argv=None) -> int:
         res = run.evaluate()
         log(f"finished at step {run.meta['step']}: {json.dumps(res)}", dist.rank)
         if dist.rank == 0:
-            with open(os.path.join(run.out_dir, "eval.json"), "w", encoding="utf-8") as f:
-                json.dump({**res, "pipeline_step": run.meta["step"]}, f, indent=1)
+            run.write_eval({**res, "pipeline_step": run.meta["step"]})
     dist.barrier()
     return 0
 

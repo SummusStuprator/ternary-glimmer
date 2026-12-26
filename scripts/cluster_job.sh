@@ -5,7 +5,9 @@
 #   STAGE=e2eqp | STAGE=eval | STAGE=pipeline | STAGE=pipeline-eval | STAGE=polish | STAGE=export
 #
 # The teacher is downloaded into MODEL_DIR (safetensors, config and tokenizer only, resumable; in
-# KRATER_SHARED_DIR/teacher when the machine has a shared project folder, else /tmp/teacher).
+# KRATER_SHARED_DIR/teacher when the machine's shared project folder holds at least 65 GB
+# (KRATER_SHARED_GB), else /tmp/teacher). A Krater job that names the teacher in its Model field
+# (unsloth/Muse-Glimmer-1.5-30B) gets it in KRATER_MODEL_DIR, maybe read-only, and nothing is downloaded.
 # State lives in KRATER_CHECKPOINT_DIR/state (uploaded by Krater while the job runs, so a moved job
 # resumes); STAGE=export copies the compact student (packed codes, scales, norms) and its evaluation to
 # KRATER_OUTPUT_DIR/student. scripts/cluster_export.py turns that into a Hugging Face checkpoint on a
@@ -33,12 +35,21 @@
 # machine (NNODES machines, ranks in machine order, as torchrun numbers them). It starts from stage B's
 # output, or stage A's, in each machine's STATE_DIR; only rank 0's machine reads rows. Each rank keeps
 # its exact checkpoint (fp32 weights and AdamW moments, about 5.5 GB per layer, far more than the
-# project's checkpoint store holds) in PIPE_CKPT_DIR: inside a Krater job KRATER_SHARED_DIR/pipeline-ckpt,
-# which survives between jobs on the same machine, else /tmp/pipeline-ckpt; outside one
+# project's checkpoint store holds) in PIPE_CKPT_DIR: inside a Krater job /tmp/pipeline-ckpt, on the
+# job's own disk (set Disk on the job form to hold two of them for the machine's layers); outside one
 # STATE_DIR/pipeline-ckpt. The compact result (about 0.6 GB per layer with its int8 latents) goes to
 # STATE_DIR/pipeline, from which a moved job continues with a fresh optimizer if its exact checkpoints
 # are gone. At the end rank 0's machine also gathers every layer's codes and scales (about 0.12 GB per
-# layer); after a stop, STAGE=pipeline-gather does that from the newest checkpoints. STAGE=netprobe
+# layer); after a stop, STAGE=pipeline-gather does that from the newest checkpoints.
+#
+# On a Krater cluster (KRATER_NODE_COUNT set) NNODES and NODE_RANK come from KRATER_NODE_COUNT and
+# KRATER_NODE_RANK. Stage C's compact result is written on every machine as
+# KRATER_CHECKPOINT_DIR/step-<step>/ with an empty DONE last (the newest three are kept), and a restarted
+# cluster resumes from step-$KRATER_RESUME_STEP, or exactly from /tmp/pipeline-ckpt when every machine
+# still has it. Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
+# form under Inputs from this project as job:<id>/checkpoints/ (or set STAGE_A_DIR and STAGE_B_DIR).
+# STAGE=polish and STAGE=export find stage C's gathered result the same way, from machine 1's
+# job:<id>/checkpoints/ (or PIPELINE_DIR). STAGE=netprobe
 # (same NNODES settings, a minute, no downloads) measures every hop's bandwidth the way stage C uses it
 # and prices each wire setting on the slowest machine's link; run it before choosing pipeline.wire.
 # STAGE=polish (stage D, on the machine that gathered stage C's result, or on several that each hold a copy
@@ -52,8 +63,20 @@ TG_DIR="${TG_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 if [ -z "${PYTHON:-}" ] && [ -x /opt/venv/bin/python ]; then PYTHON=/opt/venv/bin/python; fi
 PYTHON="${PYTHON:-python3}"
 CONFIG="${CONFIG:-$TG_DIR/configs/cluster.yaml}"
-# a project folder kept between jobs saves downloading the 60 GB teacher for every stage
-MODEL_DIR="${MODEL_DIR:-${KRATER_SHARED_DIR:+$KRATER_SHARED_DIR/teacher}}"
+# the job's Model field: Krater has fetched the teacher already, maybe into a read-only folder
+teacher_given=0
+if [ -z "${MODEL_DIR:-}" ] && [ -n "${KRATER_MODEL_DIR:-}" ]; then
+    MODEL_DIR="$KRATER_MODEL_DIR"
+    teacher_given=1
+fi
+# a project folder kept between jobs saves downloading the 60 GB teacher for every stage, where it fits:
+# Krater stops a job that fills it
+shared_gb="${KRATER_SHARED_GB:-0}"
+shared_gb="${shared_gb%%.*}"
+if [ -z "${MODEL_DIR:-}" ] && [ -n "${KRATER_SHARED_DIR:-}" ] && [[ "$shared_gb" =~ ^[0-9]+$ ]] \
+        && [ "$shared_gb" -ge 65 ]; then
+    MODEL_DIR="$KRATER_SHARED_DIR/teacher"
+fi
 MODEL_DIR="${MODEL_DIR:-/tmp/teacher}"
 TEACHER_REPO="${TEACHER_REPO:-unsloth/Muse-Glimmer-1.5-30B}"
 NGPU="${NGPU:-$( (nvidia-smi -L 2>/dev/null || true) | wc -l)}"
@@ -68,9 +91,22 @@ ROWS_DIR="${ROWS_DIR:-/tmp/rows}"
 LONG_DIR="${LONG_DIR:-$(dirname "$STATE_DIR")/long}"
 LONG_TEXT="${LONG_TEXT:-1}"
 if [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
-    PIPE_CKPT_DIR="${PIPE_CKPT_DIR:-${KRATER_SHARED_DIR:-/tmp}/pipeline-ckpt}"
+    PIPE_CKPT_DIR="${PIPE_CKPT_DIR:-/tmp/pipeline-ckpt}"
 fi
 PIPE_CKPT_DIR="${PIPE_CKPT_DIR:-$STATE_DIR/pipeline-ckpt}"
+# a Krater cluster: this machine's number and the machine count (MASTER_ADDR and MASTER_PORT are set)
+if [ -n "${KRATER_NODE_COUNT:-}" ]; then
+    NNODES="${NNODES:-$KRATER_NODE_COUNT}"
+    NODE_RANK="${NODE_RANK:-${KRATER_NODE_RANK:?KRATER_NODE_COUNT is set but KRATER_NODE_RANK is not}}"
+fi
+# there stage C writes step folders that Krater copies between machines and resumes from
+step_root=""
+case "$STAGE" in
+    pipeline|pipeline-eval|pipeline-gather)
+        if [ -n "${KRATER_NODE_COUNT:-}" ] && [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
+            step_root="$KRATER_CHECKPOINT_DIR"
+        fi ;;
+esac
 log() { echo "[cluster_job $STAGE] $*"; }
 mkdir -p "$STATE_DIR" "$OUTPUT_DIR" "$ROWS_DIR"
 export PYTHONPATH="$TG_DIR${PYTHONPATH:+:$PYTHONPATH}"
@@ -85,13 +121,18 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 if [ "$STAGE" != export ] && [ "$STAGE" != netprobe ]; then
-    log "teacher $TEACHER_REPO -> $MODEL_DIR"
-    "$PYTHON" - "$TEACHER_REPO" "$MODEL_DIR" <<'PY'
+    if [ "$teacher_given" = 1 ]; then
+        log "teacher from the job's model in $MODEL_DIR"
+        [ -f "$MODEL_DIR/config.json" ] || { log "$MODEL_DIR holds no config.json: name the teacher in Model"; exit 2; }
+    else
+        log "teacher $TEACHER_REPO -> $MODEL_DIR"
+        "$PYTHON" - "$TEACHER_REPO" "$MODEL_DIR" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download(sys.argv[1], local_dir=sys.argv[2],
                   allow_patterns=["*.safetensors", "*.json", "*.jinja", "tokenizer*", "*.model", "*.txt"])
 PY
+    fi
     # the pipeline's rank 0 reads every row and sends each step's to the others: other machines skip them
     rows_here=1
     case "$STAGE" in
@@ -116,11 +157,12 @@ fi
 run_cfg="$STATE_DIR/cluster-run.yaml"  # per state folder, so trials side by side never share one
 long_rows=""
 [ "$LONG_TEXT" != 0 ] && [ -s "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
-"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" "$PIPE_CKPT_DIR" <<'PY'
+"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" "$PIPE_CKPT_DIR" \
+        "$STAGE" "$step_root" <<'PY'
 import os
 import sys
 import yaml
-src, dst, teacher, state, rows, long_rows, ckpt = sys.argv[1:]
+src, dst, teacher, state, rows, long_rows, ckpt, job_stage, step_root = sys.argv[1:]
 with open(src, encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 cfg.setdefault("paths", {}).update(teacher=teacher, state=state)
@@ -132,6 +174,25 @@ cfg.setdefault("pipeline", {})["data"] = f"{rows}/**/*.jsonl"
 if long_rows:
     cfg["pipeline"]["long_data"] = long_rows
 cfg["pipeline"]["ckpt_dir"] = ckpt
+if step_root:
+    resume = os.environ.get("KRATER_RESUME_STEP", "")
+    cfg["pipeline"].update(step_root=step_root, resume_step=int(resume) if resume else None)
+# earlier stages' results: named in the job's settings, else found among the job's inputs
+given = {kind: os.environ[var] for kind, var in (("latent", "STAGE_A_DIR"), ("e2e", "STAGE_B_DIR"),
+                                                 ("pipeline", "PIPELINE_DIR")) if os.environ.get(var)}
+inputs = os.environ.get("KRATER_INPUT_DIR", "")
+if inputs and os.path.isdir(os.path.join(inputs, "jobs")):
+    from tg.krater import find_inputs
+    given.update(find_inputs(inputs, skip=set(given)))
+if job_stage in ("pipeline", "pipeline-eval", "pipeline-gather"):
+    if "latent" in given:
+        cfg["pipeline"]["latent"] = given["latent"]
+    if "e2e" in given:
+        cfg["paths"]["e2e"] = given["e2e"]
+if job_stage in ("polish", "export") and "pipeline" in given:
+    cfg["paths"]["pipeline"] = given["pipeline"]
+for kind in sorted(given):
+    print(f"[cluster_job {job_stage}] {kind} from {given[kind]}", file=sys.stderr)
 tmp = f"{dst}.{os.getpid()}.tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     yaml.safe_dump(cfg, f)
@@ -188,8 +249,16 @@ case "$STAGE" in
             src="$EXPORT_FROM"
             [ -f "$src/layer_000.pt" ] || { log "EXPORT_FROM=$src holds no layer_000.pt"; exit 2; }
         else
+            pipe_src=$("$PYTHON" - "$run_cfg" <<'PY'
+import sys
+import yaml
+with open(sys.argv[1], encoding="utf-8") as f:
+    print((yaml.safe_load(f).get("paths") or {}).get("pipeline") or "")
+PY
+            )
+            pipe_src="${pipe_src:-$STATE_DIR/pipeline}"
             src="$STATE_DIR/polish"
-            [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/pipeline"
+            [ -f "$src/final_norm.pt" ] || src="$pipe_src"
             [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/e2e"
             [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"
         fi
@@ -209,7 +278,7 @@ case "$STAGE" in
         fi
         # A previous gather may still supply a norm and remote layers after a local save.
         score="$src/eval.json"
-        if [ -e "$src/pipeline_meta.json" ] || [ "$src" -ef "$STATE_DIR/pipeline" ]; then
+        if [ -e "$src/pipeline_meta.json" ] || [ "$src" -ef "$STATE_DIR/pipeline" ] || [ "$src" -ef "${pipe_src:-/nonexistent}" ]; then
             current=$("$PYTHON" - "$src" <<'PY'
 import json
 import os

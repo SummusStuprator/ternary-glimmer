@@ -1,4 +1,5 @@
-"""Read completed generation shards with the cluster loader and report coverage without printing prompts.
+"""Read completed generation shards with the cluster loader and report coverage without printing prompts:
+per kind, source, language, effort and finish, how many answers hit their cap and how many end in a loop.
 
 From the repo root, run python -m scripts.audit_cluster_rows --rows '/data/rows/**/*.jsonl'
 Use the training environment. Shell quotes keep the glob intact. No model or GPU is needed.
@@ -12,6 +13,16 @@ from array import array
 from collections import Counter, defaultdict
 
 from tg.blockap import fit_window, is_holdout, row_files
+
+
+def looping(answer, tail=1024, n=8, floor=0.3):
+    """An answer that ends going round in circles: few distinct n-grams among its last tokens
+    (prose and code keep nearly all of them distinct; a loop of period p keeps about p)."""
+    tail_ids = answer[-tail:]
+    if len(tail_ids) < 256:
+        return False
+    grams = {tuple(tail_ids[i:i + n]) for i in range(len(tail_ids) - n + 1)}
+    return len(grams) < floor * (len(tail_ids) - n + 1)
 
 
 def audit(pattern, *, micro=4096, every=200, target=3_000_000_000, share=0.20, vocab=202048):
@@ -67,7 +78,9 @@ def audit(pattern, *, micro=4096, every=200, target=3_000_000_000, share=0.20, v
                     counts["distinct_train_window_tokens"] += n
                 stats = {"train_rows": 1, "raw_tokens": len(ids), "kept_tokens": n, "answer_tokens": answer,
                          "kept_answer_tokens": min(n - 1, answer), "cropped": int(n < len(ids)),
-                         "cropped_to_bos_and_answer": int(n < len(ids) and answer >= n - 1)}
+                         "cropped_to_bos_and_answer": int(n < len(ids) and answer >= n - 1),
+                         "cut_at_cap": int(row.get("finish") == "length"),
+                         "looping": int(bool(answer) and looping(ids[-answer:]))}
                 counts.update(stats)
                 for k, table in groups.items():
                     table[str(row.get(k) or "unknown")].update(stats)

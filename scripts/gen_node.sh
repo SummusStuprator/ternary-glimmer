@@ -26,7 +26,10 @@
 # SYNC_MINUTES (default 5) and when the job is stopped, as pieces that never change again
 # (scripts/krater_sync.py). A moved job rebuilds the shard from them. When the run ends normally
 # (the target is reached, or --max-hours ends it), the whole file is copied to KRATER_OUTPUT_DIR.
-# The model is kept in KRATER_SHARED_DIR when the machine has one, so it is downloaded once per
+# A job that names the model in its Model field
+# (ggml-org/Muse-Glimmer-1.5-30B-GGUF:Muse-Glimmer-1.5-30B-Q8_0.gguf,mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf)
+# finds both files in KRATER_MODEL_DIR, which may be read-only; nothing is downloaded then. Otherwise
+# the model is kept in KRATER_SHARED_DIR when the machine has one, so it is downloaded once per
 # machine; without it, every job downloads the model again.
 set -euo pipefail
 
@@ -126,6 +129,18 @@ hf_hub_download(sys.argv[1], sys.argv[2], local_dir=sys.argv[3])
 PY
 }
 
+# the job's Model field: the GGUF (and the projector, below) are already on the machine
+if [ -z "${GGUF_PATH:-}" ] && [ -n "${KRATER_MODEL_DIR:-}" ]; then
+    GGUF_PATH="$KRATER_MODEL_DIR/$GGUF_FILE"
+    if [ ! -f "$GGUF_PATH" ]; then  # another file of the model: the only GGUF there that is not a projector
+        found=()
+        for f in "$KRATER_MODEL_DIR"/*.gguf; do
+            case "$(basename "$f")" in mmproj*) ;; *) [ -f "$f" ] && found+=("$f") ;; esac
+        done
+        [ "${#found[@]}" -eq 1 ] || { log "KRATER_MODEL_DIR=$KRATER_MODEL_DIR holds no single model GGUF (set GGUF_FILE)"; exit 2; }
+        GGUF_PATH="${found[0]}"
+    fi
+fi
 gguf="${GGUF_PATH:-$CACHE_DIR/models/$GGUF_FILE}"
 if [ -f "$gguf" ]; then
     log "using the model at $gguf"
@@ -151,6 +166,13 @@ if [ -z "$MMPROJ_PATH" ] && [ -z "$MMPROJ_FILE" ] && [ -n "$PACKS_DIR" ] && [ "$
     MMPROJ_FILE="mmproj-${GGUF_FILE%-*.gguf}-Q8_0.gguf"  # Muse-...-30B-Q8_0.gguf -> mmproj-Muse-...-30B-Q8_0.gguf
 fi
 if [ "$MMPROJ_FILE" = none ]; then MMPROJ_FILE=""; fi
+if [ -z "$MMPROJ_PATH" ] && [ -n "$MMPROJ_FILE" ] && [ -n "${KRATER_MODEL_DIR:-}" ]; then
+    if [ -f "$KRATER_MODEL_DIR/$MMPROJ_FILE" ]; then
+        MMPROJ_PATH="$KRATER_MODEL_DIR/$MMPROJ_FILE"
+    else
+        log "the job's model has no $MMPROJ_FILE (add it to Model); fetching it"
+    fi
+fi
 if [ -z "$MMPROJ_PATH" ] && [ -n "$MMPROJ_FILE" ]; then
     MMPROJ_PATH="$CACHE_DIR/models/$MMPROJ_FILE"
     if [ ! -f "$MMPROJ_PATH" ]; then

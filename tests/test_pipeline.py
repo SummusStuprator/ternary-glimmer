@@ -607,15 +607,15 @@ def test_cluster_job_launches_the_pipeline_on_every_machine(tmp_path):
                                         "--master_port=29500 --nproc_per_node=2 -m tg.pipeline --config")
         assert calls_now[-1].endswith("cluster-run.yaml" + extra)
         assert calls.read_text().splitlines()[-1] == "grace 200"  # torchrun lets the ranks save on SIGTERM
-        # the run config gets the ckpt folder: the config writer's arguments end with it
-        assert any(c.endswith("state/pipeline-ckpt") for c in calls_now)
-    # inside a Krater job the exact checkpoints stay off the checkpoint store
+        # the run config gets the ckpt folder: the config writer's arguments name it before the stage
+        assert any(f"state/pipeline-ckpt {stage} " in f"{c} " for c in calls_now)
+    # inside a Krater job the exact checkpoints stay off the checkpoint store, on the job's own disk
     env = {**env, "STATE_DIR": "", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ck"),
            "KRATER_OUTPUT_DIR": str(tmp_path / "o"), "KRATER_SHARED_DIR": str(tmp_path / "shared")}
     r = subprocess.run([bash, os.path.join(root, "scripts", "cluster_job.sh")], env=env, capture_output=True,
                        text=True, timeout=120, check=False)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert any(c.endswith("shared/pipeline-ckpt") for c in calls.read_text().splitlines())
+    assert any(" /tmp/pipeline-ckpt pipeline-gather " in f" {c} " for c in calls.read_text().splitlines())
 
 
 def test_the_network_probe_finds_the_hops_between_machines():

@@ -1,0 +1,258 @@
+"""Krater jobs: earlier stages' results among a job's inputs, the launcher's settings, and stage C's
+step folders on a cluster (written with DONE last, kept three deep, resumed from KRATER_RESUME_STEP)."""
+
+import copy
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from tests.test_cluster import run_ranks
+from tests.test_pipeline import pipe_cfg, tiny  # noqa: F401 (fixture)
+from tg import krater, pipeline
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def touch(path, text=""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def gathered(folder, step, *, done=True, writing=False, gathered=True):
+    touch(os.path.join(folder, "final_norm.pt"), "x")
+    touch(os.path.join(folder, "pipeline_meta.json"), json.dumps({"step": step, "writing": writing,
+                                                                  "gathered": gathered}))
+    if done:
+        touch(os.path.join(folder, "DONE"))
+
+
+def test_inputs_of_earlier_jobs_are_found(tmp_path):
+    jobs = tmp_path / "jobs"
+    touch(str(jobs / "a" / "checkpoints" / "state" / "layer_000.pt"))
+    touch(str(jobs / "a" / "checkpoints" / "state" / "cluster-run.yaml"))
+    touch(str(jobs / "b" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
+    touch(str(jobs / "b" / "checkpoints" / "state" / "cluster-run.yaml"))
+    c = jobs / "c" / "checkpoints"
+    gathered(str(c / "step-3"), 3)
+    gathered(str(c / "step-5"), 5, done=False)  # not finished
+    gathered(str(c / "step-6"), 6, writing=True)
+    gathered(str(c / "step-7"), 7, gathered=False)  # a local snapshot, not the whole model
+    found = krater.find_inputs(str(tmp_path))
+    assert found == {"latent": str(jobs / "a" / "checkpoints" / "state"),
+                     "e2e": str(jobs / "b" / "checkpoints" / "state" / "e2e"), "pipeline": str(c / "step-3")}
+    touch(str(jobs / "d" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
+    with pytest.raises(SystemExit, match="several inputs hold e2e"):
+        krater.find_inputs(str(tmp_path))
+    assert "e2e" not in krater.find_inputs(str(tmp_path), skip={"e2e"})
+    assert krater.find_inputs(str(tmp_path / "nothing")) == {}
+
+
+def _bash():
+    from tests.test_krater_sync import _bash as find
+    bash = find()
+    if bash is None:
+        pytest.skip("no bash")
+    return bash
+
+
+def _launcher(tmp_path, env, *, real_python):
+    """scripts/cluster_job.sh with a python that records its arguments; with real_python, the script's
+    own inline programs (python -) run for real, so the run config is written."""
+    calls = tmp_path / "calls.txt"
+    fake = tmp_path / "python"
+    real = sys.executable.replace("\\", "/")
+    run = f'if [ "$1" = - ]; then exec "{real}" "$@"; fi\n' if real_python else ""
+    fake.write_text(f'#!/usr/bin/env bash\n{run}echo "$*" >> "{calls.as_posix()}"\n', newline="\n")
+    fake.chmod(0o755)
+    base = {k: v for k, v in os.environ.items()
+            if not k.startswith("KRATER_") and k not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NNODES", "NODE_RANK",
+                                                          "MASTER_ADDR", "MASTER_PORT", "MODEL_DIR", "PIPE_CKPT_DIR")}
+    full = {**base, "PYTHON": fake.as_posix(), "NGPU": "2", "LONG_TEXT": "0", "ROWS_DIR": str(tmp_path / "rows"),
+            "KRATER_CHECKPOINT_DIR": str(tmp_path / "ck"), "KRATER_OUTPUT_DIR": str(tmp_path / "o"), **env}
+    r = subprocess.run([_bash(), os.path.join(ROOT, "scripts", "cluster_job.sh")], env=full, capture_output=True,
+                       text=True, timeout=180, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return (calls.read_text().splitlines() if calls.exists() else []), r.stderr
+
+
+def test_the_teacher_goes_to_shared_storage_only_where_it_fits(tmp_path):
+    shared = str(tmp_path / "shared")
+    for gb, where in (("50", "/tmp/teacher"), ("80", f"{shared}/teacher"), ("", "/tmp/teacher")):
+        calls, _ = _launcher(tmp_path, {"STAGE": "pipeline", "KRATER_SHARED_DIR": shared, "KRATER_SHARED_GB": gb},
+                             real_python=False)
+        download = [c for c in calls if c.startswith("- unsloth/Muse-Glimmer-1.5-30B ")][-1]
+        assert download.split()[2] == where
+        assert any(" /tmp/pipeline-ckpt " in f" {c} " for c in calls)  # exact checkpoints on the job's disk
+
+
+def test_a_krater_cluster_job_gets_its_machine_number_step_folders_and_inputs(tmp_path):
+    model = tmp_path / "model"
+    touch(str(model / "config.json"), "{}")
+    jobs = tmp_path / "in" / "jobs"
+    touch(str(jobs / "a1" / "checkpoints" / "state" / "layer_000.pt"))
+    touch(str(jobs / "b2" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
+    env = {"STAGE": "pipeline", "KRATER_NODE_COUNT": "13", "KRATER_NODE_RANK": "4", "MASTER_ADDR": "10.0.0.5",
+           "MASTER_PORT": "29411", "KRATER_RESUME_STEP": "7", "KRATER_MODEL_DIR": str(model),
+           "KRATER_INPUT_DIR": str(tmp_path / "in"), "KRATER_SHARED_DIR": str(tmp_path / "shared"),
+           "KRATER_SHARED_GB": "500"}
+    calls, err = _launcher(tmp_path, env, real_python=True)
+    assert not [c for c in calls if "snapshot_download" in c or "Muse-Glimmer" in c]  # nothing downloaded
+    assert calls[-1].startswith("-m torch.distributed.run --nnodes=13 --node_rank=4 --master_addr=10.0.0.5 "
+                                "--master_port=29411 --nproc_per_node=2 -m tg.pipeline --config")
+    with open(tmp_path / "ck" / "state" / "cluster-run.yaml", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    same = os.path.samefile
+    assert same(cfg["paths"]["teacher"], model)
+    assert same(cfg["pipeline"]["step_root"], tmp_path / "ck") and cfg["pipeline"]["resume_step"] == 7
+    assert cfg["pipeline"]["ckpt_dir"].replace("\\", "/").endswith("pipeline-ckpt")
+    assert "shared" not in cfg["pipeline"]["ckpt_dir"]
+    assert same(cfg["pipeline"]["latent"], jobs / "a1" / "checkpoints" / "state")
+    assert same(cfg["paths"]["e2e"], jobs / "b2" / "checkpoints" / "state" / "e2e")
+    assert "e2e from" in err
+    # a cluster that has never finished a step starts from stage B
+    env.pop("KRATER_RESUME_STEP")
+    _launcher(tmp_path, env, real_python=True)
+    with open(tmp_path / "ck" / "state" / "cluster-run.yaml", encoding="utf-8") as f:
+        assert yaml.safe_load(f)["pipeline"]["resume_step"] is None
+
+
+def _machines(tmp_path, cfg_path, **over):
+    """One config per rank, each rank a machine of its own: own step folders, own exact checkpoints."""
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    paths = []
+    for r in range(2):
+        c = copy.deepcopy(cfg)
+        c["pipeline"].update(host=f"machine{r}", step_root=str(tmp_path / f"ck{r}"),
+                             ckpt_dir=str(tmp_path / f"full{r}"), **over)
+        paths.append(str(tmp_path / f"rank{r}.yaml"))
+        with open(paths[-1], "w") as f:
+            f.write(yaml.safe_dump(c))
+    return paths
+
+
+def _run(paths, *extra):
+    codes, out = run_ranks("tg.pipeline", paths, *extra)
+    assert codes == [0, 0], "\n".join(o[-3000:] for o in out)
+    return out
+
+
+def _clear(folder):
+    for name in os.listdir(folder):
+        os.remove(os.path.join(folder, name))
+
+
+def test_stage_c_on_a_krater_cluster_writes_step_folders_and_resumes_from_them(tiny, tmp_path):  # noqa: F811
+    base = pipe_cfg(tmp_path, tiny, export_every_minutes=0, save_every_minutes=10 ** 6)
+    paths = _machines(tmp_path, base)
+    _run(paths, "--max-steps", "2")
+    for r in range(2):
+        steps = pipeline.step_folders(str(tmp_path / f"ck{r}"))
+        assert sorted(steps) == [1, 2]
+        for folder in steps.values():
+            assert os.path.isfile(os.path.join(folder, "DONE"))
+            with open(os.path.join(folder, "pipeline_meta.json")) as f:
+                assert not json.load(f)["writing"]
+        assert not os.path.exists(tmp_path / f"ck{r}" / "state")
+    last0, last1 = tmp_path / "ck0" / "step-2", tmp_path / "ck1" / "step-2"
+    assert {f"layer_{i:03d}.pt" for i in range(8)} | {"final_norm.pt", "eval.json"} <= set(os.listdir(last0))
+    assert "layer_000.pt" not in os.listdir(last1)  # the other machine keeps its own layers
+    with open(last0 / "pipeline_meta.json") as f:
+        assert json.load(f)["gathered"]
+    with open(last0 / "eval.json") as f:
+        assert json.load(f)["pipeline_step"] == 2
+    assert krater.gathered_step(str(last0)) == 2
+
+    # the same machines again: exact, from the full checkpoints
+    paths = _machines(tmp_path, base, resume_step=2)
+    out = _run(paths, "--eval-only")
+    assert "resuming at step 2 from the full checkpoints" in out[0], out[0][-2000:]
+
+    # machine 1 replaced: no full checkpoints there, so both go on from step-2's compact layers
+    _clear(tmp_path / "full1")
+    out = _run(paths, "--max-steps", "4")
+    assert "resuming at step 2 from step-2" in out[0], out[0][-2000:]
+    for r in range(2):
+        assert sorted(pipeline.step_folders(str(tmp_path / f"ck{r}"))) == [2, 3, 4]  # the newest three
+
+    # a round given up: Krater removed step-4 everywhere and goes on from step-3; the full checkpoint of
+    # step 4 left on machine 0 belongs to the abandoned run and goes too
+    for r in range(2):
+        pipeline.shutil.rmtree(tmp_path / f"ck{r}" / "step-4")
+    _clear(tmp_path / "full1")
+    assert 4 in pipeline.ckpt_steps(str(tmp_path / "full0"), 0, 2)
+    paths = _machines(tmp_path, base, resume_step=3)
+    out = _run(paths, "--eval-only")
+    assert "resuming at step 3 from step-3" in out[0], out[0][-2000:]
+    assert 4 not in pipeline.ckpt_steps(str(tmp_path / "full0"), 0, 2)
+
+    # a step folder without DONE is refused rather than half used
+    os.remove(tmp_path / "ck1" / "step-3" / "DONE")
+    codes, out = run_ranks("tg.pipeline", paths, "--eval-only")
+    assert codes != [0, 0] and "lacks DONE" in "".join(out)
+
+
+def test_step_folder_names_have_no_leading_zeros(tmp_path):
+    for name in ("step-7", "step-007", "step-x", "step-", "other"):
+        os.makedirs(tmp_path / name)
+    assert pipeline.step_folders(str(tmp_path)) == {7: str(tmp_path / "step-7")}
+    assert pipeline.step_dir("/c", 12) == os.path.join("/c", "step-12")
+
+
+def test_export_takes_stage_c_from_the_inputs(tmp_path):
+    step = tmp_path / "in" / "jobs" / "c9" / "checkpoints" / "step-3"
+    for name in ("layer_000.pt", "layer_001.pt", "final_norm.pt"):
+        touch(str(step / name), "x")
+    touch(str(step / "eval.json"), json.dumps({"pipeline_step": 3}))
+    gathered(str(step), 3)
+    _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_INPUT_DIR": str(tmp_path / "in")},
+              real_python=True)
+    student = tmp_path / "o" / "student"
+    assert {"layer_000.pt", "layer_001.pt", "final_norm.pt", "eval.json", "pipeline_meta.json"} <= set(
+        os.listdir(student))
+    assert "DONE" not in os.listdir(student)
+
+
+GEN_STUB = r'''
+import os, sys
+a = sys.argv[1:]
+out, shard = a[a.index("--out-dir") + 1], int(a[a.index("--shard") + 1])
+with open(os.path.join(out, "selfgen-%02d.jsonl" % shard), "ab") as f:
+    f.write(b'{"row":0}\n')
+'''
+
+
+def test_gen_node_uses_the_jobs_model_folder(tmp_path):
+    import shutil
+    fwd = lambda p: str(p).replace("\\", "/")
+    tg = tmp_path / "tg"
+    (tg / "scripts").mkdir(parents=True)
+    shutil.copy(os.path.join(ROOT, "scripts", "krater_sync.py"), tg / "scripts")
+    (tg / "scripts" / "generate_selfdata.py").write_text(GEN_STUB)
+    server = tmp_path / "llama-server"
+    server.write_text(f'#!/bin/sh\necho "$*" > "{fwd(tmp_path / "server.txt")}"\nexec sleep 30\n', newline="\n")
+    server.chmod(0o755)
+    model = tmp_path / "model"
+    touch(str(model / "Muse-Glimmer-1.5-30B-Q8_0.gguf"), "GGUF")
+    touch(str(model / "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"), "GGUF")
+    (tmp_path / "packs").mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KRATER_", "SHARD", "NUM_SHARDS", "GGUF"))}
+    env.update(KRATER_CHECKPOINT_DIR=fwd(tmp_path / "ck"), KRATER_OUTPUT_DIR=fwd(tmp_path / "o"),
+               KRATER_MODEL_DIR=fwd(model), OUT_DIR=fwd(tmp_path / "local"), CACHE_DIR=fwd(tmp_path / "cache"),
+               PACKS_DIR=fwd(tmp_path / "packs"), TG_DIR=fwd(tg), LLAMA_SERVER=fwd(server),
+               PYTHON=fwd(sys.executable), PATH=os.environ["PATH"], HF_HUB_OFFLINE="1")
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    r = subprocess.run([_bash(), fwd(os.path.join(ROOT, "scripts", "gen_node.sh")), "--shard", "0",
+                        "--num-shards", "13", "--config", "x.yaml"], env=env, capture_output=True, text=True,
+                       timeout=60, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = (tmp_path / "server.txt").read_text()
+    assert f"-m {fwd(model)}/Muse-Glimmer-1.5-30B-Q8_0.gguf " in args
+    assert f"--mmproj {fwd(model)}/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf " in args
+    assert "fetching" not in r.stdout + r.stderr
+    assert not (tmp_path / "cache" / "models" / "Muse-Glimmer-1.5-30B-Q8_0.gguf").exists()
