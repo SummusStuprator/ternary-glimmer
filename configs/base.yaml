@@ -55,10 +55,11 @@ generate_packs:            # --section generate_packs with PACKS_DIR set (apptai
 generate_agentic:          # --stage generate-agentic; phase 2 and 3 train on it
   source: agent
   prompts: >-
-    nebius/SWE-rebench-openhands-trajectories||train,NousResearch/hermes-function-calling-v1|func_calling|train
+    nebius/SWE-rebench-openhands-trajectories||train
   # SWE-rebench runs were written by an Apache-2.0 model. SWE-Gym, SWE-smith and
   # Nebius SWE-agent runs are left out: the models that wrote them attach
-  # conditions to training on their outputs.
+  # conditions to training on their outputs. Hermes function calling is left
+  # out too, since its card does not name the model that wrote it.
   name: agentic
   out_dir: /runs/data/agentic
   tokens: 2.0e7            # generated tokens; each document also holds the run so far
@@ -71,7 +72,7 @@ generate_agentic:          # --stage generate-agentic; phase 2 and 3 train on it
   # random turn (median 30K tokens for SWE-rebench): up to 6.5K leaves room for
   # a typical answer in an 8K row; 6.5K-14K is for a 16K stage. A run with no
   # cut in the drawn band uses the other. SWE-rebench's system prompt and tools
-  # alone are ~7.5K tokens, so its cuts are long and Hermes fills the short band.
+  # alone are ~7.5K tokens, so nearly all of its cuts land in the long band.
   cut_budgets: 0:6656:0.7,6656:14336:0.3
   strength_key: reasoning_effort
   strengths: low:0.25,medium:0.25,high:0.25,xhigh:0.25

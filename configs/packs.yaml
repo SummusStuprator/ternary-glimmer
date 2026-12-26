@@ -632,7 +632,8 @@ sources:
   # The earlier steps of a recorded run stay in the prompt, so the same rule as
   # in base.yaml applies: SWE-smith trajectories and AgentTrove are left out,
   # since the models that wrote all or part of their runs attach conditions to
-  # training on their outputs.
+  # training on their outputs, and so is Hermes function calling, whose card
+  # does not name the model that wrote it.
   - name: muse_swe_gym
     hf: Satgoy152/Muse-Glimmer-SWE-Gym-2k
     config: train
@@ -681,7 +682,7 @@ sources:
     quota: 10000
     licence: Apache-2.0
 
-  # the two existing agent prompt sources of the generator stay available
+  # the generator's existing agent prompt source stays available
   - name: swe_rebench
     hf: nebius/SWE-rebench-openhands-trajectories
     config: default
@@ -689,14 +690,6 @@ sources:
     adapter: swe_smith
     quota: 20000
     licence: CC-BY-4.0
-
-  - name: hermes_function_calling
-    hf: NousResearch/hermes-function-calling-v1
-    config: func_calling
-    split: train
-    adapter: hermes_traces
-    quota: 12000
-    licence: Apache-2.0
 
   # ---- long context
   - name: longcite
