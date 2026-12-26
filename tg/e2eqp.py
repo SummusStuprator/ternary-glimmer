@@ -36,6 +36,7 @@ from .blockap import (
     apply_overrides,
     batch_context,
     fit_window,
+    generated_row,
     get,
     interleaved_lines,
     is_holdout,
@@ -275,7 +276,7 @@ def generated_rows(cfg: dict, *, holdout: bool, files: list[str] | None = None):
     every, n = int(get(cfg, "e2eqp.holdout_every", 200)), seq_len(cfg)
     src_files = files if files is not None else row_files(get(cfg, "e2eqp.data"))
     for line in interleaved_lines(src_files):
-        row = json.loads(line)
+        row = generated_row(line)
         if is_holdout(line, every, row) != holdout:
             continue
         ids = row.get("input_ids")

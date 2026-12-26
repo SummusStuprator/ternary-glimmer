@@ -12,7 +12,8 @@
 # resumes); STAGE=export copies the compact student (packed codes, scales, norms) and its evaluation to
 # KRATER_OUTPUT_DIR/student. scripts/cluster_export.py turns that into a Hugging Face checkpoint on a
 # machine with room for one. Generated rows come from ROWS_DIR, or from the Hugging Face dataset
-# ROWS_REPO (downloaded into ROWS_DIR). Long-text rows (tg.longtext: code repositories and books in
+# ROWS_REPO (downloaded into ROWS_DIR); in a Krater job without either, from an uploaded rows/ input,
+# else from the generation jobs added as inputs (job:<id>/outputs/). ROWS_GLOB overrides all three. Long-text rows (tg.longtext: code repositories and books in
 # the teacher's chat template, for long-context training) are built once into LONG_DIR, next to the
 # state, so every stage and every resume reads the same ones; LONG_TEXT=0 trains without them.
 # LONG_DOCS_PER_REPO (default 20) is how many stretches each repository gives; the held-out ones are
@@ -44,12 +45,13 @@
 #
 # On a Krater cluster (KRATER_NODE_COUNT set) NNODES and NODE_RANK come from KRATER_NODE_COUNT and
 # KRATER_NODE_RANK. Stage C's compact result is written on every machine as
-# KRATER_CHECKPOINT_DIR/step-<step>/ with an empty DONE last (the newest three are kept), and a restarted
+# KRATER_CHECKPOINT_DIR/step-<step>/ with an empty DONE last (the newest two are kept), and a restarted
 # cluster resumes from step-$KRATER_RESUME_STEP, or exactly from /tmp/pipeline-ckpt when every machine
 # still has it. Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
 # form under Inputs from this project as job:<id>/checkpoints/ (or set STAGE_A_DIR and STAGE_B_DIR).
+# Stage B and eval take stage A's layers from such an input when their own state has none.
 # STAGE=polish and STAGE=export find stage C's gathered result the same way, from machine 1's
-# job:<id>/checkpoints/ (or PIPELINE_DIR). STAGE=netprobe
+# job:<id>/checkpoints/ (or PIPELINE_DIR), and STAGE=export prefers stage D's (POLISH_DIR). STAGE=netprobe
 # (same NNODES settings, a minute, no downloads) measures every hop's bandwidth the way stage C uses it
 # and prices each wire setting on the slowest machine's link; run it before choosing pipeline.wire.
 # STAGE=polish (stage D, on the machine that gathered stage C's result, or on several that each hold a copy
@@ -87,7 +89,20 @@ if [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
 fi
 STATE_DIR="${STATE_DIR:?set STATE_DIR (or run inside a Krater job)}"
 OUTPUT_DIR="${OUTPUT_DIR:-$STATE_DIR/output}"
+rows_given="${ROWS_DIR:-}"
 ROWS_DIR="${ROWS_DIR:-/tmp/rows}"
+# the generated rows: every jsonl below ROWS_DIR; in a Krater job given neither ROWS_DIR nor ROWS_REPO,
+# an uploaded rows/ input, else the generation jobs given as inputs (job:<id>/outputs/)
+if [ -z "${ROWS_GLOB:-}" ]; then
+    ROWS_GLOB="$ROWS_DIR/**/*.jsonl"
+    if [ -z "$rows_given" ] && [ -z "${ROWS_REPO:-}" ] && [ -n "${KRATER_INPUT_DIR:-}" ]; then
+        if [ -d "$KRATER_INPUT_DIR/rows" ]; then
+            ROWS_GLOB="$KRATER_INPUT_DIR/rows/**/*.jsonl"
+        else
+            ROWS_GLOB="$KRATER_INPUT_DIR/jobs/*/outputs/**/*.jsonl"
+        fi
+    fi
+fi
 LONG_DIR="${LONG_DIR:-$(dirname "$STATE_DIR")/long}"
 LONG_TEXT="${LONG_TEXT:-1}"
 if [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
@@ -157,7 +172,7 @@ fi
 run_cfg="$STATE_DIR/cluster-run.yaml"  # per state folder, so trials side by side never share one
 long_rows=""
 [ "$LONG_TEXT" != 0 ] && [ -s "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"
-"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_DIR" "$long_rows" "$PIPE_CKPT_DIR" \
+"$PYTHON" - "$CONFIG" "$run_cfg" "$MODEL_DIR" "$STATE_DIR" "$ROWS_GLOB" "$long_rows" "$PIPE_CKPT_DIR" \
         "$STAGE" "$step_root" <<'PY'
 import os
 import sys
@@ -167,10 +182,10 @@ with open(src, encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 cfg.setdefault("paths", {}).update(teacher=teacher, state=state)
 for stage in ("blockap", "e2eqp"):
-    cfg.setdefault(stage, {})["data"] = f"{rows}/**/*.jsonl"  # every jsonl below ROWS_DIR
+    cfg.setdefault(stage, {})["data"] = rows
     if long_rows:
         cfg[stage]["long_data"] = long_rows
-cfg.setdefault("pipeline", {})["data"] = f"{rows}/**/*.jsonl"
+cfg.setdefault("pipeline", {})["data"] = rows
 if long_rows:
     cfg["pipeline"]["long_data"] = long_rows
 cfg["pipeline"]["ckpt_dir"] = ckpt
@@ -179,18 +194,27 @@ if step_root:
     cfg["pipeline"].update(step_root=step_root, resume_step=int(resume) if resume else None)
 # earlier stages' results: named in the job's settings, else found among the job's inputs
 given = {kind: os.environ[var] for kind, var in (("latent", "STAGE_A_DIR"), ("e2e", "STAGE_B_DIR"),
-                                                 ("pipeline", "PIPELINE_DIR")) if os.environ.get(var)}
+                                                 ("pipeline", "PIPELINE_DIR"), ("polish", "POLISH_DIR"))
+         if os.environ.get(var)}
 inputs = os.environ.get("KRATER_INPUT_DIR", "")
 if inputs and os.path.isdir(os.path.join(inputs, "jobs")):
     from tg.krater import find_inputs
     given.update(find_inputs(inputs, skip=set(given)))
+own_a = os.path.isfile(os.path.join(state, "layer_000.pt"))
+own_b = os.path.isfile(os.path.join(state, "e2e", "layer_000.pt"))
 if job_stage in ("pipeline", "pipeline-eval", "pipeline-gather"):
     if "latent" in given:
         cfg["pipeline"]["latent"] = given["latent"]
     if "e2e" in given:
         cfg["paths"]["e2e"] = given["e2e"]
+if job_stage in ("e2eqp", "eval") and not own_a and "latent" in given:
+    # stage A's layers from another job; stage B still writes into this job's own state folder
+    cfg["paths"].update(state=given["latent"], e2e=os.path.join(state, "e2e"))
+    if job_stage == "eval" and not own_b and "e2e" in given:
+        cfg["paths"]["e2e"] = given["e2e"]  # evaluating does not write there
 if job_stage in ("polish", "export") and "pipeline" in given:
     cfg["paths"]["pipeline"] = given["pipeline"]
+cfg["inputs"] = given  # for the export below
 for kind in sorted(given):
     print(f"[cluster_job {job_stage}] {kind} from {given[kind]}", file=sys.stderr)
 tmp = f"{dst}.{os.getpid()}.tmp"
@@ -249,18 +273,27 @@ case "$STAGE" in
             src="$EXPORT_FROM"
             [ -f "$src/layer_000.pt" ] || { log "EXPORT_FROM=$src holds no layer_000.pt"; exit 2; }
         else
-            pipe_src=$("$PYTHON" - "$run_cfg" <<'PY'
+            # this job's own folders first, then the earlier jobs given as inputs
+            mapfile -t given < <("$PYTHON" - "$run_cfg" <<'PY' | tr -d '\r'
 import sys
 import yaml
 with open(sys.argv[1], encoding="utf-8") as f:
-    print((yaml.safe_load(f).get("paths") or {}).get("pipeline") or "")
+    inputs = yaml.safe_load(f).get("inputs") or {}
+for kind in ("polish", "pipeline", "e2e", "latent"):
+    print(inputs.get(kind) or "")
 PY
             )
-            pipe_src="${pipe_src:-$STATE_DIR/pipeline}"
-            src="$STATE_DIR/polish"
-            [ -f "$src/final_norm.pt" ] || src="$pipe_src"
-            [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/e2e"
-            [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"
+            pipe_src="${given[1]:-$STATE_DIR/pipeline}"
+            src=""
+            for cand in "$STATE_DIR/polish" "${given[0]}" "$STATE_DIR/pipeline" "${given[1]}"; do
+                if [ -n "$cand" ] && [ -f "$cand/final_norm.pt" ]; then src="$cand"; break; fi
+            done
+            for cand in "$STATE_DIR/e2e" "${given[2]}" "$STATE_DIR" "${given[3]}"; do
+                if [ -z "$src" ] && [ -n "$cand" ] && [ -f "$cand/layer_000.pt" ]; then src="$cand"; fi
+            done
+            src="${src:-$STATE_DIR}"
+            # stage A's folder has no final norm: the teacher's applies
+            [ -n "${given[3]}" ] && [ "$src" = "${given[3]}" ] && EXPORT_STAGE_A=1
         fi
         # A previous export's final norm, metrics or extra layers must never enter a new export.
         dst="$OUTPUT_DIR/student"

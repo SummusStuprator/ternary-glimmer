@@ -3,8 +3,8 @@
 A job form's "Inputs from this project" entry job:<id>/checkpoints/ copies that job's checkpoint files
 to KRATER_INPUT_DIR/jobs/<id>/checkpoints/ before the command starts. scripts/cluster_job.sh keeps its
 state in KRATER_CHECKPOINT_DIR/state, so stage A's layers arrive as .../checkpoints/state/layer_*.pt,
-stage B's as .../checkpoints/state/e2e/, and stage C's (on a cluster) as .../checkpoints/step-<n>/,
-of which only rank 0's machine holds the gathered model.
+stage B's as .../checkpoints/state/e2e/, stage C's (on a cluster) as .../checkpoints/step-<n>/,
+of which only rank 0's machine holds the gathered model, and stage D's as .../checkpoints/state/polish/.
 
     python -m tg.krater /krater/inputs     # prints what it finds, as JSON
 """
@@ -15,7 +15,7 @@ import json
 import os
 import sys
 
-KINDS = ("latent", "e2e", "pipeline")  # stage A's folder, stage B's, stage C's gathered step
+KINDS = ("latent", "e2e", "pipeline", "polish")  # stage A's folder, B's, C's gathered step, D's
 
 
 def gathered_step(folder: str) -> int | None:
@@ -35,7 +35,7 @@ def gathered_step(folder: str) -> int | None:
 def find_inputs(root: str, skip=()) -> dict[str, str]:
     """{kind: folder} for each of KINDS that one input job holds; kinds in skip are not looked for.
     A kind found in two jobs is an error: which one is meant can only be said by the job's settings
-    (STAGE_A_DIR, STAGE_B_DIR, PIPELINE_DIR in scripts/cluster_job.sh)."""
+    (STAGE_A_DIR, STAGE_B_DIR, PIPELINE_DIR, POLISH_DIR in scripts/cluster_job.sh)."""
     found: dict[str, list[str]] = {k: [] for k in KINDS if k not in skip}
     for ck in sorted(glob.glob(os.path.join(glob.escape(root), "jobs", "*", "checkpoints"))):
         state = os.path.join(ck, "state")
@@ -43,6 +43,9 @@ def find_inputs(root: str, skip=()) -> dict[str, str]:
             found["latent"].append(state)
         if "e2e" in found and os.path.isfile(os.path.join(state, "e2e", "layer_000.pt")):
             found["e2e"].append(os.path.join(state, "e2e"))
+        polish = os.path.join(state, "polish")
+        if "polish" in found and all(os.path.isfile(os.path.join(polish, f)) for f in ("layer_000.pt", "final_norm.pt")):
+            found["polish"].append(polish)
         if "pipeline" in found:
             steps = {}
             for name in os.listdir(ck):

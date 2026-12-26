@@ -185,6 +185,16 @@ def is_holdout(line: str, every: int, row: dict | None = None) -> bool:
     return value % every == 0
 
 
+def generated_row(line: str) -> dict:
+    """One row of the generated data. A long-text row (tg.longtext) has its own holdout flag, which
+    the generated rows' holdout ignores: among them, its held-out documents would be trained on."""
+    row = json.loads(line)
+    if isinstance(row, dict) and "holdout" in row:
+        raise SystemExit("long-text rows (tg.longtext) are among the generated rows; keep long_data files "
+                         "out of the rows folder")
+    return row
+
+
 def fit_window(ids: list[int], n: int) -> list[int]:
     """At most n tokens of a row: a longer one keeps its first token (the BOS the attention sink
     sits on) and its last n - 1, which end with the teacher's own answer. A row longer than the
@@ -208,7 +218,7 @@ def load_calibration(pattern: str, *, tokens: int, max_len: int, seed: int, rank
     by_kind: dict[str, list[list[int]]] = {}
     pool = 0
     for line in interleaved_lines(row_files(pattern)):
-        row = json.loads(line)
+        row = generated_row(line)
         if is_holdout(line, holdout_every, row):
             continue
         ids = row.get("input_ids")

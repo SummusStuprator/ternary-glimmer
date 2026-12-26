@@ -157,6 +157,7 @@ pipeline:                        # stage C (tg.pipeline): every weight end to en
   eval_every_tokens: 5.0e7
   save_every_minutes: 30         # exact checkpoint of every rank, on its own disk (PIPE_CKPT_DIR)
   keep_checkpoints: 2
+  keep_steps: 2                  # Krater cluster: compact step-<n>/ folders kept (about 31 GB each, all machines)
   export_every_minutes: 120      # compact layers (stage A's format) into paths.pipeline, for a moved job
   export_latent: true            # with int8 latents (0.6 instead of 0.12 GB per layer in the checkpoint store)
   log_every: 1

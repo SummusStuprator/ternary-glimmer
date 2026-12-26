@@ -37,6 +37,7 @@ def test_inputs_of_earlier_jobs_are_found(tmp_path):
     touch(str(jobs / "a" / "checkpoints" / "state" / "cluster-run.yaml"))
     touch(str(jobs / "b" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
     touch(str(jobs / "b" / "checkpoints" / "state" / "cluster-run.yaml"))
+    touch(str(jobs / "e" / "checkpoints" / "state" / "polish" / "layer_000.pt"))  # unfinished: no final norm
     c = jobs / "c" / "checkpoints"
     gathered(str(c / "step-3"), 3)
     gathered(str(c / "step-5"), 5, done=False)  # not finished
@@ -45,6 +46,8 @@ def test_inputs_of_earlier_jobs_are_found(tmp_path):
     found = krater.find_inputs(str(tmp_path))
     assert found == {"latent": str(jobs / "a" / "checkpoints" / "state"),
                      "e2e": str(jobs / "b" / "checkpoints" / "state" / "e2e"), "pipeline": str(c / "step-3")}
+    touch(str(jobs / "e" / "checkpoints" / "state" / "polish" / "final_norm.pt"), "x")
+    assert krater.find_inputs(str(tmp_path))["polish"] == str(jobs / "e" / "checkpoints" / "state" / "polish")
     touch(str(jobs / "d" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
     with pytest.raises(SystemExit, match="several inputs hold e2e"):
         krater.find_inputs(str(tmp_path))
@@ -142,6 +145,19 @@ def _run(paths, *extra):
     return out
 
 
+def _run_env(paths, env, *extra):
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        return _run(paths, *extra)
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _clear(folder):
     for name in os.listdir(folder):
         os.remove(os.path.join(folder, name))
@@ -178,7 +194,16 @@ def test_stage_c_on_a_krater_cluster_writes_step_folders_and_resumes_from_them(t
     out = _run(paths, "--max-steps", "4")
     assert "resuming at step 2 from step-2" in out[0], out[0][-2000:]
     for r in range(2):
-        assert sorted(pipeline.step_folders(str(tmp_path / f"ck{r}"))) == [2, 3, 4]  # the newest three
+        assert sorted(pipeline.step_folders(str(tmp_path / f"ck{r}"))) == [3, 4]  # the newest two
+
+    # stopped during the first step after a resume: nothing new, so step-4 is left as it is
+    done = tmp_path / "ck0" / "step-4" / "DONE"
+    before = done.stat().st_mtime_ns
+    paths = _machines(tmp_path, base, resume_step=4)
+    out = _run_env(paths, {"TG_PIPELINE_STOP_AT": "2"}, "--max-steps", "6")
+    assert "was cut short" in out[0], out[0][-2000:]
+    assert done.stat().st_mtime_ns == before
+    assert sorted(pipeline.step_folders(str(tmp_path / "ck0"))) == [3, 4]
 
     # a round given up: Krater removed step-4 everywhere and goes on from step-3; the full checkpoint of
     # step 4 left on machine 0 belongs to the abandoned run and goes too
@@ -216,6 +241,13 @@ def test_export_takes_stage_c_from_the_inputs(tmp_path):
     assert {"layer_000.pt", "layer_001.pt", "final_norm.pt", "eval.json", "pipeline_meta.json"} <= set(
         os.listdir(student))
     assert "DONE" not in os.listdir(student)
+    # with stage D's job among the inputs too, its result is the one exported
+    polish = tmp_path / "in" / "jobs" / "d4" / "checkpoints" / "state" / "polish"
+    for name in ("layer_000.pt", "layer_001.pt", "final_norm.pt"):
+        touch(str(polish / name), "d")
+    _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_INPUT_DIR": str(tmp_path / "in"),
+                         "KRATER_OUTPUT_DIR": str(tmp_path / "o2")}, real_python=True)
+    assert (tmp_path / "o2" / "student" / "final_norm.pt").read_text() == "d"
 
 
 GEN_STUB = r'''
@@ -256,3 +288,39 @@ def test_gen_node_uses_the_jobs_model_folder(tmp_path):
     assert f"--mmproj {fwd(model)}/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf " in args
     assert "fetching" not in r.stdout + r.stderr
     assert not (tmp_path / "cache" / "models" / "Muse-Glimmer-1.5-30B-Q8_0.gguf").exists()
+
+
+def test_stage_b_and_eval_take_stage_a_from_the_inputs(tmp_path):
+    jobs = tmp_path / "in" / "jobs"
+    touch(str(jobs / "a1" / "checkpoints" / "state" / "layer_000.pt"))
+    touch(str(jobs / "b2" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
+    model = tmp_path / "model"
+    touch(str(model / "config.json"), "{}")
+    for stage, e2e in (("e2eqp", tmp_path / "ck" / "state" / "e2e"), ("eval", jobs / "b2" / "checkpoints" / "state" / "e2e")):
+        calls, _ = _launcher(tmp_path, {"STAGE": stage, "KRATER_INPUT_DIR": str(tmp_path / "in"),
+                                        "KRATER_MODEL_DIR": str(model)}, real_python=True)
+        assert calls[-1].startswith("-m torch.distributed.run --standalone --nproc_per_node=2 -m tg.e2eqp")
+        with open(tmp_path / "ck" / "state" / "cluster-run.yaml", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        assert os.path.samefile(cfg["paths"]["state"], jobs / "a1" / "checkpoints" / "state")
+        assert os.path.normpath(cfg["paths"]["e2e"]) == os.path.normpath(e2e)  # stage B writes only its own
+
+
+def test_rows_come_from_the_generation_jobs_and_long_text_among_them_stops(tmp_path):
+    from tg import blockap, e2eqp
+    jobs = tmp_path / "in" / "jobs"
+    model = tmp_path / "model"
+    touch(str(model / "config.json"), "{}")
+    _launcher(tmp_path, {"STAGE": "e2eqp", "KRATER_INPUT_DIR": str(tmp_path / "in"), "KRATER_MODEL_DIR": str(model),
+                         "ROWS_DIR": ""}, real_python=True)
+    with open(tmp_path / "ck" / "state" / "cluster-run.yaml", encoding="utf-8") as f:
+        pattern = yaml.safe_load(f)["e2eqp"]["data"]
+    assert pattern.replace("\\", "/").endswith("/jobs/*/outputs/**/*.jsonl")
+    touch(str(jobs / "g1" / "outputs" / "selfgen-00.jsonl"), json.dumps({"input_ids": [1, 2, 3], "new_tokens": 1}) + "\n")
+    touch(str(jobs / "a1" / "checkpoints" / "long" / "long-00.jsonl"), json.dumps({"input_ids": [1, 2], "holdout": True}))
+    assert len(blockap.row_files(pattern)) == 1  # a stage's checkpoints are not rows
+    wrong = str(jobs / "**" / "*.jsonl")
+    with pytest.raises(SystemExit, match="long-text rows"):
+        list(e2eqp.generated_rows({"e2eqp": {"data": wrong, "holdout_every": 0}}, holdout=False))
+    with pytest.raises(SystemExit, match="long-text rows"):
+        blockap.load_calibration(wrong, tokens=10, max_len=64, seed=0, rank=0, world=1, min_len=2)

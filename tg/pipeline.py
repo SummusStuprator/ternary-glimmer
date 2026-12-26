@@ -2032,7 +2032,7 @@ class Run:
         if self.step_root:
             if first_here:
                 self.mark_done()
-                keep = max(2, int(pget(self.cfg, "keep_steps", 3)))
+                keep = max(2, int(pget(self.cfg, "keep_steps", 2)))
                 older = sorted(s for s in step_folders(self.step_root) if s < publication["step"])
                 for s in older[:max(0, len(older) - (keep - 1))]:
                     shutil.rmtree(step_dir(self.step_root, s), ignore_errors=True)
@@ -2792,9 +2792,13 @@ def main(argv=None) -> int:
             raise SystemExit("no trained stage C checkpoint to gather")
         run.export(gather=True)
         return 0
+    start = run.meta["step"]
     finished = run.train(args.max_steps)
-    run.save_full()
-    run.export(gather=finished)  # after SIGTERM there is no time to gather; --gather does it later
+    # stopped before a new step: the state it started from is saved already (and on a Krater cluster,
+    # writing that step's folder again would only make it be copied and uploaded once more)
+    if finished or run.meta["step"] != start:
+        run.save_full()
+        run.export(gather=finished)  # after SIGTERM there is no time to gather; --gather does it later
     if finished:
         res = run.evaluate()
         log(f"finished at step {run.meta['step']}: {json.dumps(res)}", dist.rank)
