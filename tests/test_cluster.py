@@ -395,7 +395,7 @@ def test_cluster_job_export_copies_the_student(tmp_path):
     (tmp_path / "ckpt" / "long").mkdir()
     (tmp_path / "ckpt" / "long" / "long-00.jsonl").write_text("{}\n")  # long text built by an earlier stage
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    env = {**os.environ, "STAGE": "export", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
+    env = {**os.environ, "STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
            "KRATER_OUTPUT_DIR": str(tmp_path / "out"), "PYTHON": sys.executable, "NGPU": "1",
            "ROWS_DIR": str(tmp_path / "rows")}
     r = subprocess.run([bash, os.path.join(root, "scripts", "cluster_job.sh")], env=env, capture_output=True,
@@ -756,7 +756,7 @@ def test_cluster_job_export_from_takes_that_folder_exactly(tmp_path):
     (state / "layer_000.pt").write_text("A")  # stage A's result: no final norm
     (tmp_path / "empty").mkdir()
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    env = {**os.environ, "STAGE": "export", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
+    env = {**os.environ, "STAGE": "export", "EXPECTED_LAYERS": "1", "KRATER_CHECKPOINT_DIR": str(tmp_path / "ckpt"),
            "KRATER_OUTPUT_DIR": str(tmp_path / "out"), "PYTHON": sys.executable, "NGPU": "1",
            "ROWS_DIR": str(tmp_path / "rows"), "EXPORT_FROM": str(state)}
 
@@ -767,5 +767,11 @@ def test_cluster_job_export_from_takes_that_folder_exactly(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     student = tmp_path / "out" / "student"
     assert (student / "layer_000.pt").read_text() == "A" and not (student / "final_norm.pt").exists()
+    r = job(EXPORT_FROM=str(state / "e2e"))
+    assert r.returncode == 2 and "already exists" in r.stdout + r.stderr
+    assert (student / "layer_000.pt").read_text() == "A" and not (student / "final_norm.pt").exists()
+    r = job(EXPECTED_LAYERS="2", KRATER_OUTPUT_DIR=str(tmp_path / "incomplete"))
+    assert r.returncode == 2 and "layer_001.pt" in r.stdout + r.stderr
+    assert not (tmp_path / "incomplete" / "student").exists()
     r = job(EXPORT_FROM=str(tmp_path / "empty"), KRATER_OUTPUT_DIR=str(tmp_path / "out2"))
     assert r.returncode == 2 and "holds no layer_000.pt" in r.stdout + r.stderr

@@ -216,7 +216,8 @@ def agreement_stats(student_logits, teacher_logits, input_ids, chunk: int = 512,
     s = student_logits[:, :-1].reshape(-1, V)
     t = teacher_logits[:, :-1].reshape(-1, V)
     y = input_ids[:, 1:].reshape(-1)
-    tok_w = None if mask is None else mask[:, :-1].reshape(-1).bool()
+    # Keep the same shifted window for a row alone and with longer, right-padded peers.
+    tok_w = None if mask is None else (mask[:, :-1].bool() & mask[:, 1:].bool()).reshape(-1)
     nll_valid = _next_mask(input_ids, pos, mask)
     nll_w = None if nll_valid is None else nll_valid.reshape(-1)
     n_tok = float(tok_w.sum().item()) if tok_w is not None else float(s.shape[0])

@@ -6,7 +6,7 @@
 A short made-up fact (a code word and a number) is placed at a given depth of a held-out long-text
 document (tg.longtext writes them to <LONG_DIR>/eval), the document is cut to about the given
 number of tokens, and the question about the fact comes at the end. A trial passes when the
-answer, reasoning included, contains the number. Run it against llama-server serving the student
+visible final answer is the number with optional terminal punctuation. Run it against llama-server serving the student
 and serving the teacher (same -c, same cache type) and compare the pass rates per length and
 depth; every trial's prompt size as the server counted it is in the output. The server needs a
 context of at least the longest length plus --max-new.
@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
 import urllib.request
 
@@ -48,13 +49,18 @@ def place(text: str, chars: int, depth: float, fact: str) -> str:
 
 
 def ask(server: str, prompt: str, max_new: int, effort: str) -> tuple[str, int]:
-    """The whole reply text (reasoning and answer) and the prompt tokens the server counted."""
+    """The visible final answer and the prompt tokens the server counted."""
     out = post(f"{server}/v1/chat/completions", {
         "messages": [{"role": "user", "content": prompt}], "max_tokens": max_new, "temperature": 0,
         "chat_template_kwargs": {"reasoning_effort": effort}})
     msg = out["choices"][0]["message"]
-    text = (msg.get("reasoning_content") or "") + "\n" + (msg.get("content") or "")
+    text = msg.get("content") or ""
     return text, int(out.get("usage", {}).get("prompt_tokens", 0))
+
+
+def correct(reply: str, answer: str) -> bool:
+    """Score only the requested number. A sentence stop or emphasis is acceptable."""
+    return bool(re.fullmatch(r"(\*\*|`)?" + re.escape(answer) + r"(?(1)\1)[.!。]?", reply.strip()))
 
 
 def run(server: str, docs: list[str], lengths: list[int], depths: list[float], *, max_new: int,
@@ -73,14 +79,17 @@ def run(server: str, docs: list[str], lengths: list[int], depths: list[float], *
                 fact, question, answer = needle(rng)
                 body = place(text, int(length * 0.97 * per_token), depth, fact)
                 reply, n_prompt = ask(server, f"{body}\n\n{question}", max_new, effort)
-                ok = answer in reply
-                results.setdefault((length, depth), []).append(ok)
+                ok = correct(reply, answer)
+                in_range = 0.9 * length <= n_prompt <= 1.05 * length
+                if in_range:
+                    results.setdefault((length, depth), []).append(ok)
                 out.write(json.dumps({"doc": os.path.basename(path), "length": length, "depth": depth,
-                                      "prompt_tokens": n_prompt, "pass": ok, "answer": answer,
+                                      "prompt_tokens": n_prompt, "in_range": in_range,
+                                      "pass": ok if in_range else None, "exact": answer == reply.strip(), "answer": answer,
                                       "reply_tail": reply[-300:]}) + "\n")
                 out.flush()
                 print(f"{os.path.basename(path)} {length} tokens, depth {depth}: "
-                      f"{'pass' if ok else 'FAIL'} ({n_prompt} prompt tokens)", flush=True)
+                      f"{'out of range' if not in_range else 'pass' if ok else 'FAIL'} ({n_prompt} prompt tokens)", flush=True)
     return {f"{length}@{depth}": sum(v) / len(v) for (length, depth), v in sorted(results.items())}
 
 

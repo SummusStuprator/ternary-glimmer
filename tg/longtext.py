@@ -160,6 +160,20 @@ def file_block(path: str, text: str) -> str:
 
 
 def stretches(files: list[tuple[str, str]], chars: int, n: int) -> list[list[tuple[str, str]]]:
+    """Keep the original evaluation files fixed when raising the five-document cap."""
+    if n <= 0 or chars <= 0:
+        raise ValueError("docs_per_repo and document length must be positive")
+    runs = _stretches(files, chars, n)
+    if n <= 5 or len(runs) <= 5:
+        return runs
+    held = _stretches(files, chars, 5)[-1]
+    boundary = next(k for k, item in enumerate(files) if item == held[0])
+    allowed = {path for path, _ in files[:boundary]}
+    train = [[item for item in run if item[0] in allowed] for run in runs[:-1]]
+    return [run for run in train if run] + [held]
+
+
+def _stretches(files: list[tuple[str, str]], chars: int, n: int) -> list[list[tuple[str, str]]]:
     """n contiguous runs of files of about `chars` characters each, spread evenly over the whole
     path-ordered tree (fewer when the tree is smaller)."""
     sizes = [len(file_block(p, t)) for p, t in files]
@@ -171,14 +185,19 @@ def stretches(files: list[tuple[str, str]], chars: int, n: int) -> list[list[tup
     offsets = [0]
     for s in sizes:
         offsets.append(offsets[-1] + s)
+    used_until = 0
     for start in starts:
-        i = next(k for k in range(len(files)) if offsets[k + 1] > start)
+        # Rounding one stretch up to a whole file can cross the next target offset.
+        i = next((k for k in range(used_until, len(files)) if offsets[k + 1] > start), len(files))
+        if i == len(files):
+            break
         run, have = [], 0
         while i < len(files) and have < chars:
             run.append(files[i])
             have += sizes[i]
             i += 1
         out.append(run)
+        used_until = i
     return out
 
 
@@ -250,7 +269,7 @@ def settings(doc_tokens: int, docs_per_repo: int, eval_tokens: int) -> dict:
     return {"repos": REPOS, "books": BOOKS, "eval_1m": EVAL_1M, "holdout_books": HOLDOUT_BOOKS,
             "doc_tokens": doc_tokens,
             "docs_per_repo": docs_per_repo, "eval_tokens": eval_tokens, "max_file": MAX_FILE,
-            "max_line": MAX_LINE, "eval_room": EVAL_ROOM, "version": 4}
+            "max_line": MAX_LINE, "eval_room": EVAL_ROOM, "version": 6}
 
 
 def build(tok, out_dir: str, *, doc_tokens: int = 160_000, docs_per_repo: int = 5,
@@ -285,7 +304,7 @@ def build(tok, out_dir: str, *, doc_tokens: int = 160_000, docs_per_repo: int = 
             continue
         files = repo_files(archive)
         tail, tail_ids = (eval_tail(tok, name, repo, tag, files, eval_tokens,
-                                    keep=int(docs_per_repo * doc_tokens * CHARS_PER_TOKEN * 1.5))
+                                    keep=int(min(5, docs_per_repo) * doc_tokens * CHARS_PER_TOKEN * 1.5))
                           if name in EVAL_1M else ([], None))
         runs = stretches(files, int(doc_tokens * CHARS_PER_TOKEN), docs_per_repo)
         sizes = []
@@ -338,8 +357,10 @@ def main(argv=None) -> int:
     path = os.path.join(args.out, "MANIFEST.json")
     if os.path.isfile(path) and os.path.isfile(os.path.join(args.out, "long-00.jsonl")):
         with open(path, encoding="utf-8") as f:
-            if json.load(f).get("settings") == json.loads(json.dumps(
-                    settings(args.doc_tokens, args.docs_per_repo, args.eval_tokens))):
+            cached = json.load(f)
+            requested = json.loads(json.dumps(settings(args.doc_tokens, args.docs_per_repo, args.eval_tokens)))
+            if (cached.get("rows") and os.path.getsize(os.path.join(args.out, "long-00.jsonl"))
+                    and cached.get("settings") == requested):
                 print(f"long text already built in {args.out}", flush=True)
                 return 0
     from transformers import AutoTokenizer

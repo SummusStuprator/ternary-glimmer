@@ -271,7 +271,9 @@ def test_cross_document_and_padding_loss_masking():
 
     st_a = losses.agreement_stats(s.detach(), t, ids_a, pos=pos, mask=mask)
     st_b = losses.agreement_stats(s.detach(), t, ids_b, pos=pos, mask=mask)
-    assert st_a["n"] == 6 and st_a["n_nll"] == 4  # 2 intra-doc pairs per 3-token doc
+    assert st_a["n"] == 5 and st_a["n_nll"] == 4  # 5 real shifted slots, 4 intra-document pairs
+    alone = losses.agreement_stats(s[:, :6], t[:, :6], ids_a[:, :6], pos=pos[:, :6])
+    assert st_a == pytest.approx(alone)
     assert st_a["nll_s"] == pytest.approx(st_b["nll_s"], abs=1e-6)
     assert st_a["nll_t"] == pytest.approx(st_b["nll_t"], abs=1e-6)
 

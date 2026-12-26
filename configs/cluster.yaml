@@ -59,6 +59,7 @@ blockap:
   long_lengths: [16384, 32768, 65536]  # in turn; 64K peaks at about 21 GB on a 24 GB GPU
 
 e2eqp:
+  require_budget: true           # checkpoint and stop without promotion if data is exhausted
   data: /tmp/rows/*.jsonl
   max_len: 4096                  # without gen_max_len: rows keep their first token and their last 4095 (fit_window)
   gen_max_len: 32768             # generated rows stay whole up to 32K (agent runs, long documents); a row
@@ -73,12 +74,12 @@ e2eqp:
   clip: 1.0
   codes_on_gpu: true             # all packed codes stay on the GPU (about 6.3 GB)
   save_every_minutes: 20
-  holdout_every: 200             # 1 row in 200 (by a hash of the row) is held out; stage A skips them too
+  holdout_every: 200             # keep related samples and agent cuts together, including in stage A
   eval_rows: 64                  # spread over the kinds; each costs a teacher and a student pass
   log_every: 10
   # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh
   long_share: 0.25               # of the training tokens: long-text rows (each step weighs every token alike)
-  long_max_len: 32768            # their first 32K tokens; each layer input waits in pinned host memory
+  long_max_len: 32768            # rotating windows; each layer input waits in pinned host memory
   long_eval_len: 131072          # forward-only KL by position (0-4K, 4K-32K, 32K-128K) on held-out long text
   long_eval_rows: 8
   answer_weight: 1.0             # >1 weighs the positions that predict the teacher's final answer more
@@ -86,6 +87,7 @@ e2eqp:
   lr_kv: 5.0e-6                  #   +2.8 GB on the GPU, so with long_max_len and gen_max_len 16384
 
 polish:                          # stage D (tg.e2eqp --polish, STAGE=polish): these over e2eqp's settings, from
+  require_gather: true           # require a completed stage C gather on the coordinator
   tokens: 16000000               # stage C's result. Scales, norms and k_proj/v_proj once more at long context, codes
   long_share: 0.75               # frozen: in small-model trials, 6% of stage C's tokens with 8K rows cut the KL at
   long_max_len: 16384            # 4K-8K positions by 6.1% and on out-of-domain text by 3.6%, in-domain KL unchanged
@@ -98,11 +100,11 @@ polish:                          # stage D (tg.e2eqp --polish, STAGE=polish): th
 
 pipeline:                        # stage C (tg.pipeline): every weight end to end, layers spread over all GPUs
   # data: /tmp/rows/**/*.jsonl   # set by cluster_job.sh; only rank 0 reads rows
-  # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh: books and code, each cut to its first micro-batch
+  # long_data: <LONG_DIR>/long-*.jsonl  # set by cluster_job.sh: rotating windows of books and code
   long_share: 0.2                # of the tokens: keeps general text in the mix (a narrow mix forgets more
                                  # out-of-domain text and long context, in the small-model trials)
-  init: auto                     # stage B's output, else stage A's; latents from paths.state (blockap.save_latent)
-  micro_tokens: 4096             # one row per micro-batch, its last 4096 tokens (the teacher's answer stays whole)
+  init: e2e                      # require all B layers and the final norm; auto allows fallback to A or teacher
+  micro_tokens: 4096             # packs short rows by length. Long generated rows keep BOS and 4095 tail tokens
   micro_batches: auto            # each step's count from the measured gradient noise B: M = sqrt(B q), where q is
   micro_min: 8                   #   the pipeline's fill and drain in micro-batch times (about 27 with 28 GPUs). On
   micro_max: 128                 #   8 real layers B was 2 to 18 micro-batches of 4K tokens, and 32 per step did far

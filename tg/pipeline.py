@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -1491,12 +1492,19 @@ def sum_squares(tensors: list[torch.Tensor], device) -> torch.Tensor:
 
 # ------------------------------------------------------------------ data
 
+def stream_signature(cfg: dict) -> str:
+    """The row ordering and parameter layout that a cursor depends on."""
+    data = data_cfg(cfg)["e2eqp"]
+    keys = ("data", "holdout_every", "micro_tokens", "chunk_tokens", "long_data", "long_share")
+    spec = ["family-windows-v2", cfg.get("run_id"), cfg.get("seed"), cfg.get("quant"),
+            get(cfg, "paths.teacher"), {k: data.get(k) for k in keys}]
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
 def data_cfg(cfg: dict) -> dict:
     """The config e2eqp's row readers see: the pipeline's data settings, every row cut to one
-    micro-batch (keeping its end, so the teacher's answer stays whole as far as it fits). With
-    pipeline.long_data, long_share of the tokens are long-text rows (books, code) cut to their
-    first micro-batch, so general text stays in the mix and the student does not narrow to the
-    generated rows."""
+    micro-batch (keeping its end). With pipeline.long_data, long_share of the tokens are
+    rotating windows of books and code."""
     c = copy.deepcopy(cfg)
     e = c.setdefault("e2eqp", {}) or {}
     c["e2eqp"] = e
@@ -1505,7 +1513,7 @@ def data_cfg(cfg: dict) -> dict:
             e[key] = pget(cfg, key)
     micro = int(pget(cfg, "micro_tokens", 4096))
     e.update(micro_tokens=micro, max_len=micro, gen_max_len=0, long_data=pget(cfg, "long_data"),
-             long_share=float(pget(cfg, "long_share", 0.2)), long_max_len=micro,
+             long_share=float(pget(cfg, "long_share", 0.2)), long_max_len=micro, long_by_window=True,
              chunk_tokens=int(pget(cfg, "chunk_tokens", 2_097_152)))
     return c
 
@@ -1516,7 +1524,9 @@ def micro_stream(dcfg: dict, files: list[str], pos: dict, seed: int):
     from the first with a new shuffle (epoch + 1)."""
     micro = int(get(dcfg, "e2eqp.micro_tokens"))
     epoch, cursor, skip = int(pos["epoch"]), int(pos["cursor"]), int(pos["chunk_done"])
+    dcfg = copy.deepcopy(dcfg)
     while True:
+        dcfg["e2eqp"]["long_start"] = epoch
         got = False
         for seqs, answers, nxt in chunks(dcfg, 0, 1, cursor, files=files):
             batches = length_batches([len(x) for x in seqs], micro)
@@ -1586,6 +1596,15 @@ def write_atomic(path: str, obj) -> None:
     os.replace(tmp, path)
 
 
+def write_status(folder: str, meta: dict, *, writing: bool, gathered: bool) -> None:
+    """Distinguish a local resume snapshot from the complete student for D or export."""
+    path = os.path.join(folder, "pipeline_meta.json")
+    tmp = f"{path}.{socket.gethostname()}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({**meta, "writing": writing, "gathered": gathered}, f)
+    os.replace(tmp, path)
+
+
 # ------------------------------------------------------------------ the run
 
 class Run:
@@ -1636,7 +1655,9 @@ class Run:
         self.held_scales = self.ahead_small = None  # pipeline.predict: the step's scales, other parameters
         self.loaded_pending = None  # pipeline.overlap: a checkpoint's gradient not yet applied
         self.pending_job = None
-        self.meta = {"step": 0, "tokens": 0, "epoch": 0, "cursor": 0, "chunk_done": 0, "files": None,
+        # Only rank 0 reads the corpus. Other machines need not have long_data locally.
+        self.stream_key = dist.broadcast_obj(stream_signature(cfg) if dist.rank == 0 else None)
+        self.meta = {"stream_key": self.stream_key, "step": 0, "tokens": 0, "epoch": 0, "cursor": 0, "chunk_done": 0, "files": None,
                      "rewarm_from": None}
         init, latent, opt_state, values = self.choose_start(lo, hi)
         log(f"layers per rank {[b - a for a, b in self.parts]}; start: {init or 'teacher'}", self.dist.rank)
@@ -1693,6 +1714,7 @@ class Run:
                              stash_host=bool(pget(cfg, "stash_host", False)), hop=hop,
                              noise=bool(pget(cfg, "noise_scale", False)) or self.m_auto)
         self.dcfg = data_cfg(cfg)
+        self._held = None
         self.delay, self.pending = bool(pget(cfg, "delay_update", False)), None
         # pipeline.overlap: no flush between steps (train_stream)
         self.overlap = bool(pget(cfg, "overlap", False))
@@ -1783,6 +1805,12 @@ class Run:
 
     # ---------------------------------------------------------- start and resume
 
+    def check_progress(self, meta: dict) -> None:
+        progress = tuple(meta.get(k) for k in ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files"))
+        ranks = self.gather(progress)
+        if meta.get("stream_key") != self.stream_key or any(x != progress for x in ranks):
+            raise SystemExit("stage C checkpoint input settings or rank cursors differ; use fresh state and checkpoint directories")
+
     def choose_start(self, lo: int, hi: int):
         """(init dir, latent dir, optimizer state, parameter values): the newest full checkpoint every
         rank has; else the pipeline's own output with a fresh optimizer; else stage B or A's output."""
@@ -1795,6 +1823,7 @@ class Run:
             ck = torch.load(mine[step], map_location="cpu", weights_only=True)
             same = ck.get("partition") == [list(p) for p in self.parts]
             if self.dist.min_int(1 if same else 0):
+                self.check_progress(ck["meta"])
                 self.meta.update(ck["meta"])
                 log(f"resuming at step {step} from the full checkpoints", self.dist.rank)
                 self.held = ck.get("held")
@@ -1805,7 +1834,8 @@ class Run:
                     self.loaded_pending = None
                 return RESTORED, None, ck["opt"], ck["params"]
             log(f"step {step}: checkpoints of another layer split; not used", self.dist.rank)
-            break
+            common.remove(step)
+            del ck
         layers = [f"layer_{i:03d}.pt" for i in range(lo, hi)] + (["final_norm.pt"] if self.stage == self.stages - 1
                                                                  else [])
         meta_path = os.path.join(self.out_dir, "pipeline_meta.json")
@@ -1813,12 +1843,17 @@ class Run:
         if self.dist.min_int(1 if here else 0):
             with open(meta_path, encoding="utf-8") as f:
                 saved = json.load(f)
+            if not self.dist.min_int(int(not saved.get("writing"))):
+                raise SystemExit("stage C snapshot was interrupted while writing; restore full checkpoints")
             step = self.dist.min_int(int(saved["step"]))
             if step == -self.dist.min_int(-int(saved["step"])):  # every rank has the same step
+                self.check_progress(saved)
                 self.meta.update(saved)
                 self.meta["rewarm_from"] = self.meta["tokens"]
                 log(f"resuming at step {step} from the exported layers; the optimizer starts afresh", self.dist.rank)
                 return self.out_dir, get(cfg, "paths.state"), None, None
+        if any(steps) or self.dist.min_int(int(not os.path.isfile(meta_path))) == 0:
+            raise SystemExit("incomplete or incompatible stage C state; restore a common checkpoint or use fresh directories")
         return self.start_dirs(lo, hi)[:2] + (None, None)
 
     def start_dirs(self, lo: int, hi: int) -> tuple[str | None, str | None]:
@@ -1830,7 +1865,12 @@ class Run:
         def complete(d):
             return d and all(os.path.isfile(os.path.join(d, f"layer_{i:03d}.pt")) for i in range(lo, hi))
 
-        if init == "auto":
+        if init == "e2e":
+            ready = complete(e2e) and (self.stage != self.stages - 1 or os.path.isfile(os.path.join(e2e, "final_norm.pt")))
+            if not self.dist.min_int(int(ready)):
+                raise SystemExit("pipeline.init=e2e needs all stage B layers and the final norm on the ranks using them")
+            init = e2e
+        elif init == "auto":
             init = e2e if self.dist.min_int(1 if complete(e2e) else 0) else (
                 state if self.dist.min_int(1 if complete(state) else 0) else None)
         elif init == "teacher":
@@ -1869,6 +1909,15 @@ class Run:
         (with int8 latents, for resuming). With gather, rank 0's machine also receives the layers of
         the other machines, one file at a time over a CPU group, without latents unless
         pipeline.gather_latent: what scripts/cluster_export.py needs, in a twentieth of the bytes."""
+        # A previous gather may have left all remote layers on the coordinator. Invalidate
+        # its published snapshot before overwriting even one local file. Only rank zero
+        # owns the adaptive microbatch decision, so publish that metadata on every host.
+        publication = self.dist.broadcast_obj(self.meta if self.dist.rank == 0 else None)
+        # one writer per machine: two ranks replacing one file at once fail on Windows
+        first_here = self.hosts.index(self.hosts[self.dist.rank]) == self.dist.rank
+        if first_here:
+            write_status(self.out_dir, publication, writing=True, gathered=False)
+        self.dist.barrier()
         files = self.model.state_files(self.cfg)
         # a later replica's copy of these layers is written only where the first replica's is not
         # (two writers of one file fail on Windows)
@@ -1897,13 +1946,14 @@ class Run:
                         td.recv_object_list(box, src=r, group=g)
                         write_atomic(os.path.join(self.out_dir, name), box[0])
                 self.dist.barrier()
-        # every machine resumes from its own disk, so each rank records the step next to its layers
-        path = os.path.join(self.out_dir, "pipeline_meta.json")
-        tmp = f"{path}.{socket.gethostname()}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.meta, f)
-        os.replace(tmp, path)
         self.dist.barrier()
+        if first_here:
+            write_status(self.out_dir, publication, writing=False, gathered=False)
+        self.dist.barrier()
+        if gather:
+            if self.dist.rank == 0:
+                write_status(self.out_dir, publication, writing=False, gathered=True)
+            self.dist.barrier()
 
     # ---------------------------------------------------------- the loop
 
@@ -1922,7 +1972,9 @@ class Run:
         return [build_micro(r, a, answer_weight) for r, a in pack["rows"]]
 
     def evaluate(self) -> dict:
-        held = self.dist.broadcast_obj(eval_micros(self.dcfg) if self.dist.rank == 0 else None)
+        if self._held is None:
+            self._held = self.dist.broadcast_obj(eval_micros(self.dcfg) if self.dist.rank == 0 else None)
+        held = self._held
         micros = [build_micro(rows, [0] * len(rows), 1.0, kind=kind) for kind, rows in held]
         out = self.engine.eval_pass(micros) if self.replica == 0 else None
         res = self.dist.broadcast_obj(out, src=self.stages - 1)
@@ -1936,6 +1988,8 @@ class Run:
         result = {k: {"kl": v[0] / max(v[2], 1), "top1": v[1] / max(v[2], 1), "tokens": int(v[2])}
                   for k, v in sums.items()}
         result["all"] = {"kl": tot[0] / max(tot[2], 1), "top1": tot[1] / max(tot[2], 1), "tokens": int(tot[2])}
+        if not tot[2]:
+            result["all"] = {"kl": None, "top1": None, "tokens": 0}
         return result
 
     def train(self, max_steps: int = 0) -> bool:
@@ -2635,6 +2689,8 @@ def main(argv=None) -> int:
         log(json.dumps(res), dist.rank)
         return 0
     if args.gather:
+        if not run.meta["step"]:
+            raise SystemExit("no trained stage C checkpoint to gather")
         run.export(gather=True)
         return 0
     finished = run.train(args.max_steps)
@@ -2645,7 +2701,7 @@ def main(argv=None) -> int:
         log(f"finished at step {run.meta['step']}: {json.dumps(res)}", dist.rank)
         if dist.rank == 0:
             with open(os.path.join(run.out_dir, "eval.json"), "w", encoding="utf-8") as f:
-                json.dump(res, f, indent=1)
+                json.dump({**res, "pipeline_step": run.meta["step"]}, f, indent=1)
     dist.barrier()
     return 0
 

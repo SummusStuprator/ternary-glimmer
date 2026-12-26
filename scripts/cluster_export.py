@@ -20,11 +20,21 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tg.stream import LINEARS, NORMS, TeacherWeights, dequant, unpack_codes
+from tg.stream import (
+    LINEARS,
+    NORMS,
+    TeacherWeights,
+    check_gather,
+    dequant,
+    unpack_codes,
+)
 
 
-def write_final(teacher: str, state: str, run: str) -> dict:
+def write_final(teacher: str, state: str, run: str, *, frozen=()) -> dict:
     from safetensors.torch import save_file
+    snapshot = check_gather(state)
+    if snapshot and not os.path.isfile(os.path.join(state, "final_norm.pt")):
+        raise SystemExit("stage C final_norm.pt is missing")
     weights = TeacherWeights(teacher)
     n_layers = sum(1 for k in weights.where if k.startswith(weights.prefix + "layers.")
                    and k.endswith(".input_layernorm.weight"))
@@ -46,6 +56,8 @@ def write_final(teacher: str, state: str, run: str) -> dict:
                 ternary.append(pre + name + ".weight")
             elif f"{name}.weight" in st:
                 shard[pre + name + ".weight"] = st[f"{name}.weight"].to(torch.bfloat16).contiguous()
+            elif name not in frozen:
+                raise SystemExit(f"{path} lacks {name}. Specify --frozen {name} only for an intentionally omitted teacher linear")
         for name in NORMS:
             shard[pre + name + ".weight"] = st[f"{name}.weight"].to(torch.bfloat16).contiguous()
         fname = f"trained-{i:05d}.safetensors"
@@ -71,9 +83,11 @@ def main(argv=None) -> int:
     ap.add_argument("--state", required=True, help="student state directory (stage B output, or stage A)")
     ap.add_argument("--out", required=True, help="Hugging Face output directory")
     ap.add_argument("--run", default=None, help="where final/ is written (default: <out>-run)")
+    ap.add_argument("--frozen", action="append", choices=LINEARS, default=[],
+                    help="allow this linear to come from the teacher when absent (repeatable)")
     args = ap.parse_args(argv)
     run = args.run or args.out.rstrip("/\\") + "-run"
-    meta = write_final(args.teacher, args.state, run)
+    meta = write_final(args.teacher, args.state, run, frozen=args.frozen)
     print(f"{len(meta['ternary'])} ternary tensors, zero fraction {meta['zero_fraction']:.3f}", flush=True)
     from tg import export
     export.main(["--base", args.teacher, "--run", run, "--out", args.out])

@@ -26,6 +26,7 @@ import json
 import math
 import os
 import random
+import re
 import signal
 import time
 import zlib
@@ -169,10 +170,19 @@ def interleaved_lines(files: list[str]):
             live = still
 
 
-def is_holdout(line: str, every: int) -> bool:
-    """Held out for evaluation, decided by the row's own bytes, so every reader agrees in any
-    order and without parsing the row."""
-    return every > 0 and zlib.crc32(line.strip().encode("utf-8")) % every == 0
+def is_holdout(line: str, every: int, row: dict | None = None) -> bool:
+    """Keep samples and agent cuts together. Use a hash independent of generation sharding."""
+    if every <= 0:
+        return False
+    if row is None:
+        row = json.loads(line)
+    key = row.get("primary_id") or row.get("pack_id") or row.get("id")
+    if key:
+        family = re.sub(r":cut\d*$", "", str(key))
+        value = int.from_bytes(hashlib.blake2b(family.encode(), digest_size=8).digest(), "big")
+    else:
+        value = zlib.crc32(line.strip().encode("utf-8"))
+    return value % every == 0
 
 
 def fit_window(ids: list[int], n: int) -> list[int]:
@@ -198,9 +208,9 @@ def load_calibration(pattern: str, *, tokens: int, max_len: int, seed: int, rank
     by_kind: dict[str, list[list[int]]] = {}
     pool = 0
     for line in interleaved_lines(row_files(pattern)):
-        if is_holdout(line, holdout_every):
-            continue
         row = json.loads(line)
+        if is_holdout(line, holdout_every, row):
+            continue
         ids = row.get("input_ids")
         if not ids or len(ids) < min_len:
             continue
@@ -704,6 +714,8 @@ def train_layer(stack: Stack, i: int, streams: Streams, teacher_gpu: dict | None
     n_long, n_short = dist.min_int(len(longs)), dist.min_int(len(shorts))
     longs, shorts = longs[:n_long], shorts[:n_short]
     steps_per_epoch = n_long + n_short
+    if not steps_per_epoch:
+        raise SystemExit("stage A has no common optimizer steps across ranks")
     epochs = int(get(cfg, "blockap.epochs", 2))
     total = steps_per_epoch * epochs
     target_mode = str(get(cfg, "blockap.target", "asymmetric"))
@@ -842,6 +854,7 @@ def stack_options(cfg: dict) -> dict:
 
 def config_hash(cfg: dict) -> str:
     keys = {k: cfg.get(k) for k in ("quant", "blockap", "seed")}
+    keys["family_split_v1"] = int(get(cfg, "e2eqp.holdout_every", 200))
     return hashlib.sha256(json.dumps(keys, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -912,7 +925,9 @@ def main(argv=None) -> int:
             if json.load(f).get("config") != chash:
                 raise SystemExit(f"{layer0_meta} was written with another config or calibration set; "
                                  "use a fresh state directory")
-    if os.path.isfile(calib_path):
+    # Rank 0 can publish the file between another rank's stat and the barrier.
+    # All local ranks must take the same branch. A needs one shared calibration file.
+    if dist.min_int(int(os.path.isfile(calib_path))):
         saved = torch.load(calib_path, weights_only=True)
         if saved.get("config") != chash:
             raise SystemExit(f"{calib_path} was written with another config; use a fresh state directory")
@@ -950,6 +965,8 @@ def main(argv=None) -> int:
         kinds = s_kinds[dist.rank::dist.world] + l_kinds[dist.rank::dist.world]
     log(f"calibration {calib}: {have} tokens, {len(seqs)} sequences on rank 0 "
         f"({', '.join(f'{k} {kinds.count(k)}' for k in sorted(set(kinds)))})", dist.rank)
+    if not dist.min_int(int(bool(seqs))):
+        raise SystemExit("stage A needs calibration sequences on every rank")
     streams = Streams(seqs, hidden, pin=dist.device.type == "cuda", dtype=stack.dtype)
     for batch in length_batches(streams.lengths, micro):
         rows = [streams.seqs[j] for j in batch]

@@ -13,6 +13,8 @@
 # ROWS_REPO (downloaded into ROWS_DIR). Long-text rows (tg.longtext: code repositories and books in
 # the teacher's chat template, for long-context training) are built once into LONG_DIR, next to the
 # state, so every stage and every resume reads the same ones; LONG_TEXT=0 trains without them.
+# LONG_DOCS_PER_REPO (default 20) is how many stretches each repository gives; the held-out ones are
+# those of a five-stretch build whatever the number.
 # STAGE_ARGS go to the stage's module, e.g. STAGE_ARGS="--layers 4 --set blockap.lr_weights=1e-4" for a
 # short learning-rate trial in its own state folder. Each stage exits 0 when it is finished or was
 # stopped cleanly.
@@ -54,7 +56,7 @@ CONFIG="${CONFIG:-$TG_DIR/configs/cluster.yaml}"
 MODEL_DIR="${MODEL_DIR:-${KRATER_SHARED_DIR:+$KRATER_SHARED_DIR/teacher}}"
 MODEL_DIR="${MODEL_DIR:-/tmp/teacher}"
 TEACHER_REPO="${TEACHER_REPO:-unsloth/Muse-Glimmer-1.5-30B}"
-NGPU="${NGPU:-$(nvidia-smi -L 2>/dev/null | wc -l || echo 1)}"
+NGPU="${NGPU:-$( (nvidia-smi -L 2>/dev/null || true) | wc -l)}"
 [ "$NGPU" -ge 1 ] || NGPU=1
 if [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
     STATE_DIR="${STATE_DIR:-$KRATER_CHECKPOINT_DIR/state}"
@@ -92,7 +94,9 @@ snapshot_download(sys.argv[1], local_dir=sys.argv[2],
 PY
     # the pipeline's rank 0 reads every row and sends each step's to the others: other machines skip them
     rows_here=1
-    case "$STAGE" in pipeline|pipeline-eval|pipeline-gather) [ "${NODE_RANK:-0}" = 0 ] || rows_here=0 ;; esac
+    case "$STAGE" in
+        pipeline|pipeline-eval|pipeline-gather) [ "${RANK:-${NODE_RANK:-0}}" = 0 ] || rows_here=0 ;;
+    esac
     if [ -n "${ROWS_REPO:-}" ] && [ "$rows_here" = 1 ]; then
         log "rows $ROWS_REPO -> $ROWS_DIR"
         "$PYTHON" - "$ROWS_REPO" "$ROWS_DIR" <<'PY'
@@ -103,7 +107,9 @@ PY
     fi
     if [ "$LONG_TEXT" != 0 ] && [ "$rows_here" = 1 ]; then
         log "long text -> $LONG_DIR"
-        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" || log "long text not built; training without it"
+        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" --docs-per-repo "${LONG_DOCS_PER_REPO:-20}" || {
+            log "long text failed; fix the input or explicitly set LONG_TEXT=0 on every node"; exit 2;
+        }
     fi
 fi
 
@@ -138,7 +144,11 @@ fi
 
 # stage C also moves whole files over a gloo group, which picks its interface on its own
 if [ -n "${NCCL_SOCKET_IFNAME:-}" ] && [ -z "${GLOO_SOCKET_IFNAME:-}" ]; then
-    export GLOO_SOCKET_IFNAME="$NCCL_SOCKET_IFNAME"
+    # Gloo needs a real device name. An NCCL exclusion or prefix is not one.
+    nic="${NCCL_SOCKET_IFNAME#=}"
+    if [[ "$nic" =~ ^[[:alnum:]_.:-]+$ ]] && [ -d "/sys/class/net/$nic" ]; then
+        export GLOO_SOCKET_IFNAME="$nic"
+    fi
 fi
 
 # torchrun passes a SIGTERM on to the ranks but kills them 30 seconds later by default; the ranks
@@ -183,11 +193,44 @@ case "$STAGE" in
             [ -f "$src/final_norm.pt" ] || src="$STATE_DIR/e2e"
             [ -f "$src/layer_000.pt" ] || src="$STATE_DIR"
         fi
-        mkdir -p "$OUTPUT_DIR/student"
-        log "copying the student from $src"
-        for f in "$src"/layer_*.pt "$src"/final_norm.pt "$src"/eval.json "$STATE_DIR"/layer_*.json "$run_cfg"; do
-            [ -f "$f" ] && cp "$f" "$OUTPUT_DIR/student/"
+        # A previous export's final norm, metrics or extra layers must never enter a new export.
+        dst="$OUTPUT_DIR/student"
+        [ ! -e "$dst" ] || { log "$dst already exists; choose a fresh OUTPUT_DIR"; exit 2; }
+        expected="${EXPECTED_LAYERS:-52}"
+        [[ "$expected" =~ ^[1-9][0-9]*$ ]] || { log "invalid EXPECTED_LAYERS"; exit 2; }
+        for ((i=0; i<expected; i++)); do
+            printf -v layer 'layer_%03d.pt' "$i"
+            [ -s "$src/$layer" ] || { log "missing or empty $src/$layer"; exit 2; }
         done
+        layers=("$src"/layer_*.pt)
+        [ "${#layers[@]}" -eq "$expected" ] || { log "unexpected layer count in $src"; exit 2; }
+        if [ ! "$src" -ef "$STATE_DIR" ] && [ ! -s "$src/final_norm.pt" ] && [ "${EXPORT_STAGE_A:-0}" != 1 ]; then
+            log "missing final norm in $src (set EXPORT_STAGE_A=1 for a separate A folder)"; exit 2
+        fi
+        # A previous gather may still supply a norm and remote layers after a local save.
+        score="$src/eval.json"
+        if [ -e "$src/pipeline_meta.json" ] || [ "$src" -ef "$STATE_DIR/pipeline" ]; then
+            current=$("$PYTHON" - "$src" <<'PY'
+import json
+import os
+import sys
+from tg.stream import check_gather
+src = sys.argv[1]
+meta = check_gather(src, required=True)
+path = os.path.join(src, "eval.json")
+if os.path.isfile(path):
+    with open(path, encoding="utf-8") as f:
+        print(int(json.load(f).get("pipeline_step") == meta["step"]))
+PY
+            ) || exit 2
+            [ "$current" = 1 ] || score=""
+        fi
+        tmp=$(mktemp -d "$OUTPUT_DIR/.student-XXXXXXXX")
+        log "copying the student from $src"
+        for f in "$src"/layer_*.pt "$src"/final_norm.pt "$score" "$src"/pipeline_meta.json "$STATE_DIR"/layer_*.json "$run_cfg"; do
+            [ -f "$f" ] && cp "$f" "$tmp/"
+        done
+        mv -T "$tmp" "$dst"
         log "done: $(ls "$OUTPUT_DIR/student" | wc -l) files in $OUTPUT_DIR/student" ;;
     *) log "unknown STAGE $STAGE"; exit 2 ;;
 esac

@@ -64,6 +64,9 @@ def test_stretches_are_contiguous_spread_and_disjoint():
         idx = [int(p[1:]) for p, _ in run]
         assert idx == list(range(idx[0], idx[0] + len(idx)))
     assert longtext.stretches(files[:2], chars=10_000, n=3) == []  # too small for one document
+    # Two four-file targets plus a character. Rounding up must not put file 4 on both sides.
+    first, last = longtext.stretches(files[:9], chars=4 * len(longtext.file_block(*files[0])) + 1, n=2)
+    assert not set(first) & set(last)
 
 
 def test_strip_gutenberg():

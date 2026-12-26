@@ -17,6 +17,7 @@ State (scales, norms, optimizer, data cursor) is saved atomically every few minu
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -75,11 +76,16 @@ class Student:
         self.layout = []  # per layer: names of ternary linears, in order
         self.kv = torch.nn.ParameterList()  # with train_kv: k_proj and v_proj, trained in fp32
         self._kv_at = []  # per layer: {name: index in self.kv}
+        digest = hashlib.sha256()
         for i in range(stack.n_layers):
             path = os.path.join(state_dir, f"layer_{i:03d}.pt")
             if not os.path.isfile(path):
                 raise SystemExit(f"stage A is not finished: {path} is missing")
             st = torch.load(path, weights_only=True)
+            for name in sorted(st):
+                if not name.endswith(".latent"):
+                    digest.update(f"{i}/{name}".encode())
+                    digest.update(st[name].detach().cpu().contiguous().view(torch.uint8).numpy())
             names = [n for n in LINEARS if f"{n}.codes" in st]
             self.layout.append(names)
             where = device if codes_on_gpu else "cpu"
@@ -110,6 +116,8 @@ class Student:
         self.final_norm = torch.nn.Parameter(
             torch.load(norm, weights_only=True)["weight"].to(device, torch.float32) if os.path.isfile(norm)
             else stack.norm.weight.detach().clone().float())
+        digest.update(self.final_norm.detach().cpu().contiguous().numpy())
+        self.source_digest = digest.hexdigest()
         self._scale_at, k = [], 0
         for names in self.layout:
             self._scale_at.append(k)
@@ -196,29 +204,63 @@ def seq_len(cfg: dict) -> int:
     return min(int(get(cfg, "e2eqp.max_len", 8192)), int(get(cfg, "e2eqp.micro_tokens", 4096)))
 
 
+def long_windows(pattern: str, cut: int, start: int = 0, *, by_window=False, seed=0):
+    """Visit documents in turn or shuffle all their windows, retaining the first token.
+
+    Keep the small long-text corpus as compact integers. Read each JSON row only once.
+    Align a partial last window to the end of the document for constant batch sizes.
+    """
+    from array import array
+    if cut < 2:
+        raise ValueError("long_max_len must be at least two")
+    docs = [(kind, array("I", ids)) for kind, ids in long_rows(pattern, holdout=False)]
+    width = cut - 1
+    if by_window and docs:
+        # A document can be many times longer than another. Give each window the
+        # same number of visits in C. Only shuffle references, never token arrays.
+        refs = [(i, min(j, max(0, len(ids) - cut)))
+                for i, (_, ids) in enumerate(docs) for j in range(0, len(ids) - 1, width)]
+        rng = random.Random(f"long:{seed}:{start}")
+        while refs:
+            rng.shuffle(refs)
+            for i, at in refs:
+                kind, ids = docs[i]
+                yield kind, [ids[0], *ids[at + 1:at + cut]]
+        return
+    turn = start
+    while docs:
+        for kind, ids in docs:
+            windows = max(1, (len(ids) - 1 + width - 1) // width)
+            at = min((turn % windows) * width, max(0, len(ids) - cut))
+            yield kind, [ids[0], *ids[at + 1:at + cut]]
+        turn += 1
+
+
 def rows(cfg: dict, *, holdout: bool, files: list[str] | None = None):
     """(kind, ids, answer) of generated rows with token ids, all files read in turn (answer: how many
-    of the last ids are the teacher's final answer); a row is held out for
-    evaluation by its own bytes (blockap.is_holdout), so stage A skips the same rows. With
-    e2eqp.long_data, training rows also include long-text rows (their first long_max_len tokens)
-    for long_share of the tokens; those repeat when they run out."""
+    of the last ids are the teacher's final answer). Stage A uses the same family split.
+    With e2eqp.long_data, long_share comes from rotating windows of long documents."""
     short = generated_rows(cfg, holdout=holdout, files=files)
     pattern = get(cfg, "e2eqp.long_data")
     share = float(get(cfg, "e2eqp.long_share", 0.25)) if pattern and not holdout else 0.0
-    if share <= 0:
+    if not 0 <= share < 1:
+        raise ValueError("long_share must be in [0, 1)")
+    if share == 0:
         yield from short
         return
     cut = int(get(cfg, "e2eqp.long_max_len", 32768))
-    longs, n_short, n_long, fresh = long_rows(pattern, holdout=False), 0, 0, True
+    longs = long_windows(pattern, cut, int(get(cfg, "e2eqp.long_start", 0)),
+                         by_window=get(cfg, "e2eqp.long_by_window", False), seed=cfg.get("seed", 0))
+    n_short = n_long = 0
     while True:
         if longs is not None and n_long < share * (n_short + n_long):
             item = next(longs, None)
-            if item is None:  # used up: again from the start, unless there were none at all
-                longs, fresh = (None, True) if fresh else (long_rows(pattern, holdout=False), True)
+            if item is None:
+                if get(cfg, "e2eqp.require_budget", False):
+                    raise SystemExit("long_data contains no long training rows")
+                longs = None
                 continue
-            fresh = False
             kind, ids = item
-            ids = ids[:cut]
             n_long += len(ids)
             yield kind, ids, 0  # no answer: the teacher only reads
             continue
@@ -233,9 +275,9 @@ def generated_rows(cfg: dict, *, holdout: bool, files: list[str] | None = None):
     every, n = int(get(cfg, "e2eqp.holdout_every", 200)), seq_len(cfg)
     src_files = files if files is not None else row_files(get(cfg, "e2eqp.data"))
     for line in interleaved_lines(src_files):
-        if is_holdout(line, every) != holdout:
-            continue
         row = json.loads(line)
+        if is_holdout(line, every, row) != holdout:
+            continue
         ids = row.get("input_ids")
         if ids and len(ids) >= 2:
             seq = fit_window(ids, n)  # keeps the end, so the answer stays whole as far as it fits
@@ -385,7 +427,8 @@ def agree_on_checkpoint(opt, meta: dict, have: bool, dist: Dist) -> dict:
 
 
 def load_ckpt(path: str, student: Student, opt) -> dict:
-    ck = torch.load(path, weights_only=True)
+    # Each rank owns one device. AdamW.load_state_dict will place its moments there.
+    ck = torch.load(path, weights_only=True, map_location="cpu")
     with torch.no_grad():
         for p, v in zip(student.scales, ck["scales"], strict=True):
             p.copy_(v)
@@ -424,6 +467,8 @@ def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
     out["all"] = {"kl": tot[0] / max(tot[2], 1), "top1": tot[1] / max(tot[2], 1), "tokens": int(tot[2])}
     if get(cfg, "e2eqp.long_data"):
         out["long"] = evaluate_long(stack, student, cfg, dist)
+    if not tot[2]:
+        out["all"] = {"kl": None, "top1": None, "tokens": 0}
     return out
 
 
@@ -533,6 +578,8 @@ def probe_sensitivity(stack: Stack, student: Student, cfg: dict, dist: Dist, mod
         return out
 
     base = eval_cached()
+    if not base["all"]["tokens"]:
+        raise SystemExit("sensitivity probe requires held-out tokens")
     base_kl = base["all"]["kl"]
     candidates: list[tuple[str, dict[int, set[str]]]] = []
     if mode == "layers":
@@ -614,6 +661,11 @@ def main(argv=None) -> int:
     if dist.min_int(1 if here else 0) == 0:
         raise SystemExit(f"stage A's layers are missing from {state_dir} "
                          + ("on another machine" if here else "here"))
+    if args.polish and not dist.min_int(int(os.path.isfile(os.path.join(state_dir, "final_norm.pt")))):
+        raise SystemExit("stage D needs the gathered stage C final norm")
+    if args.polish:
+        from .stream import check_gather
+        check_gather(state_dir, required=bool(get(cfg, "e2eqp.require_gather", False)))
     student = Student(stack, state_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)),
                       train_kv=bool(get(cfg, "e2eqp.train_kv", False)),
                       host_tokens=int(get(cfg, "e2eqp.micro_tokens", 4096)))
@@ -626,11 +678,22 @@ def main(argv=None) -> int:
     answer_weight = float(get(cfg, "e2eqp.answer_weight", 1.0))
     base_lrs = [g["lr"] for g in opt.param_groups]
     ckpt_path = os.path.join(out_dir, "e2eqp.pt")
-    meta = {"step": 0, "cursor": 0, "chunk_done": 0, "tokens": 0, "files": None}
+    settings = ("micro_tokens", "max_len", "gen_max_len", "chunk_tokens", "grad_accum", "holdout_every",
+                "long_data", "long_share", "long_max_len", "train_kv")
+    spec = ["family-windows-v1", cfg.get("run_id"), student.source_digest, cfg.get("seed"),
+            {k: get(cfg, "e2eqp." + k) for k in settings}]
+    key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    meta = {"step": 0, "cursor": 0, "chunk_done": 0, "tokens": 0, "files": None, "source": key,
+            "world": dist.world}
     have = os.path.isfile(ckpt_path)
     if have:
         meta = load_ckpt(ckpt_path, student, opt)
     meta = agree_on_checkpoint(opt, meta, have, dist)
+    root_key = dist.broadcast_obj(key)
+    if not dist.min_int(int(meta.get("source") == key == root_key)):
+        raise SystemExit("stage inputs or cursor settings differ; check the parent weights and use a fresh output directory")
+    if not (args.eval_only or args.probe) and not dist.min_int(int(meta.get("world") == dist.world)):
+        raise SystemExit("changing world size invalidates the stage B/D data cursor")
     meta.setdefault("chunk_done", 0)
     meta.setdefault("files", None)
     if meta["step"]:
@@ -660,7 +723,7 @@ def main(argv=None) -> int:
     save_every = 60 * float(get(cfg, "e2eqp.save_every_minutes", 20))
     last_save, t0, tokens0 = time.monotonic(), time.monotonic(), meta["tokens"]
     params = student.params()
-    done = False
+    done = meta["tokens"] >= budget or bool(args.max_steps and meta["step"] >= args.max_steps)
     pending, local_tokens, local_weight = 0, 0, 0.0  # since the last step: micro-batches, tokens, KL weight
     opt.zero_grad(set_to_none=False)
     if not meta["files"]:
@@ -668,9 +731,15 @@ def main(argv=None) -> int:
     seen_files = set(meta.get("seen_files") or meta["files"])
     meta["seen_files"] = sorted(seen_files)
     data = chunks(cfg, dist.rank, dist.world, meta["cursor"], files=meta["files"])
-    while True:
+    while not done:
         item = next(data, None)
-        if item is None and not STOP["flag"]:
+        # Decide together before any broadcast, even when only one rank saw SIGTERM.
+        if not dist.min_int(int(not STOP["flag"])):
+            break
+        available = dist.all_sum(torch.tensor([int(item is not None)], device=dev)).item()
+        if available not in (0, dist.world):
+            raise SystemExit("training data exhausted on only some ranks")
+        if item is None:
             # Pick up any newly generated shards that arrived in ROWS_DIR while training ran
             # (broadcast from rank 0 so every rank switches to the exact same file list).
             fresh = dist.broadcast_obj(
@@ -719,7 +788,8 @@ def main(argv=None) -> int:
             local_weight += n_w
             # every rank runs the same kinds of micro-batch in the same order, so they step
             # together; a long row (as many tokens as several micro-batches) ends its step
-            if pending < accum and not is_long:
+            # The saved cursor must never advance past a partial, unapplied gradient.
+            if pending < accum and not is_long and b_idx + 1 < len(order):
                 continue
             # summed over the ranks, so every rank sees the same count and stops at the same step
             step_tokens = int(dist.all_sum(torch.tensor([local_tokens], dtype=torch.int64, device=dev)).item())
@@ -758,6 +828,12 @@ def main(argv=None) -> int:
         save_ckpt(ckpt_path, student, opt, meta)
     # the signal may reach only one rank: all of them finish (with collectives) or none does
     stopped = dist.min_int(0 if STOP["flag"] else 1) == 0
+    if not stopped and meta["step"] == 0:
+        raise SystemExit("no optimizer steps: check the token rows, holdout and number of ranks")
+    if not stopped and not done:
+        log(f"training data exhausted after {meta['tokens']} of {budget} tokens", dist.rank)
+        if get(cfg, "e2eqp.require_budget", False):
+            raise SystemExit("incomplete token budget; add new immutable shards and resume the checkpoint")
     if done or not stopped:
         if dist.rank == 0:
             student.save_states(state_dir, out_dir)

@@ -28,6 +28,20 @@ NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layerno
          "post_feedforward_layernorm")
 
 
+def check_gather(folder: str, *, required: bool = False) -> dict | None:
+    """Reject partial rank-local exports even when files from an earlier gather still exist."""
+    path = os.path.join(folder, "pipeline_meta.json")
+    if not os.path.isfile(path):
+        if required:
+            raise SystemExit("stage C metadata is missing; run pipeline-gather and copy the metadata too")
+        return None
+    with open(path, encoding="utf-8") as f:
+        state = json.load(f)
+    if state.get("writing") or state.get("gathered") is not True or not state.get("step"):
+        raise SystemExit("incomplete stage C snapshot; run pipeline-gather on the original ranks first")
+    return state
+
+
 def text_config_of(config):
     return getattr(config, "text_config", None) or config
 
