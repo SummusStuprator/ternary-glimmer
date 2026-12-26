@@ -64,6 +64,7 @@ from .blockap import (
     apply_overrides,
     batch_context,
     build_student_layer,
+    content_digest,
     get,
     layer_state,
     log,
@@ -147,11 +148,13 @@ def partition(n_layers: int, stages: int, *, head_cost: float, recompute: list[b
 
 
 def lr_factor(tokens: int, total: int, *, kind: str = "cosine", warmup: int = 0, floor: float = 0.1,
-              decay: int = 0) -> float:
+              decay: int = 0, start: int | None = None, top: float = 1.0) -> float:
     """The learning rate's multiplier after `tokens` of a run of `total`: a linear warmup over
     `warmup` tokens, then cosine to `floor` at `total`, or (wsd) level until `total - decay` and
     1 - sqrt down to `floor` at `total`. With wsd a run of unknown length is ended by setting its
-    total to the tokens done plus `decay`: the rate never jumps, and a longer run stays level."""
+    total to the tokens done plus `decay`: the rate never jumps, and a longer run stays level. A
+    decay planned for a deadline runs from `start` (instead of total - decay), from the multiplier
+    `top` it had there, so shortening one under way keeps the rate where it is."""
     if tokens < warmup:
         return (tokens + 1) / warmup
     if kind == "cosine":
@@ -159,11 +162,18 @@ def lr_factor(tokens: int, total: int, *, kind: str = "cosine", warmup: int = 0,
         return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
     if kind != "wsd":
         raise SystemExit(f"pipeline.schedule must be cosine or wsd, got {kind!r}")
-    t = (tokens - (total - decay)) / max(1, decay)
-    return 1.0 if t <= 0 else floor + (1 - floor) * (1 - math.sqrt(min(1.0, t)))
+    start = total - decay if start is None else start
+    t = (tokens - start) / max(1, total - start)
+    return 1.0 if t < 0 else floor + (top - floor) * (1 - math.sqrt(min(1.0, t)))
 
 
 RATE_AFTER = 900  # seconds of a run before its token rate decides when an end_by deadline starts the decay
+
+
+def run_end(meta: dict, budget: int) -> int:
+    """The tokens the run trains to: its budget, or less when an end_by deadline has set its end."""
+    end = meta.get("end_tokens")
+    return budget if end is None else min(budget, int(end))
 
 
 def parse_end_by(value) -> float | None:
@@ -182,15 +192,23 @@ def parse_end_by(value) -> float | None:
     return when.timestamp()
 
 
-def decay_start(tokens: int, now: float, end_by: float, decay: int, rate: float | None,
-                margin: float = 1.1) -> int | None:
-    """Where a wsd run given the deadline end_by should end: tokens + decay once the tokens it can still
-    train before end_by at `rate` (tokens per second) come to decay x margin, or at once when end_by
-    has passed; None while there is time left or the rate is not known yet."""
-    left = end_by - now
-    if left <= 0 or (rate and rate * left <= decay * margin):
-        return tokens + decay
-    return None
+def plan_end(tokens: int, now: float, end_by: float, rate: float | None, *, decay: int,
+             reserve: float = 0.0, left: int | None = None, margin: float = 1.1) -> int | None:
+    """Where a wsd run must end to have its finished model saved by end_by, or None to go on as
+    planned. `reserve` seconds before end_by are kept for the final save, gather and evaluation;
+    `rate` is the measured speed in tokens per second (None while unknown). Before the decay
+    (left None) it starts once the tokens trainable in the time left come to decay x margin, over
+    only as many tokens as fit when that is less than `decay`. During one (left: its tokens still to
+    go) the end comes closer only when those no longer fit. Once the time is up the run ends at once."""
+    usable = end_by - reserve - now
+    if usable <= 0:
+        return tokens
+    if not rate:
+        return None
+    fit = rate * usable
+    if left is None:
+        return tokens + min(decay, round(fit / margin)) if fit <= decay * margin else None
+    return tokens + round(fit / margin) if fit < left else None
 
 
 def explicit_partition(counts: list[int], n_layers: int, stages: int) -> list[tuple[int, int]]:
@@ -1529,6 +1547,8 @@ def stream_signature(cfg: dict) -> str:
     keys = ("data", "holdout_every", "micro_tokens", "chunk_tokens", "long_data", "long_share")
     spec = ["family-windows-v2", cfg.get("run_id"), cfg.get("seed"), cfg.get("quant"),
             get(cfg, "paths.teacher"), {k: data.get(k) for k in keys}]
+    if data.get("long_data"):  # the documents themselves: a rebuilt corpus that differs cannot resume
+        spec.append(content_digest(data["long_data"]))
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
 
 
@@ -2073,14 +2093,18 @@ class Run:
             pass
 
     def write_eval(self, result: dict) -> None:
-        """Rank 0: the final evaluation beside the gathered layers (a step folder loses DONE meanwhile)."""
-        done = os.path.join(self.out_dir, "DONE")
-        if self.step_root and os.path.exists(done):
-            os.remove(done)
-        with open(os.path.join(self.out_dir, "eval.json"), "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=1)
-        if self.step_root:
-            self.mark_done()
+        """Rank 0: the final evaluation beside the gathered layers, written whole or not at all (the
+        model is finished without it: a failed write leaves the folder and its DONE as they were)."""
+        path = os.path.join(self.out_dir, "eval.json")
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(result, f, indent=1)
+            os.replace(tmp, path)
+        except OSError as e:
+            log(f"could not write {path} ({e}); the gathered model stands without it", self.dist.rank)
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     # ---------------------------------------------------------- the loop
 
@@ -2154,7 +2178,9 @@ class Run:
         last_save = last_export = time.monotonic()
         last_eval = meta["tokens"]
         t_run, tok_run = time.monotonic(), meta["tokens"]
-        while meta["tokens"] < min(budget, meta.get("end_tokens") or budget) and not (max_steps and meta["step"] >= max_steps):
+        reserve = 60 * float(pget(cfg, "end_reserve_minutes", 45))
+        took: dict[str, float] = {}  # seconds the last save, export and evaluation took (the end needs all three)
+        while meta["tokens"] < run_end(meta, budget) and not (max_steps and meta["step"] >= max_steps):
             pack = None
             if self.dist.rank == 0:
                 now = time.monotonic()
@@ -2163,26 +2189,42 @@ class Run:
                 pack["m"] = m_step
                 pack["save"] = now - last_save > save_every
                 pack["export"] = now - last_export > export_every
-                if end_by is not None and meta.get("end_tokens") is None:
+                if end_by is not None:
                     ran = now - t_run
                     rate = (meta["tokens"] - tok_run) / ran if ran >= RATE_AFTER and meta["tokens"] > tok_run else None
-                    pack["end_tokens"] = decay_start(meta["tokens"], time.time(), end_by, decay, rate)
+                    decaying = meta.get("end_tokens") is not None or meta["tokens"] >= budget - decay
+                    pack["end_tokens"] = plan_end(
+                        meta["tokens"], time.time(), end_by, rate, decay=decay,
+                        reserve=max(reserve, 1.5 * sum(took.values())),
+                        left=run_end(meta, budget) - meta["tokens"] if decaying else None)
             pack = self.dist.broadcast_obj(pack)
-            if pack.get("end_tokens") and meta.get("end_tokens") is None:
-                meta["end_tokens"] = int(pack["end_tokens"])  # saved with the checkpoints, so a resumed run keeps it
-                log(f"end_by: the decay starts at {meta['tokens']} tokens and the run ends at {meta['end_tokens']}",
-                    self.dist.rank)
-            end = min(budget, meta.get("end_tokens") or budget)
+            new_end = pack.get("end_tokens")
+            if new_end is not None and int(new_end) < run_end(meta, budget):
+                # saved with the checkpoints, so a resumed run keeps it (and checks it against the time left)
+                top = lr_factor(meta["tokens"], run_end(meta, budget), kind=kind, warmup=warm, floor=floor,
+                                decay=decay, start=meta.get("decay_from"), top=float(meta.get("decay_top", 1.0)))
+                meta.update(end_tokens=int(new_end), decay_from=meta["tokens"], decay_top=top)
+                log(f"end_by: the decay starts at {meta['tokens']} tokens (lr x{top:.3f}) and the run ends at "
+                    f"{meta['end_tokens']}", self.dist.rank)
+            end = run_end(meta, budget)
+            if meta["tokens"] >= end:
+                break  # the deadline has come: the rows just read are not counted, so the cursor stays
             # on a Krater cluster every compact step also has its exact checkpoint, so a restart of the
             # same machines loses nothing
             if pack["save"] or (pack["export"] and self.step_root):
+                t1 = time.monotonic()
                 self.save_full()
                 last_save = time.monotonic()
+                took["save"] = last_save - t1
             if pack["export"]:
+                t1 = time.monotonic()
                 self.export()
                 last_export = time.monotonic()
+                took["export"] = last_export - t1
             if eval_every and meta["tokens"] - last_eval >= eval_every:
+                t1 = time.monotonic()
                 res = self.evaluate()
+                took["eval"] = time.monotonic() - t1
                 log(f"eval at {meta['tokens']} tokens: {json.dumps(res)}", self.dist.rank)
                 last_eval = meta["tokens"]
             if not pack["rows"]:
@@ -2192,7 +2234,7 @@ class Run:
             k = {"tokens": max(sum(mb["tokens"] for mb in micros), 1),
                  "weight": max(sum(mb["n_w"] for mb in micros), 1e-9)}
             factor = lr_factor(meta["tokens"] + k["tokens"] - 1, end, kind=kind, warmup=warm, floor=floor,
-                               decay=decay)
+                               decay=decay, start=meta.get("decay_from"), top=float(meta.get("decay_top", 1.0)))
             if meta.get("rewarm_from") is not None:
                 span = max(rewarm * budget, 1.0)
                 factor *= min(1.0, (meta["tokens"] + k["tokens"] - meta["rewarm_from"]) / span)
@@ -2281,7 +2323,7 @@ class Run:
                     self.dist.rank)
             if meta["step"] % log_every == 0:
                 rate = (meta["tokens"] - tok_run) / max(time.monotonic() - t_run, 1e-9)
-                eta = (min(budget, meta.get("end_tokens") or budget) - meta["tokens"]) / max(rate, 1e-9) / 3600
+                eta = (run_end(meta, budget) - meta["tokens"]) / max(rate, 1e-9) / 3600
                 mem = (torch.cuda.max_memory_allocated(self.dev) / 2 ** 30 if self.dev.type == "cuda" else 0.0)
                 cache = self.model.cache
                 timing = self.gather({"fwd": self.engine.t["fwd"], "bwd": self.engine.t["bwd"],
@@ -2833,7 +2875,9 @@ def main(argv=None) -> int:
         return 0
     if args.gather:
         if not run.meta["step"]:
-            raise SystemExit("no trained stage C checkpoint to gather")
+            raise SystemExit("no trained stage C checkpoint to gather here; to use a stopped run's checkpoints in "
+                             "another job, add every machine's checkpoints of that job as inputs of the stage D or "
+                             "export job, which puts its last whole step together")
         run.export(gather=True)
         return 0
     start = run.meta["step"]

@@ -3,39 +3,75 @@
 A job form's "Inputs from this project" entry job:<id>/checkpoints/ copies that job's checkpoint files
 to KRATER_INPUT_DIR/jobs/<id>/checkpoints/ before the command starts. scripts/cluster_job.sh keeps its
 state in KRATER_CHECKPOINT_DIR/state, so stage A's layers arrive as .../checkpoints/state/layer_*.pt,
-stage B's as .../checkpoints/state/e2e/, stage C's (on a cluster) as .../checkpoints/step-<n>/,
-of which only rank 0's machine holds the gathered model, and stage D's as .../checkpoints/state/polish/.
+stage B's as .../checkpoints/state/e2e/, stage D's as .../checkpoints/state/polish/ and the long-text
+rows built by the first job as .../checkpoints/long/. Stage C on one machine leaves
+.../checkpoints/state/pipeline/; on a cluster every machine leaves .../checkpoints/step-<n>/ with its
+own layers, and only machine 1 holds the whole model, once gathered (find_pipeline puts a stopped
+run's model together from all machines' folders instead).
 
     python -m tg.krater /krater/inputs     # prints what it finds, as JSON
 """
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 
-KINDS = ("latent", "e2e", "pipeline", "polish")  # stage A's folder, B's, C's gathered step, D's
+KINDS = ("latent", "e2e", "polish", "long")  # stage A's folder, B's, D's, the long-text rows
+PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done")
+LAYER = re.compile(r"layer_(\d{3})\.pt")
+
+
+def log(msg: str) -> None:
+    print(f"[tg.krater] {msg}", file=sys.stderr)
+
+
+def read_meta(folder: str) -> dict | None:
+    try:
+        with open(os.path.join(folder, "pipeline_meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        int(meta["step"])
+        return meta
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def gathered_step(folder: str) -> int | None:
     """The step of a finished, gathered stage C folder (DONE written, whole model, not mid-write)."""
-    meta_path = os.path.join(folder, "pipeline_meta.json")
-    if not (os.path.isfile(os.path.join(folder, "DONE")) and os.path.isfile(meta_path)
-            and os.path.isfile(os.path.join(folder, "final_norm.pt"))):
+    meta = read_meta(folder)
+    if not (meta and os.path.isfile(os.path.join(folder, "DONE")) and os.path.isfile(os.path.join(folder, "final_norm.pt"))):
         return None
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            meta = json.load(f)
-        return int(meta["step"]) if meta.get("gathered") and not meta.get("writing") else None
-    except (OSError, ValueError, KeyError, TypeError):
+    return int(meta["step"]) if meta.get("gathered") and not meta.get("writing") else None
+
+
+def finished_step(folder: str) -> int | None:
+    """The step of a finished stage C step folder (step-<n> with DONE, not mid-write), gathered or not."""
+    name = os.path.basename(os.path.normpath(folder))
+    meta = read_meta(folder)
+    if not (meta and re.fullmatch(r"step-[1-9]\d*|step-0", name) and os.path.isfile(os.path.join(folder, "DONE"))):
         return None
+    return int(meta["step"]) if not meta.get("writing") and int(meta["step"]) == int(name[5:]) else None
+
+
+def same_files(pattern: str) -> str:
+    """A hash of the files' names and bytes, to tell copies of one folder from different ones."""
+    h = hashlib.sha256()
+    for path in sorted(glob.glob(pattern)):
+        h.update(os.path.basename(path).encode() + b"\0")
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 24), b""):
+                h.update(block)
+    return h.hexdigest()
 
 
 def find_inputs(root: str, skip=()) -> dict[str, str]:
     """{kind: folder} for each of KINDS that one input job holds; kinds in skip are not looked for.
     A kind found in two jobs is an error: which one is meant can only be said by the job's settings
-    (STAGE_A_DIR, STAGE_B_DIR, PIPELINE_DIR, POLISH_DIR in scripts/cluster_job.sh)."""
+    (STAGE_A_DIR, STAGE_B_DIR, POLISH_DIR, LONG_DIR in scripts/cluster_job.sh). Stage C: find_pipeline."""
     found: dict[str, list[str]] = {k: [] for k in KINDS if k not in skip}
     for ck in sorted(glob.glob(os.path.join(glob.escape(root), "jobs", "*", "checkpoints"))):
         state = os.path.join(ck, "state")
@@ -46,21 +82,94 @@ def find_inputs(root: str, skip=()) -> dict[str, str]:
         polish = os.path.join(state, "polish")
         if "polish" in found and all(os.path.isfile(os.path.join(polish, f)) for f in ("layer_000.pt", "final_norm.pt")):
             found["polish"].append(polish)
-        if "pipeline" in found:
-            steps = {}
-            for name in os.listdir(ck):
-                num = name[5:] if name.startswith("step-") else ""
-                if num.isdigit() and (s := gathered_step(os.path.join(ck, name))) is not None:
-                    steps[s] = os.path.join(ck, name)
-            if steps:
-                found["pipeline"].append(steps[max(steps)])
+        first_long = os.path.join(ck, "long", "long-00.jsonl")
+        if "long" in found and os.path.isfile(first_long) and os.path.getsize(first_long) > 0:
+            found["long"].append(os.path.dirname(first_long))
     out = {}
     for kind, folders in found.items():
+        if kind == "long" and len({same_files(os.path.join(f, "long-*.jsonl")) for f in folders}) == 1:
+            folders = folders[:1]  # the same rows, built once and passed on
         if len(folders) > 1:
             raise SystemExit(f"several inputs hold {kind}: {', '.join(folders)}; name one in the job's settings")
         if folders:
             out[kind] = folders[0]
     return out
+
+
+def stage_c_folders(root: str) -> list[tuple[str, dict]]:
+    """Every finished stage C folder among the inputs: the cluster machines' step folders and a
+    one-machine run's state/pipeline (which has no DONE: its meta says whether it was mid-write)."""
+    out = []
+    for ck in sorted(glob.glob(os.path.join(glob.escape(root), "jobs", "*", "checkpoints"))):
+        for folder in sorted(glob.glob(os.path.join(glob.escape(ck), "step-*"))):
+            if finished_step(folder) is not None:
+                out.append((folder, read_meta(folder)))
+        one = os.path.join(ck, "state", "pipeline")
+        meta = read_meta(one)
+        if meta and not meta.get("writing"):
+            out.append((one, meta))
+    return out
+
+
+def find_pipeline(root: str, dest: str, expected: int | None = None) -> tuple[str | None, bool]:
+    """Stage C's newest whole model among the inputs, and whether any stage C folder is there at all.
+
+    Folders of one step of one run (the same progress in their metadata) are taken together: when
+    they hold every layer from layer_000 on once and the final norm (and `expected` layers if
+    given), they are the model at that step. A single folder holding all of it is returned as it
+    is; otherwise the files are linked (or copied) into dest/step-<n>, so a run stopped before it
+    gathered, on machines that are gone, still yields its last step. Two runs among the inputs are
+    an error: PIPELINE_DIR has to say which."""
+    folders = stage_c_folders(root)
+    groups: dict[str, list[tuple[str, dict]]] = {}
+    for folder, meta in folders:
+        groups.setdefault(json.dumps([meta.get(k) for k in PROGRESS], sort_keys=True), []).append((folder, meta))
+    whole = []
+    for members in groups.values():
+        files: dict[str, str] = {}
+        for folder, _ in members:
+            for name in sorted(os.listdir(folder)):
+                if (LAYER.fullmatch(name) or name == "final_norm.pt") and name not in files:
+                    files[name] = os.path.join(folder, name)
+        layers = sorted(int(LAYER.fullmatch(n).group(1)) for n in files if LAYER.fullmatch(n))
+        if "final_norm.pt" in files and layers and layers == list(range(len(layers))) and (
+                expected is None or len(layers) == expected):
+            whole.append((int(members[0][1]["step"]), members, files))
+        else:
+            missing = sorted(set(range((layers[-1] + 1) if layers else 0)) - set(layers))
+            log(f"stage C step {members[0][1]['step']} in {', '.join(f for f, _ in members)} is incomplete"
+                f" ({len(layers)} layers{', missing ' + str(missing[:8]) if missing else ''}"
+                f"{'' if 'final_norm.pt' in files else ', no final norm'})")
+    if not whole:
+        return None, bool(folders)
+    runs = {m[0][1].get("stream_key") for _, m, _ in whole}
+    if len(runs) > 1:
+        raise SystemExit("the inputs hold stage C of different runs; set PIPELINE_DIR to the one to use")
+    step, members, files = max(whole, key=lambda w: w[0])
+    newer = sorted({int(m[0][1]["step"]) for m in groups.values()} - {w[0] for w in whole})
+    if newer and newer[-1] > step:
+        log(f"stage C steps {newer} are newer but incomplete here; using step {step}")
+    for folder, meta in members:
+        own = all(os.path.dirname(p) == folder for p in files.values())
+        if gathered_step(folder) == step or (own and meta.get("gathered") is True and not meta.get("writing")):
+            log(f"stage C step {step} from {folder}")
+            return folder, True
+    out = os.path.join(dest, f"step-{step}")
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    for name, src in files.items():
+        try:
+            os.symlink(os.path.abspath(src), os.path.join(out, name))
+        except OSError:
+            shutil.copy2(src, os.path.join(out, name))
+    meta = {**members[0][1], "writing": False, "gathered": True, "assembled_from": [f for f, _ in members]}
+    with open(os.path.join(out, "pipeline_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    with open(os.path.join(out, "DONE"), "w", encoding="utf-8"):
+        pass
+    log(f"stage C step {step} put together from {len(members)} folders in {out}")
+    return out, True
 
 
 if __name__ == "__main__":

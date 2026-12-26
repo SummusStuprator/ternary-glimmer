@@ -47,8 +47,8 @@
 # KRATER_NODE_RANK. Stage C's compact result is written on every machine as
 # KRATER_CHECKPOINT_DIR/step-<step>/ with an empty DONE last (the newest two are kept), and a restarted
 # cluster resumes from step-$KRATER_RESUME_STEP, or exactly from /tmp/pipeline-ckpt when every machine
-# still has it. END_BY=2027-01-09T12:00:00Z makes stage C start its learning-rate decay in time to end
-# by then, from its measured speed (pipeline.end_by). Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
+# still has it. END_BY=2027-01-09T12:00:00Z makes stage C start its learning-rate decay in time to have
+# the finished model saved by then, from its measured speed (pipeline.end_by, end_reserve_minutes). Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
 # form under Inputs from this project as job:<id>/checkpoints/ (or set STAGE_A_DIR and STAGE_B_DIR).
 # Stage B and eval take stage A's layers from such an input when their own state has none.
 # STAGE=polish and STAGE=export find stage C's gathered result the same way, from machine 1's
@@ -104,6 +104,7 @@ if [ -z "${ROWS_GLOB:-}" ]; then
         fi
     fi
 fi
+long_given="${LONG_DIR:-}"
 LONG_DIR="${LONG_DIR:-$(dirname "$STATE_DIR")/long}"
 LONG_TEXT="${LONG_TEXT:-1}"
 if [ -n "${KRATER_CHECKPOINT_DIR:-}" ]; then
@@ -162,10 +163,27 @@ from huggingface_hub import snapshot_download
 snapshot_download(sys.argv[1], repo_type="dataset", local_dir=sys.argv[2], allow_patterns=["*.jsonl"])
 PY
     fi
-    if [ "$LONG_TEXT" != 0 ] && [ "$rows_here" = 1 ]; then
+    # the long-text rows are built once, by the first job, and later jobs take them from its checkpoints:
+    # a machine that built them again could skip a source that failed to download and train on
+    # other documents at the same cursor
+    if [ "$LONG_TEXT" != 0 ] && [ -z "$long_given" ] && [ -d "${KRATER_INPUT_DIR:-/nonexistent}/jobs" ]; then
+        found_long=$("$PYTHON" - "$KRATER_INPUT_DIR" <<'PY' | tr -d '\r'
+import sys
+from tg.krater import find_inputs
+print(find_inputs(sys.argv[1], skip={"latent", "e2e", "polish"}).get("long", ""))
+PY
+        )
+        if [ -n "$found_long" ]; then
+            LONG_DIR="$found_long"
+            long_given=1
+            log "long text from $LONG_DIR"
+        fi
+    fi
+    if [ "$LONG_TEXT" != 0 ] && [ "$rows_here" = 1 ] && [ -z "$long_given" ]; then
         log "long text -> $LONG_DIR"
-        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" --docs-per-repo "${LONG_DOCS_PER_REPO:-20}" || {
-            log "long text failed; fix the input or explicitly set LONG_TEXT=0 on every node"; exit 2;
+        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" --docs-per-repo "${LONG_DOCS_PER_REPO:-20}" \
+                ${LONG_ALLOW_MISSING:+--allow-missing} || {
+            log "long text failed; run again, set LONG_ALLOW_MISSING=1 (one machine), or LONG_TEXT=0 on every node"; exit 2;
         }
     fi
 fi
@@ -195,14 +213,41 @@ if os.environ.get("END_BY"):
 if step_root:
     resume = os.environ.get("KRATER_RESUME_STEP", "")
     cfg["pipeline"].update(step_root=step_root, resume_step=int(resume) if resume else None)
-# earlier stages' results: named in the job's settings, else found among the job's inputs
+# earlier stages' results: named in the job's settings, else found among the job's inputs (only the
+# ones this stage uses, so an unrelated input cannot make the choice ambiguous)
 given = {kind: os.environ[var] for kind, var in (("latent", "STAGE_A_DIR"), ("e2e", "STAGE_B_DIR"),
                                                  ("pipeline", "PIPELINE_DIR"), ("polish", "POLISH_DIR"))
          if os.environ.get(var)}
+step_name = os.path.basename(os.path.normpath(given.get("pipeline", "")))
+if step_name.startswith("step-"):
+    from tg.krater import finished_step
+    if finished_step(given["pipeline"]) is None:
+        raise SystemExit(f"PIPELINE_DIR={given['pipeline']} is a step folder without DONE, or still being written")
 inputs = os.environ.get("KRATER_INPUT_DIR", "")
-if inputs and os.path.isdir(os.path.join(inputs, "jobs")):
-    from tg.krater import find_inputs
-    given.update(find_inputs(inputs, skip=set(given)))
+if not os.path.isdir(os.path.join(inputs or "/nonexistent", "jobs")):
+    inputs = ""
+explicit = job_stage == "export" and os.environ.get("EXPORT_FROM")
+uses = {"e2eqp": {"latent"}, "eval": {"latent", "e2e"}, "pipeline": {"latent", "e2e"},
+        "pipeline-eval": {"latent", "e2e"}, "pipeline-gather": {"latent", "e2e"}, "polish": {"pipeline"},
+        "export": set() if explicit else {"polish", "pipeline", "e2e", "latent"}}.get(job_stage, set())
+if inputs:
+    from tg.krater import KINDS, find_inputs, find_pipeline
+    given.update(find_inputs(inputs, skip=set(given) | (set(KINDS) - uses)))
+    if "pipeline" in uses and "pipeline" not in given:
+        expected = os.environ.get("EXPECTED_LAYERS")
+        if not expected and os.path.isfile(os.path.join(teacher, "config.json")):
+            import json
+            with open(os.path.join(teacher, "config.json"), encoding="utf-8") as f:
+                tc = json.load(f)
+            expected = (tc.get("text_config") or tc).get("num_hidden_layers")
+        found, any_c = find_pipeline(inputs, os.path.join(os.path.dirname(ckpt), "pipeline-assembled"),
+                                     int(expected) if expected else None)
+        if found:
+            given["pipeline"] = found
+        elif any_c and (job_stage == "polish" or not (
+                "polish" in given or os.path.isfile(os.path.join(state, "polish", "final_norm.pt")))):
+            raise SystemExit("stage C's inputs hold no whole model at any step (see above); add every machine's "
+                             "checkpoints of that job, or set PIPELINE_DIR")
 own_a = os.path.isfile(os.path.join(state, "layer_000.pt"))
 own_b = os.path.isfile(os.path.join(state, "e2e", "layer_000.pt"))
 if job_stage in ("pipeline", "pipeline-eval", "pipeline-gather"):
@@ -213,8 +258,8 @@ if job_stage in ("pipeline", "pipeline-eval", "pipeline-gather"):
 if job_stage in ("e2eqp", "eval") and not own_a and "latent" in given:
     # stage A's layers from another job; stage B still writes into this job's own state folder
     cfg["paths"].update(state=given["latent"], e2e=os.path.join(state, "e2e"))
-    if job_stage == "eval" and not own_b and "e2e" in given:
-        cfg["paths"]["e2e"] = given["e2e"]  # evaluating does not write there
+if job_stage == "eval" and not own_b and "e2e" in given:
+    cfg["paths"]["e2e"] = given["e2e"]  # stage B's result from another job; evaluating does not write there
 if job_stage in ("polish", "export") and "pipeline" in given:
     cfg["paths"]["pipeline"] = given["pipeline"]
 cfg["inputs"] = given  # for the export below

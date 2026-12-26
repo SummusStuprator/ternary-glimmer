@@ -162,13 +162,22 @@ fi
 
 # Pack mode on the short profile serves the image jobs, so it fetches the projector by default
 # (a shard without one skips its share of them for good). MMPROJ_FILE=none turns it off.
+mmproj_default=""
 if [ -z "$MMPROJ_PATH" ] && [ -z "$MMPROJ_FILE" ] && [ -n "$PACKS_DIR" ] && [ "$PROFILE" = short ]; then
     MMPROJ_FILE="mmproj-${GGUF_FILE%-*.gguf}-Q8_0.gguf"  # Muse-...-30B-Q8_0.gguf -> mmproj-Muse-...-30B-Q8_0.gguf
+    mmproj_default=1
 fi
 if [ "$MMPROJ_FILE" = none ]; then MMPROJ_FILE=""; fi
 if [ -z "$MMPROJ_PATH" ] && [ -n "$MMPROJ_FILE" ] && [ -n "${KRATER_MODEL_DIR:-}" ]; then
+    projectors=()
+    for f in "$KRATER_MODEL_DIR"/mmproj*.gguf; do [ -f "$f" ] && projectors+=("$f"); done
     if [ -f "$KRATER_MODEL_DIR/$MMPROJ_FILE" ]; then
         MMPROJ_PATH="$KRATER_MODEL_DIR/$MMPROJ_FILE"
+    elif [ -n "$mmproj_default" ] && [ "${#projectors[@]}" -eq 1 ]; then
+        MMPROJ_PATH="${projectors[0]}"  # the model's one projector under another name
+        log "using the projector $MMPROJ_PATH"
+    elif [ -n "$mmproj_default" ] && [ "${#projectors[@]}" -gt 1 ]; then
+        log "KRATER_MODEL_DIR holds several projectors and none named $MMPROJ_FILE; set MMPROJ_FILE"; exit 2
     else
         log "the job's model has no $MMPROJ_FILE (add it to Model); fetching it"
     fi

@@ -161,21 +161,40 @@ def test_end_by_deadline():
         pipeline.parse_end_by("next friday")
     import yaml
     assert pipeline.parse_end_by(yaml.safe_load("t: 1970-01-01T00:01:00Z")["t"]) == 60.0
-    d = pipeline.decay_start
-    assert d(500, 0.0, 1000.0, 100, None) is None  # no rate yet: wait
-    assert d(500, 0.0, 1000.0, 100, 0.2) is None  # 200 tokens of time left for a 110-token decay
-    assert d(500, 0.0, 1000.0, 100, 0.11) == 600  # time left for the decay only: it starts now
-    assert d(500, 2000.0, 1000.0, 100, None) == 600  # past the deadline: at once, rate or not
+    d = pipeline.plan_end
+    assert d(500, 0.0, 1000.0, None, decay=100) is None  # no rate yet: wait
+    assert d(500, 0.0, 1000.0, 0.2, decay=100) is None  # 200 tokens of time left for a 110-token decay
+    assert d(500, 0.0, 1000.0, 0.11, decay=100) == 600  # time left for the decay only: it starts now
+    assert d(500, 0.0, 1000.0, 0.055, decay=100) == 550  # less: a shorter decay, with the margin kept
+    assert d(500, 0.0, 1000.0, 0.2, decay=100, reserve=500.0) == 591  # the final save's time is kept
+    assert d(500, 2000.0, 1000.0, None, decay=100) == 500  # past the deadline: the run ends at once
+    assert d(500, 800.0, 1000.0, None, decay=100, reserve=300.0) == 500  # inside the reserve: the same
+    # a decay under way: kept while its tokens fit, brought closer when they no longer do
+    assert d(500, 0.0, 1000.0, 0.11, decay=100, left=100) is None
+    assert d(500, 0.0, 1000.0, 0.055, decay=100, left=100) == 550
+    # 1e9 done, 30 h left at 2,000 tok/s, a 400M decay: only what fits, ending in time
+    end = d(10 ** 9, 0.0, 30 * 3600.0, 2000.0, decay=4 * 10 ** 8, reserve=2700.0)
+    assert end - 10 ** 9 < 2000 * (30 * 3600 - 2700) and end - 10 ** 9 > 1.8e8
+    # shortening a decay under way keeps the learning rate where it is, then takes it to the floor
+    f = pipeline.lr_factor
+    kw = {"kind": "wsd", "warmup": 10, "floor": 0.1, "decay": 400}
+    now = f(1200, 1500, **kw)  # 1100..1500: a quarter of the way down
+    assert 0.1 < now < 1.0
+    assert f(1200, 1300, **kw, start=1200, top=now) == pytest.approx(now)
+    assert f(1300, 1300, **kw, start=1200, top=now) == pytest.approx(0.1)
+    assert f(1250, 1300, **kw, start=1200, top=now) < now
+    assert f(1000, 1500, **kw) == 1.0 and f(1100, 1500, **kw) == 1.0  # level until the decay
 
 
-def test_end_by_ends_the_run_after_one_decay(tiny, tmp_path):
+def test_end_by_past_ends_the_run_at_once(tiny, tmp_path):
     cfg = pipe_cfg(tmp_path, tiny, schedule="wsd", warmup_tokens=100, decay_tokens=1000,
                    end_by="2000-01-01T00:00:00Z")
     out = launch(cfg, 2, "--max-steps", "20")
-    assert "end_by: the decay starts at 0 tokens and the run ends at 1000" in out[0], out[0][-2000:]
+    assert "end_by: the decay starts at 0 tokens (lr x" in out[0] and "the run ends at 0" in out[0], out[0][-2000:]
     with open(tmp_path / "out" / "pipeline_meta.json") as f:
         meta = json.load(f)
-    assert meta["end_tokens"] == 1000 and 1000 <= meta["tokens"] < 1000 + 5 * 128 and meta["step"] < 20
+    assert meta["end_tokens"] == 0 and meta["tokens"] == 0 and meta["step"] == 0
+    assert "finished at step 0" in out[0]  # saved, gathered and evaluated all the same
 
 
 def test_wire_formats():

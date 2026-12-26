@@ -45,7 +45,11 @@ def test_inputs_of_earlier_jobs_are_found(tmp_path):
     gathered(str(c / "step-7"), 7, gathered=False)  # a local snapshot, not the whole model
     found = krater.find_inputs(str(tmp_path))
     assert found == {"latent": str(jobs / "a" / "checkpoints" / "state"),
-                     "e2e": str(jobs / "b" / "checkpoints" / "state" / "e2e"), "pipeline": str(c / "step-3")}
+                     "e2e": str(jobs / "b" / "checkpoints" / "state" / "e2e")}
+    assert krater.find_pipeline(str(tmp_path), str(tmp_path / "x"))[0] is None  # no layers in these folders
+    for name in ("layer_000.pt", "layer_001.pt"):
+        touch(str(c / "step-3" / name), "x")
+    assert krater.find_pipeline(str(tmp_path), str(tmp_path / "x")) == (str(c / "step-3"), True)
     touch(str(jobs / "e" / "checkpoints" / "state" / "polish" / "final_norm.pt"), "x")
     assert krater.find_inputs(str(tmp_path))["polish"] == str(jobs / "e" / "checkpoints" / "state" / "polish")
     touch(str(jobs / "d" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
@@ -63,7 +67,7 @@ def _bash():
     return bash
 
 
-def _launcher(tmp_path, env, *, real_python):
+def _launcher(tmp_path, env, *, real_python, ok=True):
     """scripts/cluster_job.sh with a python that records its arguments; with real_python, the script's
     own inline programs (python -) run for real, so the run config is written."""
     calls = tmp_path / "calls.txt"
@@ -79,7 +83,7 @@ def _launcher(tmp_path, env, *, real_python):
             "KRATER_CHECKPOINT_DIR": str(tmp_path / "ck"), "KRATER_OUTPUT_DIR": str(tmp_path / "o"), **env}
     r = subprocess.run([_bash(), os.path.join(ROOT, "scripts", "cluster_job.sh")], env=full, capture_output=True,
                        text=True, timeout=180, check=False)
-    assert r.returncode == 0, r.stdout + r.stderr
+    assert (r.returncode == 0) == ok, r.stdout + r.stderr
     return (calls.read_text().splitlines() if calls.exists() else []), r.stderr
 
 
@@ -260,7 +264,9 @@ with open(os.path.join(out, "selfgen-%02d.jsonl" % shard), "ab") as f:
 '''
 
 
-def test_gen_node_uses_the_jobs_model_folder(tmp_path):
+@pytest.mark.parametrize("gguf,proj", [("Muse-Glimmer-1.5-30B-Q8_0.gguf", "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"),
+                                       ("teacher.gguf", "mmproj-teacher.gguf")])  # renamed: the one there
+def test_gen_node_uses_the_jobs_model_folder(tmp_path, gguf, proj):
     import shutil
     fwd = lambda p: str(p).replace("\\", "/")
     tg = tmp_path / "tg"
@@ -271,8 +277,8 @@ def test_gen_node_uses_the_jobs_model_folder(tmp_path):
     server.write_text(f'#!/bin/sh\necho "$*" > "{fwd(tmp_path / "server.txt")}"\nexec sleep 30\n', newline="\n")
     server.chmod(0o755)
     model = tmp_path / "model"
-    touch(str(model / "Muse-Glimmer-1.5-30B-Q8_0.gguf"), "GGUF")
-    touch(str(model / "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"), "GGUF")
+    touch(str(model / gguf), "GGUF")
+    touch(str(model / proj), "GGUF")
     (tmp_path / "packs").mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KRATER_", "SHARD", "NUM_SHARDS", "GGUF"))}
     env.update(KRATER_CHECKPOINT_DIR=fwd(tmp_path / "ck"), KRATER_OUTPUT_DIR=fwd(tmp_path / "o"),
@@ -285,8 +291,8 @@ def test_gen_node_uses_the_jobs_model_folder(tmp_path):
                        timeout=60, check=False)
     assert r.returncode == 0, r.stdout + r.stderr
     args = (tmp_path / "server.txt").read_text()
-    assert f"-m {fwd(model)}/Muse-Glimmer-1.5-30B-Q8_0.gguf " in args
-    assert f"--mmproj {fwd(model)}/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf " in args
+    assert f"-m {fwd(model)}/{gguf} " in args
+    assert f"--mmproj {fwd(model)}/{proj} " in args
     assert "fetching" not in r.stdout + r.stderr
     assert not (tmp_path / "cache" / "models" / "Muse-Glimmer-1.5-30B-Q8_0.gguf").exists()
 
@@ -325,3 +331,155 @@ def test_rows_come_from_the_generation_jobs_and_long_text_among_them_stops(tmp_p
         list(e2eqp.generated_rows({"e2eqp": {"data": wrong, "holdout_every": 0}}, holdout=False))
     with pytest.raises(SystemExit, match="long-text rows"):
         blockap.load_calibration(wrong, tokens=10, max_len=64, seed=0, rank=0, world=1, min_len=2)
+
+
+def test_eval_takes_stage_b_from_the_inputs_beside_its_own_stage_a(tmp_path):
+    touch(str(tmp_path / "ck" / "state" / "layer_000.pt"))  # this job ran stage A itself
+    b = tmp_path / "in" / "jobs" / "b2" / "checkpoints" / "state" / "e2e"
+    touch(str(b / "layer_000.pt"))
+    model = tmp_path / "model"
+    touch(str(model / "config.json"), "{}")
+    _launcher(tmp_path, {"STAGE": "eval", "KRATER_INPUT_DIR": str(tmp_path / "in"), "KRATER_MODEL_DIR": str(model)},
+              real_python=True)
+    with open(tmp_path / "ck" / "state" / "cluster-run.yaml", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    assert os.path.samefile(cfg["paths"]["e2e"], b)
+    assert os.path.samefile(cfg["paths"]["state"], tmp_path / "ck" / "state")
+
+
+def c_step(folder, step, layers, *, final=False, tokens=None, key="k", done=True, gathered_=False, text="c"):
+    """One machine's step folder of a stage C run: its layers, the run's progress, DONE last."""
+    for i in layers:
+        touch(os.path.join(folder, f"layer_{i:03d}.pt"), text)
+    if final:
+        touch(os.path.join(folder, "final_norm.pt"), text)
+    meta = {"stream_key": key, "step": step, "tokens": tokens if tokens is not None else 100 * step, "epoch": 0,
+            "cursor": step, "chunk_done": 0, "writing": False, "gathered": gathered_}
+    touch(os.path.join(folder, "pipeline_meta.json"), json.dumps(meta))
+    if done:
+        touch(os.path.join(folder, "DONE"))
+
+
+def test_a_stopped_cluster_runs_last_step_is_put_together_from_every_machine(tmp_path):
+    jobs = tmp_path / "in" / "jobs"
+    m0, m1 = jobs / "c9" / "checkpoints", jobs / "c10" / "checkpoints"  # machine 1's and machine 2's
+    c_step(str(m0 / "step-3"), 3, [0, 1])
+    c_step(str(m1 / "step-3"), 3, [2, 3], final=True)
+    c_step(str(m0 / "step-4"), 4, [0, 1])  # machine 2's step 4 never finished
+    c_step(str(m1 / "step-4"), 4, [2, 3], final=True, done=False)
+    folder, any_c = krater.find_pipeline(str(tmp_path / "in"), str(tmp_path / "asm"), expected=4)
+    assert any_c and folder == str(tmp_path / "asm" / "step-3")
+    assert sorted(os.listdir(folder)) == ["DONE", "final_norm.pt", "layer_000.pt", "layer_001.pt", "layer_002.pt",
+                                          "layer_003.pt", "pipeline_meta.json"]
+    assert krater.gathered_step(folder) == 3
+    from tg.stream import check_gather
+    assert check_gather(folder, required=True)["step"] == 3
+    # a layer count short of the model's is no model
+    assert krater.find_pipeline(str(tmp_path / "in"), str(tmp_path / "asm"), expected=52) == (None, True)
+    # the export takes it (and copies files, not links)
+    _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "4", "KRATER_INPUT_DIR": str(tmp_path / "in")},
+              real_python=True)
+    student = tmp_path / "o" / "student"
+    assert {f"layer_{i:03d}.pt" for i in range(4)} | {"final_norm.pt"} <= set(os.listdir(student))
+    assert not any(os.path.islink(student / n) for n in os.listdir(student))
+    # steps of two different runs: which one is meant must be said
+    c_step(str(jobs / "c11" / "checkpoints" / "step-9"), 9, [0, 1, 2, 3], final=True, key="other")
+    with pytest.raises(SystemExit, match="different runs"):
+        krater.find_pipeline(str(tmp_path / "in"), str(tmp_path / "asm"), expected=4)
+
+
+def test_a_one_machine_stage_c_is_found(tmp_path):
+    one = tmp_path / "in" / "jobs" / "c1" / "checkpoints" / "state" / "pipeline"
+    c_step(str(one), 6, [0, 1], final=True, done=False, gathered_=True)
+    assert krater.find_pipeline(str(tmp_path / "in"), str(tmp_path / "asm"), expected=2) == (str(one), True)
+    # stopped before its end: whole but not gathered, so it is put together as a copy marked whole
+    c_step(str(one), 6, [0, 1], final=True, done=False, gathered_=False)
+    folder, _ = krater.find_pipeline(str(tmp_path / "in"), str(tmp_path / "asm"), expected=2)
+    assert folder == str(tmp_path / "asm" / "step-6") and krater.gathered_step(folder) == 6
+
+
+def test_export_refuses_a_stage_c_input_without_a_whole_model(tmp_path):
+    e2e = tmp_path / "in" / "jobs" / "b2" / "checkpoints" / "state" / "e2e"
+    for name in ("layer_000.pt", "layer_001.pt"):
+        touch(str(e2e / name), "b")
+    c_step(str(tmp_path / "in" / "jobs" / "c9" / "checkpoints" / "step-5"), 5, [0])  # machine 2's folder missing
+    _, err = _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_INPUT_DIR": str(tmp_path / "in")},
+                       real_python=True, ok=False)
+    assert "no whole model" in err and "is incomplete" in err
+    assert not (tmp_path / "o" / "student").exists()
+    # stage D's result beside it is exported all the same, found or named
+    polish = tmp_path / "in" / "jobs" / "d4" / "checkpoints" / "state" / "polish"
+    for name in ("layer_000.pt", "layer_001.pt", "final_norm.pt"):
+        touch(str(polish / name), "d")
+    _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_INPUT_DIR": str(tmp_path / "in")},
+              real_python=True)
+    assert (tmp_path / "o" / "student" / "final_norm.pt").read_text() == "d"
+    _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_INPUT_DIR": str(tmp_path / "in"),
+                         "EXPORT_FROM": str(polish), "KRATER_OUTPUT_DIR": str(tmp_path / "o2")}, real_python=True)
+    assert (tmp_path / "o2" / "student" / "final_norm.pt").read_text() == "d"
+
+
+def test_export_from_is_honoured_among_two_stage_b_inputs(tmp_path):
+    for job, text in (("b1", "one"), ("b2", "two")):
+        for name in ("layer_000.pt", "layer_001.pt", "final_norm.pt"):
+            touch(str(tmp_path / "in" / "jobs" / job / "checkpoints" / "state" / "e2e" / name), text)
+    src = tmp_path / "in" / "jobs" / "b2" / "checkpoints" / "state" / "e2e"
+    _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "KRATER_INPUT_DIR": str(tmp_path / "in"),
+                         "EXPORT_FROM": str(src)}, real_python=True)
+    assert (tmp_path / "o" / "student" / "final_norm.pt").read_text() == "two"
+
+
+def test_a_named_step_folder_without_done_is_refused(tmp_path):
+    step = tmp_path / "in" / "jobs" / "c9" / "checkpoints" / "step-5"
+    c_step(str(step), 5, [0, 1], final=True, done=False, gathered_=True)
+    _, err = _launcher(tmp_path, {"STAGE": "export", "EXPECTED_LAYERS": "2", "PIPELINE_DIR": str(step)},
+                       real_python=True, ok=False)
+    assert "without DONE" in err
+
+
+def test_long_text_is_taken_from_the_first_job(tmp_path):
+    jobs = tmp_path / "in" / "jobs"
+    for job in ("a1", "b2"):  # the same rows passed on twice
+        touch(str(jobs / job / "checkpoints" / "long" / "long-00.jsonl"), '{"input_ids": [1, 2]}\n')
+    assert krater.find_inputs(str(tmp_path / "in"))["long"] == str(jobs / "a1" / "checkpoints" / "long")
+    model = tmp_path / "model"
+    touch(str(model / "config.json"), "{}")
+    calls, _ = _launcher(tmp_path, {"STAGE": "e2eqp", "KRATER_INPUT_DIR": str(tmp_path / "in"), "LONG_TEXT": "1",
+                                      "KRATER_MODEL_DIR": str(model)}, real_python=True)
+    assert not [c for c in calls if "tg.longtext" in c]  # not built again
+    with open(tmp_path / "ck" / "state" / "cluster-run.yaml", encoding="utf-8") as f:
+        long_data = yaml.safe_load(f)["e2eqp"]["long_data"]
+    assert os.path.samefile(os.path.dirname(long_data), jobs / "a1" / "checkpoints" / "long")
+    touch(str(jobs / "b2" / "checkpoints" / "long" / "long-00.jsonl"), '{"input_ids": [3]}\n')  # rebuilt, different
+    with pytest.raises(SystemExit, match="several inputs hold long"):
+        krater.find_inputs(str(tmp_path / "in"))
+
+
+def test_the_long_text_digest_tells_corpora_apart(tmp_path):
+    from tg.blockap import content_digest
+    touch(str(tmp_path / "a" / "long-00.jsonl"), "x")
+    touch(str(tmp_path / "b" / "long-00.jsonl"), "x")
+    same = content_digest(str(tmp_path / "a" / "long-*.jsonl"))
+    assert same == content_digest(str(tmp_path / "b" / "long-*.jsonl")) and content_digest(None) is None
+    touch(str(tmp_path / "b" / "long-00.jsonl"), "y")
+    assert content_digest(str(tmp_path / "b" / "long-*.jsonl")) != same
+
+
+def test_a_score_that_cannot_be_written_leaves_the_step_finished(tmp_path, monkeypatch):
+    run = pipeline.Run.__new__(pipeline.Run)
+    run.out_dir, run.step_root = str(tmp_path), str(tmp_path)
+    run.dist = type("D", (), {"rank": 0})()
+    touch(str(tmp_path / "DONE"))
+    real_open = open
+
+    def full(path, *a, **k):
+        if str(path).endswith(".tmp"):
+            raise OSError(28, "No space left on device")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", full)
+    run.write_eval({"kl": 1.0})
+    monkeypatch.undo()
+    assert (tmp_path / "DONE").exists() and not (tmp_path / "eval.json").exists()
+    run.write_eval({"kl": 1.0, "pipeline_step": 3})
+    assert json.loads((tmp_path / "eval.json").read_text())["pipeline_step"] == 3 and (tmp_path / "DONE").exists()

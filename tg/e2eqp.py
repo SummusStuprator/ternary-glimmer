@@ -35,6 +35,7 @@ from .blockap import (
     advance,
     apply_overrides,
     batch_context,
+    content_digest,
     fit_window,
     generated_row,
     get,
@@ -667,7 +668,17 @@ def main(argv=None) -> int:
     if args.polish:
         from .stream import check_gather
         check_gather(state_dir, required=bool(get(cfg, "e2eqp.require_gather", False)))
-    student = Student(stack, state_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)),
+    # an evaluation of a finished stage B (or D) whose optimizer checkpoint is gone measures the layers
+    # it exported, never stage A's in their place
+    src_dir = state_dir
+    if args.eval_only and os.path.normpath(out_dir) != os.path.normpath(state_dir):
+        exported = int(not os.path.isfile(os.path.join(out_dir, "e2eqp.pt")) and all(
+            os.path.isfile(os.path.join(out_dir, f"layer_{i:03d}.pt")) for i in range(stack.n_layers)))
+        if dist.min_int(exported) != -dist.min_int(-exported):
+            raise SystemExit(f"{out_dir} holds exported layers on some machines only")
+        if exported:
+            src_dir = out_dir
+    student = Student(stack, src_dir, dev, codes_on_gpu=bool(get(cfg, "e2eqp.codes_on_gpu", True)),
                       train_kv=bool(get(cfg, "e2eqp.train_kv", False)),
                       host_tokens=int(get(cfg, "e2eqp.micro_tokens", 4096)))
     lr = float(get(cfg, "e2eqp.lr", 1e-5))
@@ -681,8 +692,12 @@ def main(argv=None) -> int:
     ckpt_path = os.path.join(out_dir, "e2eqp.pt")
     settings = ("micro_tokens", "max_len", "gen_max_len", "chunk_tokens", "grad_accum", "holdout_every",
                 "long_data", "long_share", "long_max_len", "train_kv")
+    long_key = content_digest(get(cfg, "e2eqp.long_data"))
+    if not dist.min_int(int(dist.broadcast_obj(long_key) == long_key)):
+        raise SystemExit("the long-text rows (e2eqp.long_data) differ between machines: build them once and give "
+                         "every machine the same files (LONG_DIR, or the first job's checkpoints as an input)")
     spec = ["family-windows-v1", cfg.get("run_id"), student.source_digest, cfg.get("seed"),
-            {k: get(cfg, "e2eqp." + k) for k in settings}]
+            {k: get(cfg, "e2eqp." + k) for k in settings}] + ([long_key] if long_key else [])
     key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     meta = {"step": 0, "cursor": 0, "chunk_done": 0, "tokens": 0, "files": None, "source": key,
             "world": dist.world}
@@ -714,6 +729,8 @@ def main(argv=None) -> int:
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         res = evaluate(stack, student, cfg, dist)
+        res["evaluated"] = (f"{ckpt_path} at step {meta['step']}" if have else
+                            f"the layers in {src_dir}" + (" (no e2eqp.pt beside them)" if src_dir != state_dir else ""))
         log(json.dumps(res), dist.rank)
         return 0
     micro = int(get(cfg, "e2eqp.micro_tokens", 4096))

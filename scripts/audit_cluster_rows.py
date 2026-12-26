@@ -79,7 +79,8 @@ def audit(pattern, *, micro=4096, every=200, target=3_000_000_000, share=0.20, v
                 stats = {"train_rows": 1, "raw_tokens": len(ids), "kept_tokens": n, "answer_tokens": answer,
                          "kept_answer_tokens": min(n - 1, answer), "cropped": int(n < len(ids)),
                          "cropped_to_bos_and_answer": int(n < len(ids) and answer >= n - 1),
-                         "cut_at_cap": int(row.get("finish") == "length"),
+                         "cut_at_cap": int(row.get("finish") == "length" and (
+                             not row.get("max_tokens") or answer >= int(row["max_tokens"]))),
                          "looping": int(bool(answer) and looping(ids[-answer:]))}
                 counts.update(stats)
                 for k, table in groups.items():

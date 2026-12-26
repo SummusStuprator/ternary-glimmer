@@ -318,7 +318,7 @@ def test_e2eqp_two_ranks_with_uneven_rows_finish_together(tiny, tmp_path, long):
     assert bool(res.get("long")) == long
 
 
-def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path):
+def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path, capsys):
     from tg import e2eqp
     path, _ = tiny
     for k in range(2):
@@ -344,6 +344,14 @@ def test_e2eqp_lowers_kl_and_only_tunes_scales_and_norms(tiny, tmp_path):
         if key.endswith(".codes") or key.endswith(".weight") and "proj" in key:
             assert torch.equal(after[key], v), key  # codes and kept linears never change
     assert any(not torch.equal(after[k], before[k]) for k in after if k.endswith(".scales"))
+    # without its optimizer checkpoint, an evaluation of stage B measures B's exported layers, not A's
+    os.replace(tmp_path / "state" / "e2e" / "e2eqp.pt", tmp_path / "e2eqp.pt.away")
+    capsys.readouterr()
+    assert e2eqp.main(["--config", cfg_path, "--eval-only"]) == 0
+    line = [x for x in capsys.readouterr().out.splitlines() if '"evaluated"' in x][-1]
+    kb = json.loads(line[line.index("{"):])
+    assert "no e2eqp.pt" in kb["evaluated"]
+    assert kb["all"]["kl"] == pytest.approx(k1["all"]["kl"], rel=0.05) and kb["all"]["kl"] < k0["all"]["kl"]
 
 
 def test_cluster_export_matches_streamed_student(tiny, tmp_path):

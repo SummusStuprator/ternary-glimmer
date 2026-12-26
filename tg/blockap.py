@@ -146,6 +146,20 @@ class Dist:
 
 # ------------------------------------------------------------------ calibration data
 
+def content_digest(pattern: str | None) -> str | None:
+    """The bytes of every file matching pattern (by name), hashed: the long-text rows a cursor
+    counts in must be the same documents on every machine and in a resumed run."""
+    if not pattern:
+        return None
+    h = hashlib.sha256()
+    for path in sorted(glob.glob(pattern, recursive=True), key=lambda p: (os.path.basename(p), p)):
+        h.update(os.path.basename(path).encode() + b"\0")
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 24), b""):
+                h.update(block)
+    return h.hexdigest()
+
+
 def row_files(pattern: str) -> list[str]:
     files = sorted(glob.glob(pattern, recursive=True))
     if not files:

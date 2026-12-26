@@ -353,6 +353,9 @@ def main(argv=None) -> int:
     ap.add_argument("--doc-tokens", type=int, default=160_000)
     ap.add_argument("--docs-per-repo", type=int, default=5)
     ap.add_argument("--eval-tokens", type=int, default=1_048_576)
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="keep the rows when a source fails to download (machines that build them apart may "
+                         "then train on different documents)")
     args = ap.parse_args(argv)
     path = os.path.join(args.out, "MANIFEST.json")
     if os.path.isfile(path) and os.path.isfile(os.path.join(args.out, "long-00.jsonl")):
@@ -360,7 +363,7 @@ def main(argv=None) -> int:
             cached = json.load(f)
             requested = json.loads(json.dumps(settings(args.doc_tokens, args.docs_per_repo, args.eval_tokens)))
             if (cached.get("rows") and os.path.getsize(os.path.join(args.out, "long-00.jsonl"))
-                    and cached.get("settings") == requested):
+                    and cached.get("settings") == requested and (args.allow_missing or not cached.get("skipped"))):
                 print(f"long text already built in {args.out}", flush=True)
                 return 0
     from transformers import AutoTokenizer
@@ -368,6 +371,9 @@ def main(argv=None) -> int:
     m = build(tok, args.out, doc_tokens=args.doc_tokens, docs_per_repo=args.docs_per_repo,
               eval_tokens=args.eval_tokens)
     print(f"{m['rows']} long-text rows, {m['tokens']} tokens; {len(m['skipped'])} sources skipped", flush=True)
+    if m["skipped"] and not args.allow_missing:
+        print("sources failed to download (see above); run again, or pass --allow-missing", file=sys.stderr)
+        return 1
     return 0 if m["rows"] else 1
 
 

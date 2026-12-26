@@ -118,9 +118,11 @@ def test_build_writes_rows_holdouts_and_a_manifest_and_skips_what_fails(tmp_path
     assert m["rows"] == len(rows) and m["tokens"] == sum(r["n_tokens"] for r in rows)
     held = list(blockap.long_rows(str(tmp_path / "long-*.jsonl"), holdout=True))
     assert len(held) == sum(r["holdout"] for r in rows)
-    # rebuilt with the same settings: nothing to do
+    # rebuilt with the same settings: nothing to do, once missing sources are accepted (by default a
+    # build that skipped one is built again, so machines that build apart get the same documents)
+    assert m["skipped"]
     assert longtext.main(["--model", "unused", "--out", str(tmp_path), "--doc-tokens", "3000",
-                          "--docs-per-repo", "3", "--eval-tokens", "20000"]) == 0
+                          "--docs-per-repo", "3", "--eval-tokens", "20000", "--allow-missing"]) == 0
 
 
 def test_long_probe_places_the_fact_and_scores_answers(tmp_path, monkeypatch):
