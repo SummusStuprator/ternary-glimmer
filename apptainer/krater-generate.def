@@ -1,0 +1,78 @@
+# The generator container (generate.def) as a Krater definition file. Paste it on the project's page, or:
+#
+#   krater definitions submit PROJECT apptainer/krater-generate.def
+#
+# Krater builds from this text alone: it takes no build arguments and no files of the build machine. So the values are
+# written in, and the code comes from the public repository at one commit. After a change to the code, push it and put
+# the new commit below. The prompt packs aren't in the repository: give them to a job as an input (PACKS_DIR).
+
+# nvidia/cuda:12.8.1-devel-ubuntu24.04
+Bootstrap: docker
+From: nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+Stage: build
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends git cmake build-essential ca-certificates
+    git init -q /src/ternary-glimmer
+    cd /src/ternary-glimmer
+    git fetch -q --depth 1 https://github.com/SummusStuprator/ternary-glimmer 5c9625f1246ea015a4abd09600c108cc22293459
+    git checkout -q FETCH_HEAD
+    git clone --depth 1 --branch b13548 https://github.com/ggml-org/llama.cpp /src/llama.cpp
+    cd /src/llama.cpp
+    # sm_86: RTX 3090. Four compile jobs, because each needs a few GB of memory.
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
+        -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
+        -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
+    cmake --build build --target llama-server llama-batched-bench -j 4
+    git rev-parse HEAD > build/bin/LLAMA_CPP_COMMIT
+
+# nvidia/cuda:12.8.1-runtime-ubuntu24.04
+Bootstrap: docker
+From: nvidia/cuda@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
+Stage: final
+
+%files from build
+    /src/llama.cpp/build/bin/llama-server /opt/llama/llama-server
+    /src/llama.cpp/build/bin/llama-batched-bench /opt/llama/llama-batched-bench
+    /src/llama.cpp/build/bin/LLAMA_CPP_COMMIT /opt/llama/LLAMA_CPP_COMMIT
+    /src/ternary-glimmer/apptainer/requirements.txt /opt/tg/requirements.txt
+    /src/ternary-glimmer/scripts/generate_selfdata.py /opt/tg/scripts/generate_selfdata.py
+    /src/ternary-glimmer/scripts/gen_node.sh /opt/tg/scripts/gen_node.sh
+    /src/ternary-glimmer/scripts/krater_sync.py /opt/tg/scripts/krater_sync.py
+    /src/ternary-glimmer/tg/__init__.py /opt/tg/tg/__init__.py
+    /src/ternary-glimmer/tg/utils.py /opt/tg/tg/utils.py
+    /src/ternary-glimmer/configs /opt/tg/configs
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libgomp1 util-linux
+    rm -rf /var/lib/apt/lists/*
+    python3 -m venv /opt/venv
+    /opt/venv/bin/pip install --no-cache-dir -r /opt/tg/requirements.txt
+    chmod 755 /opt/tg/scripts/gen_node.sh /opt/llama/llama-server /opt/llama/llama-batched-bench
+
+%environment
+    export PATH=/opt/venv/bin:/opt/llama:$PATH
+    export PYTHONPATH=/opt/tg
+    export TG_DIR=/opt/tg
+    export PYTHON=/opt/venv/bin/python
+
+%runscript
+    cd /opt/tg
+    exec /opt/tg/scripts/gen_node.sh "$@"
+
+%test
+    # llama-server itself needs the host driver (--nv), so only the Python side is checked here
+    test -x /opt/llama/llama-server
+    test -x /opt/llama/llama-batched-bench
+    /opt/venv/bin/python -c "import transformers, datasets, yaml; print('python ok')"
+    /opt/venv/bin/python /opt/tg/scripts/krater_sync.py 2>/dev/null || test $? -eq 2
+
+%help
+    Generates distillation data for Ternary Glimmer with the Q8_0 teacher on one machine.
+    See apptainer/README.md in the repository.

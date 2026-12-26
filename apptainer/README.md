@@ -17,6 +17,8 @@ apptainer build generate.sif apptainer/generate.def
 
 The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Whatever `scripts/build_packs.py` wrote to `packs/` is copied to `/opt/tg/packs`, so build the packs first (see "Prompt packs" below). Three build options change these: `--build-arg CUDA_ARCH=89` for other cards, `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release, and `--build-arg JOBS=8` to compile with fewer parallel jobs when the build machine is short of memory.
 
+Krater builds its images from a definition file's text alone, with no build arguments and no files from the build machine. `apptainer/krater-generate.def` and `apptainer/krater-train.def` are these two images in that form. Their values are written in, they take the code from the public repository at one commit, and they leave out the packs, which a job gets as an input (`PACKS_DIR=$KRATER_INPUT_DIR/packs`). After a change to the code, push it and put the new commit in the `git fetch` line of both files.
+
 ## Run one shard per machine
 
 ```bash
