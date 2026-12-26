@@ -41,7 +41,7 @@ Anything after the image name goes to `scripts/generate_selfdata.py`. For exampl
 Instead of one prompt dataset, the generator can work through the prompt packs: about a hundred open datasets (chat and documents in about 40 languages, code, math, science, instruction following, safety, tool calls, agent runs from several harnesses, long documents, charts and scanned pages) turned into jobs by `scripts/build_packs.py`. Each source keeps its own licence, listed in the `MANIFEST.json` and `ATTRIBUTION.md` written next to the packs. Only the prompts are used: the teacher writes every answer, reasoning included, and recorded answers serve only to filter. Build them once, on Modal (streaming, nothing is stored locally but the packs) or on any machine with `datasets`:
 
 ```bash
-modal run --detach scripts/modal_packs.py --tag full   # up to 1.16M jobs into ./packs
+modal run --detach scripts/modal_packs.py --tag full   # up to 1.1M jobs into ./packs
 modal run scripts/modal_packs.py --fetch --tag full     # if this machine slept or lost the connection
 python scripts/build_packs.py --registry configs/packs.yaml --out packs --workers 12 --cache .packs-cache
 ```

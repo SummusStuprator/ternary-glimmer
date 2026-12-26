@@ -629,30 +629,10 @@ sources:
     licence: CC-BY-4.0
 
   # ---- agent harnesses
-  - name: swe_smith_tool
-    hf: SWE-bench/SWE-smith-trajectories
-    config: default
-    split: tool
-    adapter: swe_smith
-    quota: 21000
-    licence: MIT
-
-  - name: swe_smith_xml
-    hf: SWE-bench/SWE-smith-trajectories
-    config: default
-    split: xml
-    adapter: swe_smith
-    quota: 7000
-    licence: MIT
-
-  - name: swe_smith_ticks
-    hf: SWE-bench/SWE-smith-trajectories
-    config: default
-    split: ticks
-    adapter: swe_smith
-    quota: 7000
-    licence: MIT
-
+  # The earlier steps of a recorded run stay in the prompt, so the same rule as
+  # in base.yaml applies: SWE-smith trajectories and AgentTrove are left out,
+  # since the models that wrote all or part of their runs attach conditions to
+  # training on their outputs.
   - name: muse_swe_gym
     hf: Satgoy152/Muse-Glimmer-SWE-Gym-2k
     config: train
@@ -683,14 +663,6 @@ sources:
     split: train
     adapter: hermes_traces
     quota: 10000
-    licence: Apache-2.0
-
-  - name: agent_trove
-    hf: open-thoughts/AgentTrove
-    config: default
-    split: train
-    adapter: agent_trove
-    quota: 20000
     licence: Apache-2.0
 
   - name: mini_coder
