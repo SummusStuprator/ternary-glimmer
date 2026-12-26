@@ -151,6 +151,9 @@ pipeline:                        # stage C (tg.pipeline): every weight end to en
   hidden_layers: []              # e.g. [13, 26, 39]: + hidden_weight x (1 - cosine) at these layers' outputs,
   hidden_weight: 0.0             #   annealed to zero by hidden_anneal_frac of the tokens
   tokens: 3.0e9                  # the schedule's length: about 210 h at 4,000 tok/s; a run may stop and resume
+  end_by: null                   # e.g. 2027-01-09T12:00:00Z (or END_BY in cluster_job.sh): when the tokens left
+                                 #   at the measured speed come to 1.1 x decay_tokens, the decay starts so the
+                                 #   run ends by then; set once, it is kept by checkpoints and steps
   answer_weight: 1.0
   holdout_every: 200
   eval_rows: 64

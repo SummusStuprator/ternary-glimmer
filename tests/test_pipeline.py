@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import functools
 import itertools
+import json
 import math
 import os
 import re
@@ -151,6 +152,30 @@ def test_lr_schedules():
     assert f(now, now + 100) == 1.0 and f(now + 50, now + 100) < 1.0
     with pytest.raises(SystemExit, match="cosine or wsd"):
         pipeline.lr_factor(50, 100, kind="linear")
+
+
+def test_end_by_deadline():
+    assert pipeline.parse_end_by(None) is None and pipeline.parse_end_by(12.5) == 12.5
+    assert pipeline.parse_end_by("1970-01-01T00:01:00Z") == pipeline.parse_end_by("1970-01-01T00:01:00") == 60.0
+    with pytest.raises(SystemExit, match="ISO 8601"):
+        pipeline.parse_end_by("next friday")
+    import yaml
+    assert pipeline.parse_end_by(yaml.safe_load("t: 1970-01-01T00:01:00Z")["t"]) == 60.0
+    d = pipeline.decay_start
+    assert d(500, 0.0, 1000.0, 100, None) is None  # no rate yet: wait
+    assert d(500, 0.0, 1000.0, 100, 0.2) is None  # 200 tokens of time left for a 110-token decay
+    assert d(500, 0.0, 1000.0, 100, 0.11) == 600  # time left for the decay only: it starts now
+    assert d(500, 2000.0, 1000.0, 100, None) == 600  # past the deadline: at once, rate or not
+
+
+def test_end_by_ends_the_run_after_one_decay(tiny, tmp_path):
+    cfg = pipe_cfg(tmp_path, tiny, schedule="wsd", warmup_tokens=100, decay_tokens=1000,
+                   end_by="2000-01-01T00:00:00Z")
+    out = launch(cfg, 2, "--max-steps", "20")
+    assert "end_by: the decay starts at 0 tokens and the run ends at 1000" in out[0], out[0][-2000:]
+    with open(tmp_path / "out" / "pipeline_meta.json") as f:
+        meta = json.load(f)
+    assert meta["end_tokens"] == 1000 and 1000 <= meta["tokens"] < 1000 + 5 * 128 and meta["step"] < 20
 
 
 def test_wire_formats():

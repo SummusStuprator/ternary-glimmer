@@ -163,6 +163,36 @@ def lr_factor(tokens: int, total: int, *, kind: str = "cosine", warmup: int = 0,
     return 1.0 if t <= 0 else floor + (1 - floor) * (1 - math.sqrt(min(1.0, t)))
 
 
+RATE_AFTER = 900  # seconds of a run before its token rate decides when an end_by deadline starts the decay
+
+
+def parse_end_by(value) -> float | None:
+    """pipeline.end_by as Unix seconds: a number, or an ISO 8601 time (UTC when it names no zone)."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    import datetime as dt
+    try:  # YAML reads an unquoted time as a datetime already
+        when = value if isinstance(value, dt.datetime) else dt.datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise SystemExit(f"pipeline.end_by must be an ISO 8601 time such as 2027-01-09T12:00:00Z, got {value!r}") from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return when.timestamp()
+
+
+def decay_start(tokens: int, now: float, end_by: float, decay: int, rate: float | None,
+                margin: float = 1.1) -> int | None:
+    """Where a wsd run given the deadline end_by should end: tokens + decay once the tokens it can still
+    train before end_by at `rate` (tokens per second) come to decay x margin, or at once when end_by
+    has passed; None while there is time left or the rate is not known yet."""
+    left = end_by - now
+    if left <= 0 or (rate and rate * left <= decay * margin):
+        return tokens + decay
+    return None
+
+
 def explicit_partition(counts: list[int], n_layers: int, stages: int) -> list[tuple[int, int]]:
     if len(counts) != stages or sum(counts) != n_layers or min(counts[:-1] or [1]) < 1 or counts[-1] < 0:
         raise SystemExit(f"pipeline.layers must list {stages} layer counts summing to {n_layers}, "
@@ -2101,6 +2131,9 @@ class Run:
         decay = int(float(pget(cfg, "decay_tokens", 0) or 0))
         if kind == "wsd" and not 0 < decay <= budget:
             raise SystemExit("pipeline.schedule wsd needs 0 < decay_tokens <= tokens")
+        end_by = parse_end_by(pget(cfg, "end_by"))
+        if end_by is not None and kind != "wsd":
+            raise SystemExit("pipeline.end_by needs schedule: wsd")
         rewarm = float(pget(cfg, "rewarm_frac", 0.005))
         w_hid0 = float(pget(cfg, "hidden_weight", 0.0))
         anneal = float(pget(cfg, "hidden_anneal_frac", 0.6))
@@ -2121,7 +2154,7 @@ class Run:
         last_save = last_export = time.monotonic()
         last_eval = meta["tokens"]
         t_run, tok_run = time.monotonic(), meta["tokens"]
-        while meta["tokens"] < budget and not (max_steps and meta["step"] >= max_steps):
+        while meta["tokens"] < min(budget, meta.get("end_tokens") or budget) and not (max_steps and meta["step"] >= max_steps):
             pack = None
             if self.dist.rank == 0:
                 now = time.monotonic()
@@ -2130,7 +2163,16 @@ class Run:
                 pack["m"] = m_step
                 pack["save"] = now - last_save > save_every
                 pack["export"] = now - last_export > export_every
+                if end_by is not None and meta.get("end_tokens") is None:
+                    ran = now - t_run
+                    rate = (meta["tokens"] - tok_run) / ran if ran >= RATE_AFTER and meta["tokens"] > tok_run else None
+                    pack["end_tokens"] = decay_start(meta["tokens"], time.time(), end_by, decay, rate)
             pack = self.dist.broadcast_obj(pack)
+            if pack.get("end_tokens") and meta.get("end_tokens") is None:
+                meta["end_tokens"] = int(pack["end_tokens"])  # saved with the checkpoints, so a resumed run keeps it
+                log(f"end_by: the decay starts at {meta['tokens']} tokens and the run ends at {meta['end_tokens']}",
+                    self.dist.rank)
+            end = min(budget, meta.get("end_tokens") or budget)
             # on a Krater cluster every compact step also has its exact checkpoint, so a restart of the
             # same machines loses nothing
             if pack["save"] or (pack["export"] and self.step_root):
@@ -2149,7 +2191,7 @@ class Run:
             m_step = pack["m"]
             k = {"tokens": max(sum(mb["tokens"] for mb in micros), 1),
                  "weight": max(sum(mb["n_w"] for mb in micros), 1e-9)}
-            factor = lr_factor(meta["tokens"] + k["tokens"] - 1, budget, kind=kind, warmup=warm, floor=floor,
+            factor = lr_factor(meta["tokens"] + k["tokens"] - 1, end, kind=kind, warmup=warm, floor=floor,
                                decay=decay)
             if meta.get("rewarm_from") is not None:
                 span = max(rewarm * budget, 1.0)
@@ -2239,7 +2281,7 @@ class Run:
                     self.dist.rank)
             if meta["step"] % log_every == 0:
                 rate = (meta["tokens"] - tok_run) / max(time.monotonic() - t_run, 1e-9)
-                eta = (budget - meta["tokens"]) / max(rate, 1e-9) / 3600
+                eta = (min(budget, meta.get("end_tokens") or budget) - meta["tokens"]) / max(rate, 1e-9) / 3600
                 mem = (torch.cuda.max_memory_allocated(self.dev) / 2 ** 30 if self.dev.type == "cuda" else 0.0)
                 cache = self.model.cache
                 timing = self.gather({"fwd": self.engine.t["fwd"], "bwd": self.engine.t["bwd"],
@@ -2449,6 +2491,8 @@ class Run:
         decay = int(float(pget(cfg, "decay_tokens", 0) or 0))
         if kind == "wsd" and not 0 < decay <= budget:
             raise SystemExit("pipeline.schedule wsd needs 0 < decay_tokens <= tokens")
+        if parse_end_by(pget(cfg, "end_by")) is not None:
+            raise SystemExit("pipeline.end_by works with overlap: false only")
         plan = {"budget": budget, "kind": kind, "decay": decay, "floor": float(pget(cfg, "lr_floor", 0.1)),
                 "warm": max(1, int(float(warm_tok)) if warm_tok else int(budget * float(pget(cfg, "warmup_frac", 0.02)))),
                 "rewarm": float(pget(cfg, "rewarm_frac", 0.005)), "w_hid0": float(pget(cfg, "hidden_weight", 0.0)),

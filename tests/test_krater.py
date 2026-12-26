@@ -1,5 +1,5 @@
 """Krater jobs: earlier stages' results among a job's inputs, the launcher's settings, and stage C's
-step folders on a cluster (written with DONE last, kept three deep, resumed from KRATER_RESUME_STEP)."""
+step folders on a cluster (written with DONE last, kept two deep, resumed from KRATER_RESUME_STEP)."""
 
 import copy
 import json
@@ -100,7 +100,7 @@ def test_a_krater_cluster_job_gets_its_machine_number_step_folders_and_inputs(tm
     touch(str(jobs / "a1" / "checkpoints" / "state" / "layer_000.pt"))
     touch(str(jobs / "b2" / "checkpoints" / "state" / "e2e" / "layer_000.pt"))
     env = {"STAGE": "pipeline", "KRATER_NODE_COUNT": "13", "KRATER_NODE_RANK": "4", "MASTER_ADDR": "10.0.0.5",
-           "MASTER_PORT": "29411", "KRATER_RESUME_STEP": "7", "KRATER_MODEL_DIR": str(model),
+           "MASTER_PORT": "29411", "KRATER_RESUME_STEP": "7", "END_BY": "2027-01-09T12:00:00Z", "KRATER_MODEL_DIR": str(model),
            "KRATER_INPUT_DIR": str(tmp_path / "in"), "KRATER_SHARED_DIR": str(tmp_path / "shared"),
            "KRATER_SHARED_GB": "500"}
     calls, err = _launcher(tmp_path, env, real_python=True)
@@ -112,6 +112,7 @@ def test_a_krater_cluster_job_gets_its_machine_number_step_folders_and_inputs(tm
     same = os.path.samefile
     assert same(cfg["paths"]["teacher"], model)
     assert same(cfg["pipeline"]["step_root"], tmp_path / "ck") and cfg["pipeline"]["resume_step"] == 7
+    assert cfg["pipeline"]["end_by"] == "2027-01-09T12:00:00Z"
     assert cfg["pipeline"]["ckpt_dir"].replace("\\", "/").endswith("pipeline-ckpt")
     assert "shared" not in cfg["pipeline"]["ckpt_dir"]
     assert same(cfg["pipeline"]["latent"], jobs / "a1" / "checkpoints" / "state")

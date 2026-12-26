@@ -47,7 +47,8 @@
 # KRATER_NODE_RANK. Stage C's compact result is written on every machine as
 # KRATER_CHECKPOINT_DIR/step-<step>/ with an empty DONE last (the newest two are kept), and a restarted
 # cluster resumes from step-$KRATER_RESUME_STEP, or exactly from /tmp/pipeline-ckpt when every machine
-# still has it. Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
+# still has it. END_BY=2027-01-09T12:00:00Z makes stage C start its learning-rate decay in time to end
+# by then, from its measured speed (pipeline.end_by). Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
 # form under Inputs from this project as job:<id>/checkpoints/ (or set STAGE_A_DIR and STAGE_B_DIR).
 # Stage B and eval take stage A's layers from such an input when their own state has none.
 # STAGE=polish and STAGE=export find stage C's gathered result the same way, from machine 1's
@@ -189,6 +190,8 @@ cfg.setdefault("pipeline", {})["data"] = rows
 if long_rows:
     cfg["pipeline"]["long_data"] = long_rows
 cfg["pipeline"]["ckpt_dir"] = ckpt
+if os.environ.get("END_BY"):
+    cfg["pipeline"]["end_by"] = os.environ["END_BY"]  # stage C: start the decay so it ends by then
 if step_root:
     resume = os.environ.get("KRATER_RESUME_STEP", "")
     cfg["pipeline"].update(step_root=step_root, resume_step=int(resume) if resume else None)
