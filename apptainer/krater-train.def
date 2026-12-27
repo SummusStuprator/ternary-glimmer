@@ -12,7 +12,7 @@ From: nvidia/cuda@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee35
     rm -rf /var/lib/apt/lists/*
     git init -q /src
     cd /src
-    git fetch -q --depth 1 https://github.com/SummusStuprator/ternary-glimmer 3de364cfd78aef65c1cbb536fc35b2b400e80bdc
+    git fetch -q --depth 1 https://github.com/SummusStuprator/ternary-glimmer 2ac9c005bb48758eea7e25a7a351063084581e4f
     git checkout -q FETCH_HEAD
     mkdir -p /opt/tg/scripts /opt/tg/configs
     cp -r tg /opt/tg/tg
