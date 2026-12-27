@@ -150,7 +150,10 @@ pipeline:                        # stage C (tg.pipeline): every weight end to en
   temperature: 1.0
   hidden_layers: []              # e.g. [13, 26, 39]: + hidden_weight x (1 - cosine) at these layers' outputs,
   hidden_weight: 0.0             #   annealed to zero by hidden_anneal_frac of the tokens
-  tokens: 3.0e9                  # the schedule's length: about 210 h at 4,000 tok/s; a run may stop and resume
+  tokens: 1.0e10                 # the schedule's length, set past what the cluster's days give (2,000 to 4,000
+                                 #   tok/s), so end_by starts the decay; a later run with more days goes on from
+                                 #   the step kept before it (keep_predecay) with this schedule unchanged
+  rewarm_frac: 0.0015            # of tokens (15M): the rate climbs back over these after a fresh optimizer
   end_by: null                   # e.g. 2027-01-09T12:00:00Z (or END_BY in cluster_job.sh): when the finished
                                  #   model must be saved. When the tokens left at the measured speed come to
                                  #   1.1 x decay_tokens the decay starts (shorter when less time is left), a
@@ -163,7 +166,12 @@ pipeline:                        # stage C (tg.pipeline): every weight end to en
   eval_every_tokens: 5.0e7
   save_every_minutes: 30         # exact checkpoint of every rank, on its own disk (PIPE_CKPT_DIR)
   keep_checkpoints: 2
+  exact_checkpoints: false       # fp32 weights and AdamW moments take about 5.5 GB per layer: two of them and
+                                 #   the one being written are about 100 GB on a machine of six layers, more
+                                 #   than a job's disk. Off, a restart goes on from the newest compact step
+                                 #   with a fresh optimizer (rewarm_frac)
+  keep_predecay: true            # Krater cluster: the compact step just before the end_by decay is kept (KEEP)
   keep_steps: 2                  # Krater cluster: compact step-<n>/ folders kept (about 31 GB each, all machines)
-  export_every_minutes: 120      # compact layers (stage A's format) into paths.pipeline, for a moved job
+  export_every_minutes: 60       # compact layers (stage A's format) into paths.pipeline, for a moved job
   export_latent: true            # with int8 latents (0.6 instead of 0.12 GB per layer in the checkpoint store)
   log_every: 1

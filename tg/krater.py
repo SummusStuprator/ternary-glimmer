@@ -22,7 +22,7 @@ import shutil
 import sys
 
 KINDS = ("latent", "e2e", "polish", "long")  # stage A's folder, B's, D's, the long-text rows
-PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files")
+PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files", "long_epoch_base")
 LAYER = re.compile(r"layer_(\d{3})\.pt")
 
 
@@ -109,6 +109,36 @@ def stage_c_folders(root: str) -> list[tuple[str, dict]]:
         if meta and not meta.get("writing"):
             out.append((one, meta))
     return out
+
+
+def kept_step(root: str, step: int, expected: int) -> tuple[dict, dict[str, str]]:
+    """Resolve an explicit pre-decay step from earlier jobs without duplicating tensors."""
+    if not root or step < 1:
+        raise SystemExit("continuation needs inputs and a positive pipeline.carry_step")
+    wanted = {f"layer_{i:03d}.pt" for i in range(expected)} | {"final_norm.pt"}
+    owners, gathered, progress = {}, {}, None
+    pattern = os.path.join(glob.escape(root), "jobs", "*", "checkpoints", f"step-{step}")
+    for folder in sorted(glob.glob(pattern)):
+        if finished_step(folder) != step or not os.path.isfile(os.path.join(folder, "KEEP")):
+            raise SystemExit(f"continuation requires KEEP and DONE in {folder}")
+        meta = read_meta(folder)
+        if not meta or not meta.get("stream_key") or not meta.get("files") or not meta.get("tokens"):
+            raise SystemExit(f"missing progress for continuation in {folder}")
+        if progress is not None and any(meta.get(k) != progress.get(k) for k in PROGRESS):
+            raise SystemExit("continuation inputs have different progress or file lists")
+        progress = meta
+        # A gather strips remote latents. Prefer each owner's own data.
+        index = gathered if meta.get("gathered") else owners
+        for name in sorted(os.listdir(folder)):
+            if not (LAYER.fullmatch(name) or name == "final_norm.pt"):
+                continue
+            if name in index or name not in wanted or not os.path.getsize(os.path.join(folder, name)):
+                raise SystemExit(f"duplicate, extra or empty continuation file: {name}")
+            index[name] = folder
+    sources = {**gathered, **owners}
+    if progress is None or sources.keys() != wanted:
+        raise SystemExit(f"missing continuation files at step {step}: {sorted(wanted - sources.keys())[:5]}")
+    return progress, sources
 
 
 def find_pipeline(root: str, dest: str, expected: int | None = None) -> tuple[str | None, bool]:

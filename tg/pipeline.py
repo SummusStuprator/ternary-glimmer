@@ -71,7 +71,7 @@ from .blockap import (
     row_files,
     stack_options,
 )
-from .e2eqp import chunks, eval_rows, token_weights
+from .e2eqp import WindowCursor, chunks, eval_rows, token_weights
 from .quant import (
     EPS,
     TernaryLinear,
@@ -243,7 +243,7 @@ RESTORED = "<exact checkpoint>"  # init when every parameter comes from the rank
 
 
 def student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, device, *, init: str | None,
-                  latent: str | None):
+                  latent: str | None, require_latents: bool = False):
     """Decoder layer i as a trainable fp32 copy with ternary linears: from the teacher with fitted
     scales, or from a saved state (stage A or B's layer file) with its codes, scales and norms.
     With init RESTORED the values are loaded later, so nothing is fitted or read here."""
@@ -255,6 +255,8 @@ def student_layer(stack: Stack, i: int, teacher_cpu: dict, cfg: dict, device, *,
     if init is None or init == RESTORED:
         return layer, ternary
     st = torch.load(os.path.join(init, f"layer_{i:03d}.pt"), weights_only=True)
+    if require_latents and any(f"{name}.latent" not in st for name in ternary):
+        raise SystemExit(f"missing continuation latents at layer {i}; attach every machine's KEEP folder")
     lat = st
     if not any(k.endswith(".latent") for k in st) and latent:
         path = os.path.join(latent, f"layer_{i:03d}.pt")
@@ -549,7 +551,7 @@ class StageModel:
     """The layers lo..hi-1 of the teacher (frozen bf16) and of the student (trainable fp32)."""
 
     def __init__(self, stack: Stack, lo: int, hi: int, cfg: dict, device, *, first: bool, last: bool,
-                 init: str | None, latent: str | None, cache: bool, host: bool = False):
+                 init: str | dict[str, str] | None, latent: str | None, cache: bool, host: bool = False):
         self.stack, self.device, self.first, self.last = stack, torch.device(device), first, last
         self.idx = list(range(lo, hi))
         self.teacher, self.student, self.ternary = {}, {}, {}
@@ -557,7 +559,9 @@ class StageModel:
         for i in self.idx:
             t_cpu = stack.weights.layer(i)
             self.teacher[i] = stack.teacher_params(i, cpu=t_cpu)
-            layer, tern = student_layer(stack, i, t_cpu, cfg, device, init=init, latent=latent)
+            source = init[f"layer_{i:03d}.pt"] if isinstance(init, dict) else init
+            layer, tern = student_layer(stack, i, t_cpu, cfg, device, init=source, latent=latent,
+                                        require_latents=isinstance(init, dict))
             layer.eval()  # no dropout; gradients flow all the same
             if not train_kept:
                 for name in LINEARS:
@@ -570,7 +574,8 @@ class StageModel:
         self.final_norm = None
         if last:
             w = stack.norm.weight.detach().clone().float()
-            path = None if init in (None, RESTORED) else os.path.join(init, "final_norm.pt")
+            source = init["final_norm.pt"] if isinstance(init, dict) else init
+            path = None if source in (None, RESTORED) else os.path.join(source, "final_norm.pt")
             if path and os.path.isfile(path):
                 w = torch.load(path, weights_only=True)["weight"].float()
             self.final_norm = torch.nn.Parameter(w.to(self.device))
@@ -1548,7 +1553,7 @@ def stream_signature(cfg: dict) -> str:
     spec = ["family-windows-v2", cfg.get("run_id"), cfg.get("seed"), cfg.get("quant"),
             get(cfg, "paths.teacher"), {k: data.get(k) for k in keys}]
     if data.get("long_data"):  # the documents themselves: a rebuilt corpus that differs cannot resume
-        spec.append(content_digest(data["long_data"]))
+        spec.extend(["continuous-windows-v1", content_digest(data["long_data"])])
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
 
 
@@ -1575,11 +1580,17 @@ def micro_stream(dcfg: dict, files: list[str], pos: dict, seed: int):
     from the first with a new shuffle (epoch + 1)."""
     micro = int(get(dcfg, "e2eqp.micro_tokens"))
     epoch, cursor, skip = int(pos["epoch"]), int(pos["cursor"]), int(pos["chunk_done"])
-    dcfg = copy.deepcopy(dcfg)
+    windows = None
+    if get(dcfg, "e2eqp.long_data") and get(dcfg, "e2eqp.long_by_window", False):
+        if epoch and "long_epoch_base" not in pos:
+            raise SystemExit("missing Stage C window cursor for a nonzero epoch")
+        windows = WindowCursor(int(pos.get("long_epoch_base", 0)))
     while True:
-        dcfg["e2eqp"]["long_start"] = epoch
+        # chunks() reads even the skipped rows. Always replay from this epoch's
+        # base, never from the advanced iterator position after a prefetched batch.
+        base = windows.count if windows else 0
         got = False
-        for seqs, answers, nxt in chunks(dcfg, 0, 1, cursor, files=files):
+        for seqs, answers, nxt in chunks(dcfg, 0, 1, cursor, files=files, windows=windows):
             batches = length_batches([len(x) for x in seqs], micro)
             random.Random(f"{seed}:{epoch}:{cursor}").shuffle(batches)
             for j, b in enumerate(batches):
@@ -1588,6 +1599,8 @@ def micro_stream(dcfg: dict, files: list[str], pos: dict, seed: int):
                 got = True
                 after = ({"epoch": epoch, "cursor": cursor, "chunk_done": j + 1} if j + 1 < len(batches)
                          else {"epoch": epoch, "cursor": nxt, "chunk_done": 0})
+                if windows:
+                    after["long_epoch_base"] = base
                 yield [seqs[q] for q in b], [answers[q] for q in b], after
             cursor, skip = nxt, 0
         if not got and cursor == 0 and skip == 0:
@@ -1654,6 +1667,9 @@ def write_status(folder: str, meta: dict, *, writing: bool, gathered: bool) -> N
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({**meta, "writing": writing, "gathered": gathered}, f)
     os.replace(tmp, path)
+
+
+KEEP = "KEEP"  # in a step folder: pruning (keep_steps) leaves it alone
 
 
 def step_dir(root: str, step: int) -> str:
@@ -1737,7 +1753,8 @@ class Run:
         self.meta = {"stream_key": self.stream_key, "step": 0, "tokens": 0, "epoch": 0, "cursor": 0, "chunk_done": 0, "files": None,
                      "rewarm_from": None}
         init, latent, opt_state, values = self.choose_start(lo, hi)
-        log(f"layers per rank {[b - a for a, b in self.parts]}; start: {init or 'teacher'}", self.dist.rank)
+        label = "kept step" if isinstance(init, dict) else init or "teacher"
+        log(f"layers per rank {[b - a for a, b in self.parts]}; start: {label}", self.dist.rank)
         self.model = StageModel(self.stack, lo, hi, cfg, dev, first=self.stage == 0,
                                 last=self.stage == self.stages - 1, init=init, latent=latent,
                                 cache=bool(pget(cfg, "cache_ternary", True)),
@@ -1883,7 +1900,7 @@ class Run:
     # ---------------------------------------------------------- start and resume
 
     def check_progress(self, meta: dict) -> None:
-        progress = tuple(meta.get(k) for k in ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files"))
+        progress = tuple(meta.get(k) for k in ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files", "long_epoch_base"))
         ranks = self.gather(progress)
         if meta.get("stream_key") != self.stream_key or any(x != progress for x in ranks):
             raise SystemExit("stage C checkpoint input settings or rank cursors differ; use fresh state and checkpoint directories")
@@ -1892,7 +1909,27 @@ class Run:
         """(init dir, latent dir, optimizer state, parameter values): the newest full checkpoint every
         rank has; else the pipeline's own output with a fresh optimizer; else stage B or A's output."""
         cfg = self.cfg
+        carry = pget(cfg, "carry_step")
+        if carry is not None and not self.step_root:
+            raise SystemExit("pipeline.carry_step requires a cluster step_root")
+        if carry is not None and self.resume_step is None:
+            from .krater import kept_step
+            root = pget(cfg, "carry_inputs") or os.getenv("KRATER_INPUT_DIR", "")
+            saved, sources = kept_step(root, int(carry), self.n_layers)
+            self.check_progress(saved)
+            same = True
+            if self.dist.rank == 0:
+                same = saved["files"] == row_files(get(data_cfg(cfg), "e2eqp.data"))
+            if not self.dist.min_int(int(same)):
+                raise SystemExit("continuation needs the identical ordered generated files")
+            self.meta.update({k: v for k, v in saved.items() if k not in (
+                "end_tokens", "decay_from", "decay_top", "writing", "gathered")})
+            self.meta["rewarm_from"] = saved["tokens"]
+            log(f"importing KEEP step {carry} at {saved['tokens']} tokens with a fresh optimizer", self.dist.rank)
+            return sources, None, None, None
         mine = ckpt_steps(self.ckpt_dir, self.stage, self.stages, self.rep)
+        if not pget(cfg, "exact_checkpoints", True):
+            mine = {}
         steps = self.gather(sorted(mine))
         common = set(steps[0]).intersection(*map(set, steps[1:]))
         if self.step_root and self.resume_step is not None:
@@ -1959,6 +1996,9 @@ class Run:
             raise SystemExit(f"step-{self.resume_step} holds an unfinished or different step")
         self.check_progress(saved)
         self.meta.update(saved)
+        if os.path.isfile(os.path.join(folder, KEEP)):  # kept before a decay: go on from the level phase
+            for k in ("end_tokens", "decay_from", "decay_top"):
+                self.meta.pop(k, None)
         self.meta["rewarm_from"] = self.meta["tokens"]
         self.drop_full_after(mine, self.resume_step)
         self.out_dir = folder
@@ -2021,7 +2061,7 @@ class Run:
             os.remove(have[old])
         self.dist.barrier()
 
-    def export(self, gather: bool = False) -> None:
+    def export(self, gather: bool = False, keep: bool = False) -> None:
         """Every rank's layers in stage A's format into paths.pipeline, each on its own machine's disk
         (with int8 latents, for resuming). With gather, rank 0's machine also receives the layers of
         the other machines, one file at a time over a CPU group, without latents unless
@@ -2081,10 +2121,14 @@ class Run:
             self.dist.barrier()
         if self.step_root:
             if first_here:
+                if keep:  # before DONE, so a kept step is never seen finished without its mark
+                    with open(os.path.join(self.out_dir, KEEP), "w", encoding="utf-8"):
+                        pass
                 self.mark_done()
-                keep = max(2, int(pget(self.cfg, "keep_steps", 2)))
-                older = sorted(s for s in step_folders(self.step_root) if s < publication["step"])
-                for s in older[:max(0, len(older) - (keep - 1))]:
+                n_keep = max(2, int(pget(self.cfg, "keep_steps", 2)))
+                older = sorted(s for s, path in step_folders(self.step_root).items()
+                               if s < publication["step"] and not os.path.isfile(os.path.join(path, KEEP)))
+                for s in older[:max(0, len(older) - (n_keep - 1))]:
                     shutil.rmtree(step_dir(self.step_root, s), ignore_errors=True)
             self.dist.barrier()
 
@@ -2165,6 +2209,8 @@ class Run:
         aw = float(pget(cfg, "answer_weight", 1.0))
         save_every = 60 * float(pget(cfg, "save_every_minutes", 30))
         export_every = 60 * float(pget(cfg, "export_every_minutes", 120))
+        exact = bool(pget(cfg, "exact_checkpoints", True))
+        keep_predecay = bool(pget(cfg, "keep_predecay", False))
         eval_every = float(pget(cfg, "eval_every_tokens", 0) or 0)
         log_every = int(pget(cfg, "log_every", 1))
         dump = os.environ.get("TG_PIPELINE_DUMP")
@@ -2200,6 +2246,13 @@ class Run:
             pack = self.dist.broadcast_obj(pack)
             new_end = pack.get("end_tokens")
             if new_end is not None and int(new_end) < run_end(meta, budget):
+                if keep_predecay and self.step_root and meta.get("decay_from") is None:
+                    # the last state of the level phase, in a step folder that is never pruned: a later
+                    # run with a larger pipeline.tokens goes on from it (fresh optimizer, rewarm_frac)
+                    self.export(keep=True)
+                    last_export = time.monotonic()
+                    pack["export"] = False
+                    log(f"pipeline.keep_predecay: step-{meta['step']} kept before the decay", self.dist.rank)
                 # saved with the checkpoints, so a resumed run keeps it (and checks it against the time left)
                 top = lr_factor(meta["tokens"], run_end(meta, budget), kind=kind, warmup=warm, floor=floor,
                                 decay=decay, start=meta.get("decay_from"), top=float(meta.get("decay_top", 1.0)))
@@ -2211,7 +2264,7 @@ class Run:
                 break  # the deadline has come: the rows just read are not counted, so the cursor stays
             # on a Krater cluster every compact step also has its exact checkpoint, so a restart of the
             # same machines loses nothing
-            if pack["save"] or (pack["export"] and self.step_root):
+            if exact and (pack["save"] or (pack["export"] and self.step_root)):
                 t1 = time.monotonic()
                 self.save_full()
                 last_save = time.monotonic()
@@ -2596,7 +2649,7 @@ class Run:
                     self.last_eval = meta["tokens"]
                 if "done" in wants:
                     return True  # main saves and exports
-                if "save" in wants or ("export" in wants and self.step_root):
+                if pget(self.cfg, "exact_checkpoints", True) and ("save" in wants or ("export" in wants and self.step_root)):
                     self.save_full()
                     self.last_save, self.served["save"] = time.monotonic(), meta["step"]
                 if "export" in wants:
@@ -2885,7 +2938,8 @@ def main(argv=None) -> int:
     # stopped before a new step: the state it started from is saved already (and on a Krater cluster,
     # writing that step's folder again would only make it be copied and uploaded once more)
     if finished or run.meta["step"] != start:
-        run.save_full()
+        if pget(run.cfg, "exact_checkpoints", True):
+            run.save_full()
         run.export(gather=finished)  # after SIGTERM there is no time to gather; --gather does it later
     if finished:
         res = run.evaluate()

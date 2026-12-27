@@ -24,6 +24,7 @@ import os
 import random
 import signal
 import time
+from dataclasses import dataclass
 
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -206,7 +207,14 @@ def seq_len(cfg: dict) -> int:
     return min(int(get(cfg, "e2eqp.max_len", 8192)), int(get(cfg, "e2eqp.micro_tokens", 4096)))
 
 
-def long_windows(pattern: str, cut: int, start: int = 0, *, by_window=False, seed=0):
+@dataclass
+class WindowCursor:
+    """Stage C window references emitted across generated epochs, including any replayed prefix."""
+    count: int = 0
+
+
+def long_windows(pattern: str, cut: int, start: int = 0, *, by_window=False, seed=0,
+                 windows: WindowCursor | None = None):
     """Visit documents in turn or shuffle all their windows, retaining the first token.
 
     Keep the small long-text corpus as compact integers. Read each JSON row only once.
@@ -222,12 +230,20 @@ def long_windows(pattern: str, cut: int, start: int = 0, *, by_window=False, see
         # same number of visits in C. Only shuffle references, never token arrays.
         refs = [(i, min(j, max(0, len(ids) - cut)))
                 for i, (_, ids) in enumerate(docs) for j in range(0, len(ids) - 1, width)]
-        rng = random.Random(f"long:{seed}:{start}")
+        # A generated epoch can end before the long-text permutation does.
+        # Reconstruct the current pass in O(len(refs)) even after a late restart.
+        cycle, offset = divmod(windows.count, len(refs)) if windows and refs else (start, 0)
         while refs:
-            rng.shuffle(refs)
-            for i, at in refs:
+            order = refs.copy()
+            random.Random(f"long:{seed}:{cycle}").shuffle(order)
+            cycle += 1
+            for index in range(offset, len(order)):
+                i, at = order[index]
+                if windows is not None:
+                    windows.count += 1
                 kind, ids = docs[i]
                 yield kind, [ids[0], *ids[at + 1:at + cut]]
+            offset = 0
         return
     turn = start
     while docs:
@@ -238,7 +254,7 @@ def long_windows(pattern: str, cut: int, start: int = 0, *, by_window=False, see
         turn += 1
 
 
-def rows(cfg: dict, *, holdout: bool, files: list[str] | None = None):
+def rows(cfg: dict, *, holdout: bool, files: list[str] | None = None, windows: WindowCursor | None = None):
     """(kind, ids, answer) of generated rows with token ids, all files read in turn (answer: how many
     of the last ids are the teacher's final answer). Stage A uses the same family split.
     With e2eqp.long_data, long_share comes from rotating windows of long documents."""
@@ -252,7 +268,7 @@ def rows(cfg: dict, *, holdout: bool, files: list[str] | None = None):
         return
     cut = int(get(cfg, "e2eqp.long_max_len", 32768))
     longs = long_windows(pattern, cut, int(get(cfg, "e2eqp.long_start", 0)),
-                         by_window=get(cfg, "e2eqp.long_by_window", False), seed=cfg.get("seed", 0))
+                         by_window=get(cfg, "e2eqp.long_by_window", False), seed=cfg.get("seed", 0), windows=windows)
     n_short = n_long = 0
     while True:
         if longs is not None and n_long < share * (n_short + n_long):
@@ -306,7 +322,8 @@ def eval_rows(cfg: dict) -> list[tuple[str, list[int]]]:
     return out
 
 
-def chunks(cfg: dict, rank: int, world: int, cursor: int, *, files: list[str] | None = None):
+def chunks(cfg: dict, rank: int, world: int, cursor: int, *, files: list[str] | None = None,
+           windows: WindowCursor | None = None):
     """This rank's chunks of training sequences: (sequences, answer lengths, resume cursor).
 
     Every rank reads every row from `cursor` on and cuts the same chunks. Rows longer than a
@@ -334,7 +351,7 @@ def chunks(cfg: dict, rank: int, world: int, cursor: int, *, files: list[str] | 
         return buf, answers
 
     items, first, have, k = [], cursor, [0], cursor - 1  # have[j]: tokens in items[:j]
-    for k, (_kind, ids, answer) in enumerate(rows(cfg, holdout=False, files=files)):
+    for k, (_kind, ids, answer) in enumerate(rows(cfg, holdout=False, files=files, windows=windows)):
         if k < cursor:
             continue
         items.append((ids, answer))

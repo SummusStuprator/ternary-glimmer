@@ -122,7 +122,8 @@ def test_build_writes_rows_holdouts_and_a_manifest_and_skips_what_fails(tmp_path
     # build that skipped one is built again, so machines that build apart get the same documents)
     assert m["skipped"]
     assert longtext.main(["--model", "unused", "--out", str(tmp_path), "--doc-tokens", "3000",
-                          "--docs-per-repo", "3", "--eval-tokens", "20000", "--allow-missing"]) == 0
+                          "--docs-per-repo", "3", "--eval-tokens", "20000", "--allow-missing",
+                          "--pg19-books", "0"]) == 0
 
 
 def test_long_probe_places_the_fact_and_scores_answers(tmp_path, monkeypatch):
@@ -172,3 +173,42 @@ def test_eval_tail_fits_the_limit_keeps_training_text_and_gives_up_on_small_repo
     before = list(small)
     assert longtext.eval_tail(CharTokenizer(), "s", "o/s", "v1", small, 20_000, keep=0) == ([], None)
     assert small == before  # nothing taken when it gives up
+
+
+def test_pg19_books_are_checked_against_their_md5_and_take_one_turn_as_a_source(tmp_path):
+    import base64
+    import hashlib
+
+    def md5(b):
+        return base64.b64encode(hashlib.md5(b).digest()).decode()
+
+    texts = {1: b"First book.\r\n" * 50, 2: b"Second book.\r\n" * 50, 3: b"Third book.\r\n" * 50}
+    pinned = [(1, md5(texts[1]), "One by A"), (2, md5(b"other bytes"), "Two by B"), (3, md5(texts[3]), "Three by C")]
+    archives = {"a": repo(60)}
+
+    def get(url):
+        if "deepmind-gutenberg" in url:
+            return texts[int(url.rsplit("/", 1)[1].split(".")[0])]
+        return archives[url.split("/")[4]]
+
+    m = longtext.build(CharTokenizer(), str(tmp_path), doc_tokens=3000, docs_per_repo=3, eval_tokens=10 ** 9,
+                       repos=[("a", "o/a", "v1", "MIT")], books=[], pg19=pinned, get=get)
+    rows = [json.loads(line) for line in (tmp_path / "long-00.jsonl").read_text().splitlines()]
+    books = [r for r in rows if r["source"] == "pg19"]
+    assert [r["id"] for r in books] == ["long:pg19:1", "long:pg19:3"]  # book 2's bytes differ: skipped
+    assert [s["source"] for s in m["skipped"]] == ["pg19:2"]
+    assert [r["holdout"] for r in books] == [False, True] and (tmp_path / "eval" / "long_pg19_3.txt").is_file()
+    text = "".join(chr(t) for t in books[0]["input_ids"])
+    assert "(One by A)" in text and "\r" not in text
+    # one turn among the sources: a document of each source, then the next ones
+    assert [r["id"] for r in rows][:2] in (["long:a:0", "long:pg19:1"], ["long:pg19:1", "long:a:0"])
+    assert m["settings"]["pg19"][0] == 3 and m["settings"]["version"] == 8
+
+
+def test_exclude_alternate_edition_and_invalidate_cache_on_source_filter_changes(monkeypatch):
+    # other editions of NarrativeQA books (test 5076 and 479, train 5366), found by normalized title
+    assert not {5076, 51840, 479, 49579, 5366, 5373}.intersection(gid for gid, _, _ in longtext.PG19)
+    assert len(longtext.PG19) == 790
+    before = longtext.settings(160000, 100, 1048576, longtext.PG19)
+    monkeypatch.setattr(longtext, "CODE_EXT", longtext.CODE_EXT - {".swift"})
+    assert before != longtext.settings(160000, 100, 1048576, longtext.PG19)

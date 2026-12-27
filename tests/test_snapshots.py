@@ -34,6 +34,28 @@ def test_c_visits_each_window_once_per_pass(tmp_path):
     assert pipeline.data_cfg({})["e2eqp"]["long_by_window"]
 
 
+def test_c_window_order_survives_short_epochs_and_resume(tmp_path, monkeypatch):
+    docs = [[i] * 5 for i in range(10, 18)]
+    p = tmp_path / "long.jsonl"
+    p.write_text("".join(json.dumps({"input_ids": d}) + "\n" for d in docs))
+    cfg = pipeline.data_cfg({"seed": 1234, "pipeline": {"micro_tokens": 5, "long_data": str(p),
+                                                        "long_share": 0.2, "chunk_tokens": 19}})
+    def short(*args, **kwargs):
+        for i in range(7):
+            yield "chat", [i] * 5, 1
+    monkeypatch.setattr(e2eqp, "generated_rows", short)
+    def take(pos, n):
+        return list(itertools.islice(pipeline.micro_stream(cfg, [], pos, 1234), n))
+    seq = take({"epoch": 0, "cursor": 0, "chunk_done": 0}, 72)
+    longs = [r for batch, _, _ in seq for r in batch if r[0] >= 10]
+    assert len(longs) == 16
+    assert sorted(longs[:8]) == sorted(longs[8:]) == docs
+    for i, (_, _, after) in enumerate(seq[:-1]):
+        assert take(after, 71 - i) == seq[i + 1:]
+    with pytest.raises(SystemExit, match="missing Stage C window cursor"):
+        take({"epoch": 1, "cursor": 0, "chunk_done": 0}, 1)
+
+
 def test_training_does_not_consume_the_old_holdout_at_larger_caps():
     for n in (54, 91, 128, 207):
         files = [(f"{j:03}.py", "a" * (41 + 17 * (j % 7))) for j in range(n)]

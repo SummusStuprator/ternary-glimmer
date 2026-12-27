@@ -16,8 +16,9 @@
 # else from the generation jobs added as inputs (job:<id>/outputs/). ROWS_GLOB overrides all three. Long-text rows (tg.longtext: code repositories and books in
 # the teacher's chat template, for long-context training) are built once into LONG_DIR, next to the
 # state, so every stage and every resume reads the same ones; LONG_TEXT=0 trains without them.
-# LONG_DOCS_PER_REPO (default 20) is how many stretches each repository gives; the held-out ones are
-# those of a five-stretch build whatever the number.
+# LONG_DOCS_PER_REPO (default 100: the smaller repositories whole, about 200M tokens of code) is how many stretches
+# each repository gives; the held-out ones are those of a five-stretch build whatever the number. The
+# PG-19 books pinned in tg/pg19_books.py (about 110M tokens) are added as well.
 # STAGE_ARGS go to the stage's module, e.g. STAGE_ARGS="--layers 4 --set blockap.lr_weights=1e-4" for a
 # short learning-rate trial in its own state folder. Each stage exits 0 when it is finished or was
 # stopped cleanly.
@@ -181,7 +182,7 @@ PY
     fi
     if [ "$LONG_TEXT" != 0 ] && [ "$rows_here" = 1 ] && [ -z "$long_given" ]; then
         log "long text -> $LONG_DIR"
-        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" --docs-per-repo "${LONG_DOCS_PER_REPO:-20}" \
+        "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" --docs-per-repo "${LONG_DOCS_PER_REPO:-100}" \
                 $([ "${LONG_ALLOW_MISSING:-0}" != 0 ] && echo --allow-missing) || {
             log "long text failed; run again, set LONG_ALLOW_MISSING=1 (one machine), or LONG_TEXT=0 on every node"; exit 2;
         }

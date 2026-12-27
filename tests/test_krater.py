@@ -227,6 +227,68 @@ def test_stage_c_on_a_krater_cluster_writes_step_folders_and_resumes_from_them(t
     assert codes != [0, 0] and "lacks DONE" in "".join(out)
 
 
+def test_without_exact_checkpoints_a_cluster_keeps_the_step_before_the_decay(tiny, tmp_path):  # noqa: F811
+    base = pipe_cfg(tmp_path, tiny, export_every_minutes=0, save_every_minutes=0, exact_checkpoints=False,
+                    keep_predecay=True, schedule="wsd", warmup_tokens=10, decay_tokens=10 ** 5)
+    _run(_machines(tmp_path, base), "--max-steps", "2")
+    for r in range(2):
+        assert sorted(pipeline.step_folders(str(tmp_path / f"ck{r}"))) == [1, 2]
+        full = tmp_path / f"full{r}"
+        assert not full.exists() or not os.listdir(full)  # no fp32 weights or moments on the job's disk
+    # the deadline has come: step-2 is kept as it was before the decay, then the run ends
+    out = _run(_machines(tmp_path, base, resume_step=2, end_by="2000-01-01T00:00:00Z"))
+    assert "step-2 kept before the decay" in out[0], out[0][-2000:]
+    for r in range(2):
+        assert (tmp_path / f"ck{r}" / "step-2" / pipeline.KEEP).is_file()
+    # a later run with more time goes on from the kept step at the level rate, and pruning leaves it
+    out = _run(_machines(tmp_path, base, resume_step=2), "--max-steps", "5")
+    assert "resuming at step 2 from step-2; the optimizer starts afresh" in out[0], out[0][-2000:]
+    for r in range(2):
+        assert sorted(pipeline.step_folders(str(tmp_path / f"ck{r}"))) == [2, 4, 5]
+
+
+def test_fresh_cluster_imports_kept_shards(tiny, tmp_path):  # noqa: F811
+    import shutil
+    base = pipe_cfg(tmp_path, tiny, exact_checkpoints=False, keep_predecay=True,
+                    schedule="wsd", warmup_tokens=10, decay_tokens=100000)
+    _run(_machines(tmp_path, base), "--max-steps", "2")
+    _run(_machines(tmp_path, base, resume_step=2, end_by="2000-01-01T00:00:00Z"))
+    inputs = tmp_path / "inputs"
+    for r in range(2):
+        source = tmp_path / f"ck{r}" / "step-2"
+        shutil.copytree(source, inputs / "jobs" / f"j{r}" / "checkpoints" / "step-2")
+    old_meta, files = krater.kept_step(str(inputs), 2, 8)
+    assert files["layer_007.pt"].endswith(os.path.join("j1", "checkpoints", "step-2"))
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    paths = _machines(fresh, base, init="e2e", carry_step=2, carry_inputs=str(inputs), layers=[4, 4])
+    out = _run(paths, "--max-steps", "3")
+    assert "importing KEEP step 2" in out[0]
+    for r in range(2):
+        m = json.loads((fresh / f"ck{r}" / "step-3" / "pipeline_meta.json").read_text())
+        assert m["tokens"] > m["rewarm_from"] == old_meta["tokens"]
+        assert "end_tokens" not in m
+        assert (inputs / "jobs" / f"j{r}" / "checkpoints" / "step-2" / "KEEP").exists()
+
+
+def test_carry_requires_a_complete_and_matching_saved_step(tmp_path):
+    a, b = [tmp_path / "jobs" / name / "checkpoints" / "step-8" for name in ("a", "b")]
+    for i, folder in enumerate((a, b)):
+        c_step(str(folder), 8, [i], final=i == 1)
+        path = folder / "pipeline_meta.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "files": ["row-0.jsonl"]}))
+    with pytest.raises(SystemExit, match="KEEP"):
+        krater.kept_step(str(tmp_path), 8, 2)
+    for folder in (a, b):
+        (folder / "KEEP").touch()
+    with pytest.raises(SystemExit, match="missing continuation"):
+        krater.kept_step(str(tmp_path), 8, 3)
+    meta = b / "pipeline_meta.json"
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), "files": ["other.jsonl"]}))
+    with pytest.raises(SystemExit, match="different progress"):
+        krater.kept_step(str(tmp_path), 8, 2)
+
+
 def test_step_folder_names_have_no_leading_zeros(tmp_path):
     for name in ("step-7", "step-007", "step-x", "step-", "other"):
         os.makedirs(tmp_path / name)

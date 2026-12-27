@@ -8,8 +8,8 @@ chat template (rendered by its tokenizer, as an agent sees a large tool result o
 file). No answer is generated: both stages take their targets from the teacher's forward pass, so
 these rows cost no generation at all.
 
-Sources are permissively licensed repositories at pinned tags and Project Gutenberg books, fetched
-from their public hosts. Repositories used by software-engineering benchmarks (SWE-bench and its
+Sources are permissively licensed repositories at pinned tags, Project Gutenberg books, and the
+PG-19 books pinned in tg.pg19_books (checked against their MD5), fetched from their public hosts. Repositories used by software-engineering benchmarks (SWE-bench and its
 multilingual and Java variants, Multi-SWE-bench) are left out so that no benchmark repository is
 seen in training. A repository becomes several documents: its source files in path order (as a
 directory is read), cut into contiguous stretches of about `doc_tokens` tokens, taken evenly from
@@ -24,6 +24,7 @@ Rows: {"id", "kind": "long_code" | "long_book", "source", "licence", "holdout", 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -34,6 +35,9 @@ import sys
 import tarfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+from tg.pg19_books import PG19
 
 # (name, repository, tag, licence). Not: SWE-bench (django, scikit-learn, sympy, matplotlib,
 # astropy, requests, flask, pytest, sphinx, xarray, pylint, seaborn), SWE-bench Multilingual and
@@ -57,6 +61,18 @@ REPOS = [
     ("rails", "rails/rails", "v8.0.1", "MIT"),
     ("regex", "rust-lang/regex", "1.11.1", "MIT OR Apache-2.0"),
     ("hyper", "hyperium/hyper", "v1.5.2", "MIT"),
+    # large projects, each a sample of about 100 stretches over its whole tree (LONG_DOCS_PER_REPO)
+    ("llvm", "llvm/llvm-project", "llvmorg-19.1.6", "Apache-2.0 WITH LLVM-exception"),
+    ("v8", "v8/v8", "13.1.201.22", "BSD-3-Clause"),
+    ("rust", "rust-lang/rust", "1.83.0", "MIT OR Apache-2.0"),
+    ("dotnet-runtime", "dotnet/runtime", "v9.0.0", "MIT"),
+    ("godot", "godotengine/godot", "4.3-stable", "MIT"),
+    ("kubernetes", "kubernetes/kubernetes", "v1.32.0", "Apache-2.0"),
+    ("pytorch", "pytorch/pytorch", "v2.5.1", "BSD-3-Clause"),
+    ("swift", "swiftlang/swift", "swift-6.0.3-RELEASE", "Apache-2.0"),
+    ("otp", "erlang/otp", "OTP-27.2", "Apache-2.0"),
+    ("elixir", "elixir-lang/elixir", "v1.17.3", "Apache-2.0"),
+    ("zig", "ziglang/zig", "0.13.0", "MIT"),
 ]
 # Project Gutenberg ebook numbers (public domain in the US): long novels, two not in English
 BOOKS = [
@@ -67,6 +83,8 @@ BOOKS = [
 EVAL_1M = ("cpython", "go", "postgres", "guava")  # sources that also give a ~1M-token document
 HOLDOUT_BOOKS = ("middlemarch", "bleak-house")
 GUTENBERG_HOSTS = ("www.gutenberg.org", "gutenberg.pglaf.org")  # the site, then its main mirror
+PG19_URL = "https://storage.googleapis.com/deepmind-gutenberg/train/{}.txt"  # the dataset's public bucket
+PG19_LICENCE = "public domain (Project Gutenberg, via PG-19)"
 EVAL_ROOM = 16384  # tokens a 1M evaluation document leaves free for a question and an answer
 
 
@@ -75,7 +93,8 @@ def room(eval_tokens: int) -> int:
 
 CODE_EXT = {".py", ".pyi", ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".go", ".rs", ".ts", ".tsx", ".js",
             ".jsx", ".mjs", ".java", ".kt", ".cs", ".rb", ".php", ".jl", ".lua", ".sql", ".sh", ".md",
-            ".rst", ".toml", ".yaml", ".yml", ".cmake", ".mk", ".tcl", ".y", ".l", ".pl", ".pm", ".erb"}
+            ".rst", ".toml", ".yaml", ".yml", ".cmake", ".mk", ".tcl", ".y", ".l", ".pl", ".pm", ".erb",
+            ".swift", ".zig", ".ex", ".exs", ".erl", ".hrl"}
 CODE_NAMES = {"Makefile", "CMakeLists.txt", "Dockerfile", "README", "LICENSE", "configure.ac"}
 SKIP_DIRS = {"vendor", "third_party", "thirdparty", "node_modules", "testdata", "dist", "build", ".git",
              "__snapshots__", "fixtures", "external", "deps"}
@@ -83,7 +102,8 @@ LANG = {".py": "python", ".pyi": "python", ".c": "c", ".h": "c", ".cc": "cpp", "
         ".cxx": "cpp", ".go": "go", ".rs": "rust", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript",
         ".jsx": "jsx", ".mjs": "javascript", ".java": "java", ".kt": "kotlin", ".cs": "csharp", ".rb": "ruby",
         ".php": "php", ".jl": "julia", ".lua": "lua", ".sql": "sql", ".sh": "bash", ".md": "markdown",
-        ".rst": "rst", ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".tcl": "tcl", ".pl": "perl"}
+        ".rst": "rst", ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".tcl": "tcl", ".pl": "perl",
+        ".swift": "swift", ".zig": "zig", ".ex": "elixir", ".exs": "elixir", ".erl": "erlang", ".hrl": "erlang"}
 MAX_FILE = 96 * 1024     # bytes; larger files are mostly generated tables or data
 MAX_LINE = 400           # characters; longer lines mean minified or generated text
 CHARS_PER_TOKEN = 3.3    # to plan stretches before tokenizing; documents are measured exactly after
@@ -215,8 +235,8 @@ def strip_gutenberg(text: str) -> str:
     return text[start.end() if start else 0: end.start() if end else len(text)].strip()
 
 
-def book_prompt(name: str, text: str) -> str:
-    title = name.replace("-", " ").title()
+def book_prompt(name: str, text: str, title: str | None = None) -> str:
+    title = title or name.replace("-", " ").title()
     return (f"Here is the full text of a book ({title}). Read it carefully; I will ask you questions "
             f"about it afterwards.\n\n{text}")
 
@@ -265,18 +285,28 @@ def render(tok, content: str) -> list[int]:
     return list(ids)
 
 
-def settings(doc_tokens: int, docs_per_repo: int, eval_tokens: int) -> dict:
+def pg19_text(raw: bytes, md5: str) -> str:
+    """A PG-19 book's text, refused unless its bytes are the pinned ones (every machine that builds
+    the rows must train on the same documents)."""
+    if base64.b64encode(hashlib.md5(raw).digest()).decode("ascii") != md5:
+        raise OSError("the file differs from the pinned PG-19 book (MD5)")
+    return strip_gutenberg(raw.decode("utf-8", errors="replace"))
+
+
+def settings(doc_tokens: int, docs_per_repo: int, eval_tokens: int, pg19=()) -> dict:
     return {"repos": REPOS, "books": BOOKS, "eval_1m": EVAL_1M, "holdout_books": HOLDOUT_BOOKS,
             "doc_tokens": doc_tokens,
             "docs_per_repo": docs_per_repo, "eval_tokens": eval_tokens, "max_file": MAX_FILE,
-            "max_line": MAX_LINE, "eval_room": EVAL_ROOM, "version": 6}
+            "max_line": MAX_LINE, "eval_room": EVAL_ROOM,
+            "pg19": [len(pg19), hashlib.sha256(json.dumps(list(pg19)).encode()).hexdigest()[:16]],
+            "extensions": sorted(CODE_EXT), "language_tags": dict(LANG), "version": 8}
 
 
 def build(tok, out_dir: str, *, doc_tokens: int = 160_000, docs_per_repo: int = 5,
-          eval_tokens: int = 1_048_576, repos=REPOS, books=BOOKS, get=fetch) -> dict:
+          eval_tokens: int = 1_048_576, repos=REPOS, books=BOOKS, pg19=(), get=fetch) -> dict:
     """Write long-00.jsonl, eval/*.txt and MANIFEST.json to out_dir; returns the manifest."""
     os.makedirs(os.path.join(out_dir, "eval"), exist_ok=True)
-    conf = settings(doc_tokens, docs_per_repo, eval_tokens)
+    conf = settings(doc_tokens, docs_per_repo, eval_tokens, pg19)
     built, skipped, n_rows, n_tokens = [], [], 0, 0
     tmp = os.path.join(out_dir, "long-00.jsonl.tmp")
     lines: dict[tuple[str, str], list[str]] = {}  # per (kind, source), written round-robin at the end
@@ -331,6 +361,27 @@ def build(tok, out_dir: str, *, doc_tokens: int = 160_000, docs_per_repo: int = 
                     name in HOLDOUT_BOOKS, book_prompt(name, text))
         built.append({"source": name, "url": url, "documents": [size]})
         print(f"{name}: {size} tokens", flush=True)
+    if pg19:
+        # one source of many documents, so they take one turn among the sources below; the last
+        # pinned book is held out. Fetched eight at a time, tokenized here in list order.
+        def one(entry):
+            gid, md5, _title = entry
+            try:
+                return pg19_text(get(PG19_URL.format(gid)), md5), None
+            except OSError as e:
+                return None, e
+        sizes = []
+        with ThreadPoolExecutor(8) as pool:
+            for k, ((gid, _md5, title), (text, err)) in enumerate(zip(pg19, pool.map(one, pg19))):
+                if err is not None:
+                    skipped.append({"source": f"pg19:{gid}", "error": str(err)})
+                    print(f"skipping pg19 book {gid}: {err}", file=sys.stderr, flush=True)
+                    continue
+                text = text[: int((eval_tokens - room(eval_tokens)) * CHARS_PER_TOKEN)]
+                sizes.append(emit(f"long:pg19:{gid}", "long_book", "pg19", PG19_LICENCE, k == len(pg19) - 1,
+                                  book_prompt("", text, title=title)))
+        built.append({"source": "pg19", "url": PG19_URL.format("<id>"), "books": len(sizes), "documents": sizes})
+        print(f"pg19: {len(sizes)} books, {sum(sizes)} tokens", flush=True)
     # one document of every source in turn, books spread evenly among the repositories, so that
     # a prefix of the file (stage A takes about 16 rows) mixes the sources and the two kinds
     order = interleave([[key for key in lines if key[0] == kind] for kind in ("long_code", "long_book")])
@@ -353,15 +404,18 @@ def main(argv=None) -> int:
     ap.add_argument("--doc-tokens", type=int, default=160_000)
     ap.add_argument("--docs-per-repo", type=int, default=5)
     ap.add_argument("--eval-tokens", type=int, default=1_048_576)
+    ap.add_argument("--pg19-books", type=int, default=-1,
+                    help="how many of the pinned PG-19 books to add (default all, 0 for none)")
     ap.add_argument("--allow-missing", action="store_true",
                     help="keep the rows when a source fails to download (machines that build them apart may "
                          "then train on different documents)")
     args = ap.parse_args(argv)
+    pg19 = PG19 if args.pg19_books < 0 else PG19[:args.pg19_books]
     path = os.path.join(args.out, "MANIFEST.json")
     if os.path.isfile(path) and os.path.isfile(os.path.join(args.out, "long-00.jsonl")):
         with open(path, encoding="utf-8") as f:
             cached = json.load(f)
-            requested = json.loads(json.dumps(settings(args.doc_tokens, args.docs_per_repo, args.eval_tokens)))
+            requested = json.loads(json.dumps(settings(args.doc_tokens, args.docs_per_repo, args.eval_tokens, pg19)))
             if (cached.get("rows") and os.path.getsize(os.path.join(args.out, "long-00.jsonl"))
                     and cached.get("settings") == requested and (args.allow_missing or not cached.get("skipped"))):
                 print(f"long text already built in {args.out}", flush=True)
@@ -369,7 +423,7 @@ def main(argv=None) -> int:
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.model)
     m = build(tok, args.out, doc_tokens=args.doc_tokens, docs_per_repo=args.docs_per_repo,
-              eval_tokens=args.eval_tokens)
+              eval_tokens=args.eval_tokens, pg19=pg19)
     print(f"{m['rows']} long-text rows, {m['tokens']} tokens; {len(m['skipped'])} sources skipped", flush=True)
     if m["skipped"] and not args.allow_missing:
         print("sources failed to download (see above); run again, or pass --allow-missing", file=sys.stderr)
