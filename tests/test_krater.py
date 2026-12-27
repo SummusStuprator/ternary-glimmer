@@ -388,6 +388,24 @@ def test_a_stopped_cluster_runs_last_step_is_put_together_from_every_machine(tmp
         krater.find_pipeline(str(tmp_path / "in"), str(tmp_path / "asm"), expected=4)
 
 
+def test_c_assembly_refuses_unrelated_shards_or_duplicate_owners(tmp_path):
+    root = tmp_path / "in"
+    a, b = [root / "jobs" / name / "checkpoints" / "step-2" for name in ("a", "b")]
+    c_step(str(a), 2, [0])
+    c_step(str(b), 2, [1], final=True)
+    for folder, files in [(a, ["x", "y"]), (b, ["y", "x"])]:
+        path = folder / "pipeline_meta.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "files": files}))
+    with pytest.raises(SystemExit, match="generated files"):
+        krater.find_pipeline(str(root), str(tmp_path / "asm"), 2)
+    c_step(str(a), 2, [0, 1])
+    c_step(str(b), 2, [1], final=True)
+    with pytest.raises(SystemExit, match="multiple partial"):
+        krater.find_pipeline(str(root), str(tmp_path / "asm"), 2)
+    c_step(str(a), 2, [0, 1], final=True, gathered_=True)
+    assert krater.find_pipeline(str(root), str(tmp_path / "asm"), 2) == (str(a), True)
+
+
 def test_a_one_machine_stage_c_is_found(tmp_path):
     one = tmp_path / "in" / "jobs" / "c1" / "checkpoints" / "state" / "pipeline"
     c_step(str(one), 6, [0, 1], final=True, done=False, gathered_=True)

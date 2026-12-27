@@ -182,12 +182,16 @@ PY
     if [ "$LONG_TEXT" != 0 ] && [ "$rows_here" = 1 ] && [ -z "$long_given" ]; then
         log "long text -> $LONG_DIR"
         "$PYTHON" -m tg.longtext --model "$MODEL_DIR" --out "$LONG_DIR" --docs-per-repo "${LONG_DOCS_PER_REPO:-20}" \
-                ${LONG_ALLOW_MISSING:+--allow-missing} || {
+                $([ "${LONG_ALLOW_MISSING:-0}" != 0 ] && echo --allow-missing) || {
             log "long text failed; run again, set LONG_ALLOW_MISSING=1 (one machine), or LONG_TEXT=0 on every node"; exit 2;
         }
     fi
 fi
 
+# a long-text folder that was named or found must hold the rows: never train without them silently
+if [ "$LONG_TEXT" != 0 ] && [ -n "$long_given" ] && [ ! -s "$LONG_DIR/long-00.jsonl" ]; then
+    log "no long-00.jsonl in $LONG_DIR (set LONG_TEXT=0 to train without long text)"; exit 2
+fi
 run_cfg="$STATE_DIR/cluster-run.yaml"  # per state folder, so trials side by side never share one
 long_rows=""
 [ "$LONG_TEXT" != 0 ] && [ -s "$LONG_DIR/long-00.jsonl" ] && long_rows="$LONG_DIR/long-*.jsonl"

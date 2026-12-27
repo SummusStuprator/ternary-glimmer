@@ -22,7 +22,7 @@ import shutil
 import sys
 
 KINDS = ("latent", "e2e", "polish", "long")  # stage A's folder, B's, D's, the long-text rows
-PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done")
+PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files")
 LAYER = re.compile(r"layer_(\d{3})\.pt")
 
 
@@ -122,7 +122,13 @@ def find_pipeline(root: str, dest: str, expected: int | None = None) -> tuple[st
     an error: PIPELINE_DIR has to say which."""
     folders = stage_c_folders(root)
     groups: dict[str, list[tuple[str, dict]]] = {}
+    manifests = {}
     for folder, meta in folders:
+        # A glob in stream_key can resolve to different generation jobs. Rank 0
+        # publishes its ordered list on every machine. Never join different lists.
+        key = (meta.get("stream_key"), meta["step"])
+        if manifests.setdefault(key, meta.get("files")) != meta.get("files"):
+            raise SystemExit("stage C folders disagree on the generated files for one step; select one run")
         groups.setdefault(json.dumps([meta.get(k) for k in PROGRESS], sort_keys=True), []).append((folder, meta))
     whole = []
     for members in groups.values():
@@ -150,10 +156,15 @@ def find_pipeline(root: str, dest: str, expected: int | None = None) -> tuple[st
     if newer and newer[-1] > step:
         log(f"stage C steps {newer} are newer but incomplete here; using step {step}")
     for folder, meta in members:
-        own = all(os.path.dirname(p) == folder for p in files.values())
-        if gathered_step(folder) == step or (own and meta.get("gathered") is True and not meta.get("writing")):
+        if meta.get("gathered") is True and not meta.get("writing") and all(
+                os.path.isfile(os.path.join(folder, name)) for name in files):
             log(f"stage C step {step} from {folder}")
             return folder, True
+    owners = {}
+    for folder, _ in members:
+        for name in files:
+            if os.path.isfile(os.path.join(folder, name)) and owners.setdefault(name, folder) != folder:
+                raise SystemExit(f"ambiguous stage C step {step}: multiple partial folders supply {name}")
     out = os.path.join(dest, f"step-{step}")
     if os.path.isdir(out):
         shutil.rmtree(out)
