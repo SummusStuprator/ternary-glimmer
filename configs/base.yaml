@@ -34,7 +34,7 @@ data:
     - {type: hf, path: Salesforce/wikitext, name: wikitext-103-raw-v1, split: test,
        text_field: text, eval_only: true, eval_weight: 0.40}
 
-generate:                  # scripts/generate_selfdata.py via modal_app.py --stage generate
+generate:                  # scripts/generate_selfdata.py
   prompts: mlabonne/open-perfectblend
   out_dir: /runs/data/selfgen
   tokens: 1.8e9            # generated tokens over all shards, about one pass for phase 2

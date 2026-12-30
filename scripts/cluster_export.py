@@ -1,12 +1,12 @@
-"""Turn the single-machine pipeline's student state into a Hugging Face checkpoint.
+"""Turn the cluster pipeline's student state into a Hugging Face checkpoint.
 
     python scripts/cluster_export.py --teacher /tmp/teacher --state STATE/e2e --out exports/cluster
 
 Writes `<out>/final/trained-*.safetensors` and `trained_index.json` (ternary weights as bf16
 codes * bf16 scales, trained norms and any trained full-precision linears), the same files the
-Modal trainer's save_final produces, then merges them into the teacher with `tg.export`: the
-result loads with plain transformers and converts with scripts/to_gguf.py. `--state` is stage B's
-output directory, or stage A's when stage B was skipped.
+tg.train's save_final produces, then merges them into the teacher with `tg.export`: the
+result loads with plain transformers and converts with scripts/to_gguf.py. `--state` is the student
+directory exported by scripts/cluster_job.sh or a complete stage output.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ def write_final(teacher: str, state: str, run: str, *, frozen=()) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--teacher", required=True, help="teacher checkpoint directory")
-    ap.add_argument("--state", required=True, help="student state directory (stage B output, or stage A)")
+    ap.add_argument("--state", required=True, help="complete student state directory")
     ap.add_argument("--out", required=True, help="Hugging Face output directory")
     ap.add_argument("--run", default=None, help="where final/ is written (default: <out>-run)")
     ap.add_argument("--frozen", action="append", choices=LINEARS, default=[],

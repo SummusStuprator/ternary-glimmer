@@ -1,4 +1,65 @@
-# Generating on GPU machines without vLLM
+# Running Ternary Glimmer on two-GPU machines
+
+Use [the main README](../README.md) for the model, token budget, checkpoints and evaluation. Training needs generated JSONL shards, the BF16 teacher and a separate long-text corpus. If you already have the shards, start here. Otherwise see [prompt packs](#prompt-packs).
+
+## Training container
+
+Build from the repository root for a local run. The state directory must be writable and persistent. This example starts Stage A on one machine with two 24 GB GPUs.
+
+```bash
+apptainer build train.sif apptainer/train.def
+apptainer run --nv -B /data \
+    --env STAGE=blockap,STATE_DIR=/data/state,ROWS_DIR=/data/selfgen,LONG_DIR=/data/long \
+    --env 'STAGE_ARGS=--set blockap.calib_tokens=1500000 --set blockap.epochs=5' train.sif
+```
+
+For Krater, use a training definition pinned to a reviewed commit. The distributed launch command is `/opt/tg/scripts/cluster_job.sh` with the environment set **separately for each stage**. The checked-in Krater definitions fetch pinned source. Rebuilding an unchanged definition will still use that revision. Verify feature support before using continuation flags.
+
+1. Select the BF16 teacher `unsloth/Muse-Glimmer-1.5-30B` in the Model field. Otherwise the launcher downloads about 60 GB into `MODEL_DIR`. Budget local space for model staging, inputs, scratch and output.
+2. Attach generation outputs as `job:<id>/outputs/` or put the JSONL under the input directory’s `rows/` subdirectory. A specific `ROWS_GLOB` overrides discovery. Keep one complete output per shard. Preserve the same file paths on resume.
+3. Reuse the original `long/` directory and manifest. When absent, the launcher builds rows from code repositories and books. Fetch failures can change the corpus. `LONG_TEXT=0` is suitable only for a separate experiment without long text.
+4. Provide every worker with the same rendezvous address `MASTER_ADDR` and port. Krater supplies `KRATER_NODE_COUNT` and `KRATER_NODE_RANK`. Outside Krater set `NNODES`, `NODE_RANK` and a persistent `STATE_DIR` on each host. Set `NGPU=2` when needed. Use `STAGE=netprobe` to check the links.
+
+### Launch settings
+
+These are shell environment examples for the reference machine counts. Set them in the shell that starts the launcher on each node. A and B have exceeded 125 GiB of host RAM with the larger YAML defaults.
+
+**A, one machine.** Keep `checkpoints/state/` including the latent weights, and keep the long corpus even if a different job built it.
+
+```bash
+export STAGE=blockap
+export STAGE_ARGS='--set blockap.calib_tokens=1500000 --set blockap.epochs=5'
+```
+
+**B, four machines.** Attach A’s state and data to every node. The same 16K limits apply when evaluating B with `STAGE=eval`.
+
+```bash
+export STAGE=e2eqp OMP_NUM_THREADS=6
+export STAGE_ARGS='--set e2eqp.grad_accum=1 --set e2eqp.long_max_len=16384 --set e2eqp.gen_max_len=16384 --set e2eqp.chunk_tokens=131072'
+```
+
+**C, twelve machines.** Attach A’s latent layers and B’s complete `state/e2e/` on all hosts for a fresh start. Rank 0 reads the rows. Choose a future ISO 8601 UTC deadline and a stable run ID before launching. The layer list below is specific to 24 ranks. Use a distinct host label per machine even when containers have identical hostnames.
+
+```bash
+: "${END_BY:?set a future UTC deadline}" "${RUN_ID:?set a stable run ID}"
+export STAGE=pipeline OMP_NUM_THREADS=6 END_BY
+layers='[2,2,2,2,2,2,2,2,2,2,2,2,2,3,2,3,2,3,2,3,2,3,2,1]'
+host="node-${KRATER_NODE_RANK:-${NODE_RANK:?set the node rank}}"
+export STAGE_ARGS="--set run_id=$RUN_ID --set pipeline.host=$host --set pipeline.layers=$layers --set pipeline.keep_graphs=2 --set pipeline.micro_min=24 --set pipeline.micro_max=48 --set pipeline.export_every_minutes=60"
+```
+
+For a new cluster continuing C, use a fresh checkpoint directory and the [continuation procedure](../README.md#checkpoints-and-continuation). Limit inputs to the chosen step from each prior node when local staging space is tight. Do not mix smoke-test and training checkpoints. Validate one save, a restart and a gather before a long allocation.
+
+**D, proposed four-machine comparison.** Supply the gathered C result or a complete set of C shards, plus the same generated and long rows on every host. Evaluate C first in a fresh state with `STAGE=polish` and `STAGE_ARGS=--eval-only`. Use a separate output directory for each comparison. The following settings request 50M polish tokens.
+
+```bash
+export STAGE=polish OMP_NUM_THREADS=6
+export STAGE_ARGS='--set polish.tokens=50000000 --set polish.chunk_tokens=131072 --set polish.grad_accum=1'
+```
+
+**Export.** On one machine set `STAGE=export`, unset `STAGE_ARGS` and supply the chosen checkpoint. The launcher prefers D, C, B, then A when present. To override selection, set `EXPORT_FROM` to the exact student directory. Follow [export and evaluation](../README.md#export-and-evaluation) for the HF merge and GGUF conversion.
+
+## Generating without vLLM
 
 This container runs the teacher as the Q8_0 GGUF in llama.cpp's `llama-server`, so a machine with two 24 GB cards (2× RTX 3090) can generate the distillation data. The rows are the same as with the vLLM path:
 - Prompts go in as token ids rendered by the Hugging Face chat template, and answers come back as token ids.
@@ -17,7 +78,7 @@ apptainer build generate.sif apptainer/generate.def
 
 The image has CUDA 12.8 (driver 570 or newer) and llama.cpp b13548 built for sm_86. Whatever `scripts/build_packs.py` wrote to `packs/` is copied to `/opt/tg/packs`, so build the packs first (see "Prompt packs" below). Three build options change these: `--build-arg CUDA_ARCH=89` for other cards, `--build-arg LLAMA_CPP=<tag>` for another llama.cpp release, and `--build-arg JOBS=8` to compile with fewer parallel jobs when the build machine is short of memory.
 
-Krater builds its images from a definition file's text alone, with no build arguments and no files from the build machine. `apptainer/krater-generate.def` and `apptainer/krater-train.def` are these two images in that form. Their values are written in, they take the code from the public repository at one commit, and they leave out the packs, which a job gets as an input (`PACKS_DIR=$KRATER_INPUT_DIR/packs`). After a change to the code, push it and put the new commit in the `git fetch` line of both files.
+Krater builds its images from a definition file's text alone, with no build arguments and no files from the build machine. `apptainer/krater-generate.def` and `apptainer/krater-train.def` are these two images in that form. Their values are written in, they take the code from the public repository at one commit, and they leave out the packs, which a job gets as an input (`PACKS_DIR=$KRATER_INPUT_DIR/packs`). Check the pinned commit in the relevant definition before building.
 
 ## Run one shard per machine
 
@@ -38,15 +99,13 @@ Anything after the image name goes to `scripts/generate_selfdata.py`. For exampl
 
 ## Prompt packs
 
-Instead of one prompt dataset, the generator can work through the prompt packs: about a hundred open datasets (chat and documents in about 40 languages, code, math, science, instruction following, safety, tool calls, agent runs from several harnesses, long documents, charts and scanned pages) turned into jobs by `scripts/build_packs.py`. Each source keeps its own licence, listed in the `MANIFEST.json` and `ATTRIBUTION.md` written next to the packs. Only the prompts are used: the teacher writes every answer, reasoning included, and recorded answers serve only to filter. Build them once, on Modal (streaming, nothing is stored locally but the packs) or on any machine with `datasets`:
+Instead of one prompt dataset, the generator can work through the prompt packs: about a hundred open datasets (chat and documents in about 40 languages, code, math, science, instruction following, safety, tool calls, agent runs from several harnesses, long documents, charts and scanned pages) turned into jobs by `scripts/build_packs.py`. Each source keeps its own licence, listed in the `MANIFEST.json` and `ATTRIBUTION.md` written next to the packs. Only the prompts are used: the teacher writes every answer, reasoning included, and recorded answers serve only to filter. Build them once on a machine with the project dependencies installed.
 
 ```bash
-modal run --detach scripts/modal_packs.py --tag full   # up to 1.1M jobs into ./packs
-modal run scripts/modal_packs.py --fetch --tag full     # if this machine slept or lost the connection
 python scripts/build_packs.py --registry configs/packs.yaml --out packs --workers 12 --cache .packs-cache
 ```
 
-The build takes several hours. Each finished source is cached (on the Modal volume, or in `--cache`), so a build that was interrupted or preempted resumes where it stopped.
+The build takes several hours. Each finished source is cached (in `--cache`), so a build that was interrupted or preempted resumes where it stopped.
 
 `PACKS_DIR=/opt/tg/packs` turns on pack mode. Every source is weighted by its number of jobs, so the registry quotas set the proportions (`--mix source:weight,...` after the image name overrides this). Jobs differ widely in length, so there are two machine profiles. `PROFILE=short` (the default) serves 64 sequences of up to 32K tokens and takes every job of up to 55,000 characters; `PROFILE=long` serves 4 sequences of up to 128K tokens and takes the longer ones (long documents, late agent steps). The two profiles split every source between them, so run a few machines with `PROFILE=long` and number their shards separately (`SHARD` and `NUM_SHARDS` count within the profile); their files are called `selfgen-long-NN.jsonl`.
 
@@ -86,10 +145,10 @@ Submit one job per shard, each with both GPUs of a machine, and give the shard i
 /opt/tg/scripts/gen_node.sh --shard 3 --num-shards 15 --config /opt/tg/configs/pilot.yaml
 ```
 
-Krater runs the command, not the image's run script, so the config path is the full one inside the image. For a pack run, put the settings in front of the command with `env`, which works whether or not the command goes through a shell:
+Krater runs the command, not the image's run script, so the config path is the full one inside the image. For a pack run, put the settings in front of the command with `env` in a shell that expands the input path:
 
 ```bash
-env PACKS_DIR=/opt/tg/packs PROFILE=long /opt/tg/scripts/gen_node.sh --shard 0 --num-shards 3 \
+env PACKS_DIR="$KRATER_INPUT_DIR/packs" PROFILE=long /opt/tg/scripts/gen_node.sh --shard 0 --num-shards 3 \
     --config /opt/tg/configs/pilot.yaml --section generate_packs
 ```
 
@@ -117,7 +176,7 @@ apptainer exec generate.sif python -c "from huggingface_hub import hf_hub_downlo
 
 Then copy `Muse-Glimmer-1.5-30B-Q8_0.gguf` over the LAN into `CACHE_DIR/models/` on the other machines, for example with `rsync`. Copying in a chain or a tree (machines that already have it pass it on) finishes sooner than copying everything from one machine. A run that finds the file at `CACHE_DIR/models/Muse-Glimmer-1.5-30B-Q8_0.gguf` uses it and downloads nothing. `GGUF_PATH` points to a file elsewhere.
 
-Each machine still fetches the tokenizer (28 MB) and streams the prompt dataset itself.
+Each machine still needs the tokenizer and either its prompt packs or access to the configured prompt dataset.
 
 ## Timing run
 
@@ -149,21 +208,6 @@ Every shard keeps a lock file (`selfgen-NN.jsonl.lock`) that its run touches eve
 - A complete last row with no final newline is kept, and the newline is added.
 
 Without shared storage, each machine's shard stays in its own `OUT_DIR`. Copy all the `selfgen-*.jsonl` files to one place for training.
-
-## Training container
-
-`apptainer/train.def` builds the container for the two-GPU training pipeline (`tg.blockap`, then `tg.e2eqp`, described in the main README). Each stage is one job on one machine:
-
-```bash
-apptainer build train.sif apptainer/train.def
-apptainer run --nv --env STAGE=blockap,ROWS_DIR=/data/selfgen -B /data train.sif
-```
-
-On Krater the command is `/opt/tg/scripts/cluster_job.sh` with `STAGE` set to `blockap`, `e2eqp`, `eval` or `export`, in that order. The teacher (about 60 GB of safetensors) is downloaded into `MODEL_DIR` (`/tmp/teacher`), so ask for about 80 GB of disk. The state lives in `KRATER_CHECKPOINT_DIR/state`: about 0.13 GB per finished layer, 7 GB for the whole student (twice that once stage B has written its copy), and a job that is moved continues at the next unfinished layer. `STAGE=export` copies the student to `KRATER_OUTPUT_DIR/student`, and `scripts/cluster_export.py` turns it into a Hugging Face checkpoint on any machine with room for one. Stage A keeps about 80 GB of hidden states in pinned host memory, so it wants the whole machine; stage B keeps up to 45 GB there while it trains on its 32K-token long-text rows.
-
-The first stage also builds the long-text rows (`tg.longtext`) into `KRATER_CHECKPOINT_DIR/long`: it fetches 18 source archives from GitHub and ten books from Project Gutenberg, tokenizes them with the teacher's tokenizer in a few minutes and keeps about 100 MB of rows (21M tokens), which every later stage and resume reuses. A source that cannot be fetched is skipped and noted in `long/MANIFEST.json`; with `LONG_TEXT=0` the stages train without long text.
-
-The two stages need few rows: stage A uses 3M tokens and stage B 8M, a few hours of output from the whole cluster. So the first student need not wait for the generation to finish. Once the rows written so far can reach a training job (through `ROWS_DIR` or `ROWS_REPO`), run stage A and then stage B on one machine while the others keep generating. Stage B's evaluation (KL and top-1 agreement for each kind) then arrives about a day after the start, and shows where the remaining time is best spent: more rows, a longer stage B, or variants such as which projections stay in full precision.
 
 ## Without the container
 

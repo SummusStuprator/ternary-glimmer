@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cloud = ["modal>=1.6.1", "hf_transfer", "requests", "protobuf"]
+cloud = ["hf_transfer", "requests", "protobuf"]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools]

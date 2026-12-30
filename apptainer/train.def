@@ -1,11 +1,11 @@
-# Training container for the single-machine pipeline (tg.blockap, tg.e2eqp; CUDA 12.8, RTX 3090).
+# Training container for the cluster pipeline (tg.blockap, tg.e2eqp, tg.pipeline, CUDA 12.8, RTX 3090).
 # Build from the repository root:
 #
 #   apptainer build train.sif apptainer/train.def
 #
 # and run one stage per job (see apptainer/README.md):
 #
-#   apptainer run --nv --env STAGE=blockap,ROWS_DIR=/data/selfgen train.sif
+#   apptainer run --nv --env STAGE=blockap,STATE_DIR=/data/state,ROWS_DIR=/data/selfgen -B /data train.sif
 Bootstrap: docker
 From: nvidia/cuda:12.8.1-runtime-ubuntu24.04
 

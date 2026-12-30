@@ -8,5 +8,4 @@ hf_transfer
 sentencepiece
 requests
 protobuf
-modal>=1.6.1
 pytest>=8.0

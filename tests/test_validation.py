@@ -205,18 +205,6 @@ def test_utils_load_config_without_torch():
     subprocess.run([sys.executable, "-c", code], cwd=CONFIGS.parent, check=True)
 
 
-def test_modal_override_split():
-    pytest.importorskip("modal")
-    from modal_app import _split_overrides as split
-
-    assert split("train.seq_len=4096,train.grad_accum=4") == ["train.seq_len=4096", "train.grad_accum=4"]
-    assert split("loss.hidden_layers=[13,26,39,52],train.lr=1e-5") == [
-        "loss.hidden_layers=[13,26,39,52]", "train.lr=1e-5"
-    ]
-    assert split("strengths=low:0.5,high:0.5,tokens=3e7") == ["strengths=low:0.5,high:0.5", "tokens=3e7"]
-    assert split("prompts=a||train,b||train,tokens=1e6") == ["prompts=a||train,b||train", "tokens=1e6"]
-
-
 def _tiny_muse(seed=11):
     torch.manual_seed(seed)
     cfg = transformers.MuseGlimmerConfig(
@@ -342,15 +330,3 @@ def test_base_config_has_t1_keys():
     assert cfg["quant"]["ste_window"] == 1.5
     assert cfg["quant"]["exclude"] == ["k_proj", "v_proj"]
     assert cfg["train"]["attention"] == "auto"
-
-
-def test_modal_forwarded_keys():
-    pytest.importorskip("modal")
-    import modal_app
-
-    cfg = load_config(CONFIGS / "base.yaml")
-    keys = modal_app._forwarded_keys(cfg)
-    assert "quant.group_size=256" in keys
-    assert "quant.ste_window=1.5" in keys
-    assert "train.attention=auto" in keys
-    assert modal_app._forwarded_keys({}) == []
