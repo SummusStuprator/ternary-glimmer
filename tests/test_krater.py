@@ -240,6 +240,12 @@ def test_without_exact_checkpoints_a_cluster_keeps_the_step_before_the_decay(tin
     assert "step-2 kept before the decay" in out[0], out[0][-2000:]
     for r in range(2):
         assert (tmp_path / f"ck{r}" / "step-2" / pipeline.KEEP).is_file()
+    # A missing marker on one host must not silently give ranks different schedules.
+    marker = tmp_path / "ck1" / "step-2" / pipeline.KEEP
+    marker.unlink()
+    codes, msgs = run_ranks("tg.pipeline", _machines(tmp_path, base, resume_step=2), "--eval-only")
+    assert all(codes) and "disagree on KEEP" in "".join(msgs)
+    marker.touch()
     # a later run with more time goes on from the kept step at the level rate, and pruning leaves it
     out = _run(_machines(tmp_path, base, resume_step=2), "--max-steps", "5")
     assert "resuming at step 2 from step-2; the optimizer starts afresh" in out[0], out[0][-2000:]
@@ -269,6 +275,61 @@ def test_fresh_cluster_imports_kept_shards(tiny, tmp_path):  # noqa: F811
         assert m["tokens"] > m["rewarm_from"] == old_meta["tokens"]
         assert "end_tokens" not in m
         assert (inputs / "jobs" / f"j{r}" / "checkpoints" / "step-2" / "KEEP").exists()
+
+
+def test_moved_run_goes_on_from_its_newest_whole_step_on_another_partition(tiny, tmp_path):  # noqa: F811
+    import shutil
+    base = pipe_cfg(tmp_path, tiny, exact_checkpoints=False, schedule="wsd", warmup_tokens=10, decay_tokens=100000)
+    _run(_machines(tmp_path, base), "--max-steps", "2")
+    inputs = tmp_path / "inputs"
+    for r in range(2):
+        shutil.copytree(tmp_path / f"ck{r}" / "step-2", inputs / "jobs" / f"j{r}" / "checkpoints" / "step-2")
+    assert not list(inputs.glob("jobs/*/checkpoints/step-2/KEEP"))
+    old_meta, _ = krater.kept_step(str(inputs), 2, 8, keep=False)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    out = _run(_machines(fresh, base, init="e2e", carry_step="latest", carry_inputs=str(inputs), layers=[3, 5]),
+               "--max-steps", "3")
+    assert "importing step 2" in out[0]
+    for r in range(2):
+        m = json.loads((fresh / f"ck{r}" / "step-3" / "pipeline_meta.json").read_text())
+        assert m["tokens"] > m["rewarm_from"] == old_meta["tokens"]
+
+
+def test_newest_whole_step_passes_over_one_a_lost_machine_left_unfinished(tmp_path):
+    jobs = tmp_path / "jobs"
+    for step, done in ((3, True), (4, False)):
+        c_step(str(jobs / "a" / "checkpoints" / f"step-{step}"), step, [0])
+        c_step(str(jobs / "b" / "checkpoints" / f"step-{step}"), step, [1], final=True, done=done)
+    for folder in jobs.glob("*/checkpoints/step-*"):
+        path = folder / "pipeline_meta.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "files": ["row-0.jsonl"]}))
+    step, meta, files, kept = krater.newest_step(str(tmp_path), 2)
+    assert (step, meta["tokens"], kept) == (3, 300, False)
+    assert set(files) == {"layer_000.pt", "layer_001.pt", "final_norm.pt"}
+    for folder in jobs.glob("*/checkpoints/step-3"):
+        (folder / "KEEP").touch()
+    assert krater.newest_step(str(tmp_path), 2)[3] is True
+    with pytest.raises(SystemExit, match="no whole saved"):
+        krater.newest_step(str(tmp_path), 3)
+
+
+def test_mixed_keep_or_decay_cannot_reset_a_moved_run(tmp_path):
+    folders = [tmp_path / "jobs" / name / "checkpoints" / "step-8" for name in ("a", "b")]
+    for i, folder in enumerate(folders):
+        c_step(str(folder), 8, [i], final=i == 1)
+        path = folder / "pipeline_meta.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "files": ["row-0.jsonl"],
+                                    "decay_from": 600, "end_tokens": 900}))
+    assert krater.newest_step(str(tmp_path), 2)[1]["decay_from"] == 600
+    mark = folders[0] / "KEEP"
+    mark.touch()
+    with pytest.raises(SystemExit, match="disagree on KEEP"):
+        krater.newest_step(str(tmp_path), 2)
+    mark.unlink()
+    path.write_text(json.dumps({**json.loads(path.read_text()), "end_tokens": 950}))
+    with pytest.raises(SystemExit, match="different progress"):
+        krater.newest_step(str(tmp_path), 2)
 
 
 def test_carry_requires_a_complete_and_matching_saved_step(tmp_path):

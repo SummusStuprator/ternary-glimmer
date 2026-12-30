@@ -197,7 +197,7 @@ def test_position_buckets():
     assert e2eqp.position_buckets(1000, [4096]) == [(0, 1000)]
 
 
-def test_both_stages_train_on_long_text_and_report_far_positions(tiny, tmp_path):
+def test_both_stages_train_on_long_text_and_report_far_positions(tiny, tmp_path, monkeypatch):
     for k in range(2):
         write_rows(tmp_path / f"rows-{k:02d}.jsonl", n=40, seed=k)
     write_long(tmp_path / "long-00.jsonl", n=8, length=400, holdout={0, 1})
@@ -217,10 +217,18 @@ def test_both_stages_train_on_long_text_and_report_far_positions(tiny, tmp_path)
     assert blockap.main(["--config", cfg_path]) == 0
     meta = json.loads((tmp_path / "state" / "layer_000.json").read_text())
     assert "+" in meta["calibration"]  # generated and long-text calibration, both hashed
+    # "long" is also a generated kind in real runs. It must survive the position report.
+    monkeypatch.setattr(e2eqp, "eval_rows", lambda cfg: [("long", [3, 4, 5, 6]), ("chat", [7, 8, 9])])
     assert e2eqp.main(["--config", cfg_path]) == 0
     res = json.loads((tmp_path / "state" / "e2e" / "eval.json").read_text())
     assert res["long"] and all(v["tokens"] > 0 for v in res["long"].values())
     assert sum(v["tokens"] for v in res["long"].values()) == 2 * 399
+    assert e2eqp.main(["--config", cfg_path, "--probe", "groups"]) == 0
+    base = json.loads((tmp_path / "state" / "e2e" / "probe_groups.json").read_text())["base"]
+    for result in (res, base):
+        assert result["generated_long"]["tokens"] == 3
+        assert result["all"]["tokens"] == result["chat"]["tokens"] + result["generated_long"]["tokens"]
+        assert sum(v["tokens"] for v in result["long"].values()) == 2 * 399
 
 
 def test_student_gradients_match_on_the_long_path(tiny, tmp_path):

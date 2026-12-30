@@ -35,8 +35,8 @@
 #
 # Stage C (STAGE=pipeline) trains everything at once with the layers spread over every GPU of every
 # machine (NNODES machines, ranks in machine order, as torchrun numbers them). It starts from stage B's
-# output, or stage A's, in each machine's STATE_DIR; only rank 0's machine reads rows. Each rank keeps
-# its exact checkpoint (fp32 weights and AdamW moments, about 5.5 GB per layer, far more than the
+# output, or stage A's, in each machine's STATE_DIR; only rank 0's machine reads rows. If exact_checkpoints is enabled,
+# each rank keeps its exact checkpoint (fp32 weights and AdamW moments, about 5.5 GB per layer, far more than the
 # project's checkpoint store holds) in PIPE_CKPT_DIR: inside a Krater job /tmp/pipeline-ckpt, on the
 # job's own disk (set Disk on the job form to hold two of them for the machine's layers); outside one
 # STATE_DIR/pipeline-ckpt. The compact result (about 0.6 GB per layer with its int8 latents) goes to
@@ -47,7 +47,7 @@
 # On a Krater cluster (KRATER_NODE_COUNT set) NNODES and NODE_RANK come from KRATER_NODE_COUNT and
 # KRATER_NODE_RANK. Stage C's compact result is written on every machine as
 # KRATER_CHECKPOINT_DIR/step-<step>/ with an empty DONE last (the newest two are kept), and a restarted
-# cluster resumes from step-$KRATER_RESUME_STEP, or exactly from /tmp/pipeline-ckpt when every machine
+# cluster resumes from step-$KRATER_RESUME_STEP, or exactly from /tmp/pipeline-ckpt when enabled and every machine
 # still has it. END_BY=2027-01-09T12:00:00Z makes stage C start its learning-rate decay in time to have
 # the finished model saved by then, from its measured speed (pipeline.end_by, end_reserve_minutes). Stage A's and stage B's results come from KRATER_INPUT_DIR: add those jobs on the job
 # form under Inputs from this project as job:<id>/checkpoints/ (or set STAGE_A_DIR and STAGE_B_DIR).
@@ -287,6 +287,16 @@ if [ -n "${NCCL_SOCKET_IFNAME:-}" ] && [ -z "${GLOO_SOCKET_IFNAME:-}" ]; then
     if [[ "$nic" =~ ^[[:alnum:]_.:-]+$ ]] && [ -d "/sys/class/net/$nic" ]; then
         export GLOO_SOCKET_IFNAME="$nic"
     fi
+fi
+
+# torchrun defaults OMP_NUM_THREADS=1 when unset, which starves CPU AdamW on multi-billion-param
+# pipeline stages; use up to 6 threads per GPU while leaving headroom for Gloo/OS threads.
+if [ -z "${OMP_NUM_THREADS:-}" ]; then
+    ncpu=$(nproc 2>/dev/null || echo 4)
+    omp=$((ncpu / NGPU))
+    [ "$omp" -gt 6 ] && omp=6
+    [ "$omp" -lt 1 ] && omp=1
+    export OMP_NUM_THREADS="$omp"
 fi
 
 # torchrun passes a SIGTERM on to the ranks but kills them 30 seconds later by default; the ranks

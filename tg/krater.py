@@ -23,6 +23,7 @@ import sys
 
 KINDS = ("latent", "e2e", "polish", "long")  # stage A's folder, B's, D's, the long-text rows
 PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files", "long_epoch_base")
+RESUME_KEYS = (*PROGRESS, "end_tokens", "decay_from", "decay_top")
 LAYER = re.compile(r"layer_(\d{3})\.pt")
 
 
@@ -111,20 +112,27 @@ def stage_c_folders(root: str) -> list[tuple[str, dict]]:
     return out
 
 
-def kept_step(root: str, step: int, expected: int) -> tuple[dict, dict[str, str]]:
-    """Resolve an explicit pre-decay step from earlier jobs without duplicating tensors."""
+def kept_step(root: str, step: int, expected: int, *, keep: bool = True) -> tuple[dict, dict[str, str]]:
+    """Resolve an explicit pre-decay step from earlier jobs without duplicating tensors (keep=False:
+    any whole step, KEEP or not)."""
     if not root or step < 1:
         raise SystemExit("continuation needs inputs and a positive pipeline.carry_step")
     wanted = {f"layer_{i:03d}.pt" for i in range(expected)} | {"final_norm.pt"}
     owners, gathered, progress = {}, {}, None
+    marker = None
     pattern = os.path.join(glob.escape(root), "jobs", "*", "checkpoints", f"step-{step}")
     for folder in sorted(glob.glob(pattern)):
-        if finished_step(folder) != step or not os.path.isfile(os.path.join(folder, "KEEP")):
-            raise SystemExit(f"continuation requires KEEP and DONE in {folder}")
+        marked = os.path.isfile(os.path.join(folder, "KEEP"))
+        if marker is not None and marked != marker:
+            raise SystemExit("continuation shards disagree on KEEP")
+        marker = marked
+        if finished_step(folder) != step or (keep and not marked):
+            raise SystemExit(f"continuation requires {'KEEP and ' if keep else ''}DONE in {folder}")
         meta = read_meta(folder)
         if not meta or not meta.get("stream_key") or not meta.get("files") or not meta.get("tokens"):
             raise SystemExit(f"missing progress for continuation in {folder}")
-        if progress is not None and any(meta.get(k) != progress.get(k) for k in PROGRESS):
+        # A partial copy must never turn an in-decay restart into a plateau restart.
+        if progress is not None and any(meta.get(k) != progress.get(k) for k in RESUME_KEYS):
             raise SystemExit("continuation inputs have different progress or file lists")
         progress = meta
         # A gather strips remote latents. Prefer each owner's own data.
@@ -139,6 +147,26 @@ def kept_step(root: str, step: int, expected: int) -> tuple[dict, dict[str, str]
     if progress is None or sources.keys() != wanted:
         raise SystemExit(f"missing continuation files at step {step}: {sorted(wanted - sources.keys())[:5]}")
     return progress, sources
+
+
+def newest_step(root: str, expected: int) -> tuple[int, dict, dict[str, str], bool]:
+    """The newest step whose saved folders among the inputs make one whole model, KEEP or not, for a
+    run moved to a new cluster (another machine count): (step, progress, sources, kept before a decay).
+    A step that a lost machine left unfinished or missing is passed over for the one before it."""
+    pattern = os.path.join(glob.escape(root), "jobs", "*", "checkpoints", "step-*")
+    steps = sorted({int(m.group(1)) for f in glob.glob(pattern)
+                    if (m := re.fullmatch(r"step-([1-9][0-9]*)", os.path.basename(f)))}, reverse=True)
+    why = "no step folders"
+    for step in steps:
+        try:
+            progress, sources = kept_step(root, step, expected, keep=False)
+        except SystemExit as e:
+            why = f"step-{step}: {e}"
+            continue
+        # kept_step checked that every folder has the same marker.
+        kept = os.path.isfile(os.path.join(sources["final_norm.pt"], "KEEP"))
+        return step, progress, sources, kept
+    raise SystemExit(f"no whole saved stage C step among the continuation inputs ({why})")
 
 
 def find_pipeline(root: str, dest: str, expected: int | None = None) -> tuple[str | None, bool]:

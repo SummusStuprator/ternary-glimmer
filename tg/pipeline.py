@@ -5,7 +5,7 @@
     python -m tg.pipeline --config configs/cluster.yaml --eval-only
 
 Stage A fits each layer to the teacher's own inputs and stage B tunes only the scales and norms. Here
-the whole student trains end to end, as in the Modal trainer, against KL(teacher || student) over the
+the whole student trains end to end, as in tg.train, against KL(teacher || student) over the
 full vocabulary plus cosine losses between hidden states, on cards far too small for the model: each
 rank (one GPU) holds a few consecutive layers twice, the teacher's in bf16 and the student's
 trainable fp32 copy. Hidden states pass from rank to rank, the student's and the teacher's going
@@ -144,7 +144,26 @@ def partition(n_layers: int, stages: int, *, head_cost: float, recompute: list[b
             lo = mid
         else:
             hi = mid
-    return fits(hi)
+    # With the optimal ceiling `hi` known, build a balanced, back-loaded split: fill the head stage
+    # up to `hi`, then water-fill earlier stages from the back, preferring recomputed stages over
+    # non-recomputed inflight>=2 stages (where a 3rd layer adds inflight x ~1.6 GiB of saved graphs)
+    # and keeping stage 0 (embed_tokens + max inflight) light.
+    cap_s = [int((hi + 1e-9) // u) for u in unit]
+    take_last = min(max(0, int((hi - head_cost + 1e-9) // unit[-1])), n_layers - (stages - 1))
+    counts = [1] * (stages - 1) + [take_last]
+    left = n_layers - sum(counts)
+    while left > 0:
+        cands = [s for s in range(stages - 1) if counts[s] < cap_s[s]]
+        if not cands:
+            return fits(hi)
+        best = min(cands, key=lambda s: (counts[s], 0 if recompute[s] else 1, -s))
+        counts[best] += 1
+        left -= 1
+    out, i = [], 0
+    for c in counts:
+        out.append((i, i + c))
+        i += c
+    return out
 
 
 def lr_factor(tokens: int, total: int, *, kind: str = "cosine", warmup: int = 0, floor: float = 0.1,
@@ -155,13 +174,15 @@ def lr_factor(tokens: int, total: int, *, kind: str = "cosine", warmup: int = 0,
     total to the tokens done plus `decay`: the rate never jumps, and a longer run stays level. A
     decay planned for a deadline runs from `start` (instead of total - decay), from the multiplier
     `top` it had there, so shortening one under way keeps the rate where it is."""
-    if tokens < warmup:
+    # A short deadline can start an explicit decay while warmup is still in progress.
+    if tokens < warmup and not (kind == "wsd" and start is not None and tokens >= start):
         return (tokens + 1) / warmup
     if kind == "cosine":
         t = (tokens - warmup) / max(1, total - warmup)
         return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
     if kind != "wsd":
         raise SystemExit(f"pipeline.schedule must be cosine or wsd, got {kind!r}")
+    floor = min(floor, top)  # an early deadline must never raise the rate to reach the floor
     start = total - decay if start is None else start
     t = (tokens - start) / max(1, total - start)
     return 1.0 if t < 0 else floor + (top - floor) * (1 - math.sqrt(min(1.0, t)))
@@ -1723,8 +1744,14 @@ class Run:
         counts = pget(cfg, "layers")
         self.parts = (explicit_partition(list(counts), n, self.stages) if counts
                       else partition(n, self.stages, head_cost=float(pget(cfg, "head_cost", 9.0)), recompute=rec))
-        # pipeline.host stands in for the machine's name (tests: ranks that act as separate machines)
-        self.hosts = self.gather(str(pget(cfg, "host") or socket.gethostname()))
+        # pipeline.host stands in for the machine's name (tests: ranks that act as separate machines).
+        # Prefer KRATER_NODE_RANK / NODE_RANK over socket.gethostname(): Apptainer containers on
+        # multi-node clusters can report identical hostnames, which breaks per-node export/wire/gather.
+        node_id = os.environ.get("KRATER_NODE_RANK")
+        if node_id in (None, ""):
+            node_id = os.environ.get("NODE_RANK")
+        default_host = f"node-{node_id}" if node_id not in (None, "") else socket.gethostname()
+        self.hosts = self.gather(str(pget(cfg, "host") or default_host))
         # whole files go to rank 0 through host memory, not through the GPUs' NCCL buffers
         td = dist.td if dist.enabled else None
         self.cpu_group = td.new_group(backend="gloo") if td is not None and td.get_backend() != "gloo" else None
@@ -1833,6 +1860,17 @@ class Run:
                 self.m_max = max(self.m_max, self.m_min)
                 self.m_count = max(self.m_count, self.m_min)
 
+        self.restore_batch_policy()
+
+    def restore_batch_policy(self) -> None:
+        # Old checkpoints averaged partial squares scaled by 1/(micro_batches * replicas)^2.
+        # A varying batch count makes that average impossible to rescale after the fact.
+        if self.meta.get("noise_version") != 2:
+            self.meta.pop("noise", None)
+            self.meta["noise_version"] = 2
+        if self.m_auto and "m_next" in self.meta:
+            self.meta["m_next"] = min(self.m_max, max(self.m_min, int(self.meta["m_next"])))
+
     # ---------------------------------------------------------- collectives
 
     def gather(self, obj) -> list:
@@ -1893,14 +1931,17 @@ class Run:
         if not self.meta.get("noise"):
             return
         g2, tr = self.meta["noise"]
-        c = max(tr / max(g2, 1e-300), 0.0)
+        if g2 <= 0 or tr < 0 or not math.isfinite(tr / g2):
+            return  # noisy step pushed EMA slope <= 0; keep previous m_next instead of spiking to m_max
+        c = max(tr / g2, 0.0)
         best = math.sqrt(c * max(self.meta["q"], 1e-3) / self.replicas)
         self.meta["m_next"] = int(min(self.m_max, max(self.m_min, round(best))))
 
     # ---------------------------------------------------------- start and resume
 
     def check_progress(self, meta: dict) -> None:
-        progress = tuple(meta.get(k) for k in ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files", "long_epoch_base"))
+        from .krater import RESUME_KEYS
+        progress = tuple(meta.get(k) for k in RESUME_KEYS)
         ranks = self.gather(progress)
         if meta.get("stream_key") != self.stream_key or any(x != progress for x in ranks):
             raise SystemExit("stage C checkpoint input settings or rank cursors differ; use fresh state and checkpoint directories")
@@ -1913,19 +1954,23 @@ class Run:
         if carry is not None and not self.step_root:
             raise SystemExit("pipeline.carry_step requires a cluster step_root")
         if carry is not None and self.resume_step is None:
-            from .krater import kept_step
+            from .krater import kept_step, newest_step
             root = pget(cfg, "carry_inputs") or os.getenv("KRATER_INPUT_DIR", "")
-            saved, sources = kept_step(root, int(carry), self.n_layers)
+            if str(carry) == "latest":  # the same run moved to new machines: its decay goes on
+                carry, saved, sources, kept = newest_step(root, self.n_layers)
+            else:
+                (saved, sources), kept = kept_step(root, int(carry), self.n_layers), True
             self.check_progress(saved)
             same = True
             if self.dist.rank == 0:
                 same = saved["files"] == row_files(get(data_cfg(cfg), "e2eqp.data"))
             if not self.dist.min_int(int(same)):
                 raise SystemExit("continuation needs the identical ordered generated files")
-            self.meta.update({k: v for k, v in saved.items() if k not in (
-                "end_tokens", "decay_from", "decay_top", "writing", "gathered")})
+            drop = ("writing", "gathered") + (("end_tokens", "decay_from", "decay_top") if kept else ())
+            self.meta.update({k: v for k, v in saved.items() if k not in drop})
             self.meta["rewarm_from"] = saved["tokens"]
-            log(f"importing KEEP step {carry} at {saved['tokens']} tokens with a fresh optimizer", self.dist.rank)
+            log(f"importing {'KEEP ' if kept else ''}step {carry} at {saved['tokens']} tokens with a fresh optimizer",
+                self.dist.rank)
             return sources, None, None, None
         mine = ckpt_steps(self.ckpt_dir, self.stage, self.stages, self.rep)
         if not pget(cfg, "exact_checkpoints", True):
@@ -1992,11 +2037,14 @@ class Run:
             raise SystemExit(f"step-{self.resume_step} (KRATER_RESUME_STEP) lacks DONE or this rank's layers on a machine")
         with open(meta_path, encoding="utf-8") as f:
             saved = json.load(f)
-        if saved.get("writing") or int(saved["step"]) != self.resume_step:
+        if not self.dist.min_int(int(not saved.get("writing") and saved.get("step") == self.resume_step)):
             raise SystemExit(f"step-{self.resume_step} holds an unfinished or different step")
         self.check_progress(saved)
         self.meta.update(saved)
-        if os.path.isfile(os.path.join(folder, KEEP)):  # kept before a decay: go on from the level phase
+        marked = os.path.isfile(os.path.join(folder, KEEP))
+        if any(other != marked for other in self.gather(marked)):
+            raise SystemExit("resume shards disagree on KEEP")
+        if marked:  # kept before a decay: go on from the level phase
             for k in ("end_tokens", "decay_from", "decay_top"):
                 self.meta.pop(k, None)
         self.meta["rewarm_from"] = self.meta["tokens"]
@@ -2022,14 +2070,18 @@ class Run:
         def complete(d):
             return d and all(os.path.isfile(os.path.join(d, f"layer_{i:03d}.pt")) for i in range(lo, hi))
 
-        if init == "e2e":
+        if init in ("e2e", "auto"):
             ready = complete(e2e) and (self.stage != self.stages - 1 or os.path.isfile(os.path.join(e2e, "final_norm.pt")))
-            if not self.dist.min_int(int(ready)):
+            have_e2e = self.dist.min_int(int(ready))
+        if init == "e2e":
+            if not have_e2e:
                 raise SystemExit("pipeline.init=e2e needs all stage B layers and the final norm on the ranks using them")
             init = e2e
         elif init == "auto":
-            init = e2e if self.dist.min_int(1 if complete(e2e) else 0) else (
-                state if self.dist.min_int(1 if complete(state) else 0) else None)
+            lat_dir = pget(cfg, "latent")
+            init = e2e if have_e2e else (
+                lat_dir if self.dist.min_int(1 if complete(lat_dir) else 0) else (
+                    state if self.dist.min_int(1 if complete(state) else 0) else None))
         elif init == "teacher":
             init = None
         elif not complete(init):
@@ -2328,7 +2380,10 @@ class Run:
             red = torch.cat([red, gsq])
             self.dist.all_sum(red)
             if self.engine.noise and len(micros) == m_step * self.replicas:
-                self.track_noise(red[4:4 + n_part].cpu() / self.replicas)
+                # Micro-batch losses are scaled by ~1/(m_step * replicas), so rescale partial squares
+                # by (m_step * replicas)^2 before EMA so changing m_step stays apples-to-apples.
+                scale_sq = float((m_step * self.replicas) ** 2) / self.replicas
+                self.track_noise(red[4:4 + n_part].cpu() * scale_sq)
             by_kind = self.by_kind(red[4 + n_part:])
             gnorm = math.sqrt(max(red[0].item(), 0.0) / self.replicas)  # each replica holds every gradient
             if not math.isfinite(gnorm):
@@ -2369,7 +2424,7 @@ class Run:
                 self.choose_micro(m_step, t_pipe, dt - t_pipe)
             if meta["step"] % log_every == 0 and meta.get("noise"):
                 g2, tr = meta["noise"]
-                b = tr / max(g2, 1e-300)
+                b = tr / g2 if g2 > 0 and tr >= 0 else math.nan
                 log(f"gradient noise scale {b:.1f} micro-batches, {b * k['tokens'] / len(micros) / 1e3:.0f}K tokens "
                     f"(this step: {m_step * self.replicas} micro-batches"
                     + (f"; the next: {meta['m_next'] * self.replicas})" if self.m_auto and "m_next" in meta else ")"),
@@ -2529,7 +2584,8 @@ class Run:
         self.flags[g] = {"stop": mx[0].item() > 0, "save": mx[1].item() > 0, "export": mx[2].item() > 0}
         self.flags.pop(g - 4, None)
         if noise and job["full"] and len(part) == job["m"]:
-            self.track_noise(red[5:5 + len(part)] / self.replicas)
+            scale_sq = float((job["m"] * self.replicas) ** 2) / self.replicas
+            self.track_noise(red[5:5 + len(part)] * scale_sq)
         self.master_v = g + 2
         if self.dist.rank == 0:
             self.report(job, red, mx, gnorm, self.by_kind(red[5 + len(part):]))
@@ -2557,7 +2613,7 @@ class Run:
             return
         if meta.get("noise"):
             g2, tr = meta["noise"]
-            b = tr / max(g2, 1e-300)
+            b = tr / g2 if g2 > 0 and tr >= 0 else math.nan
             log(f"gradient noise scale {b:.1f} micro-batches, {b * job['tokens'] / max(job['m'] * self.replicas, 1) / 1e3:.0f}K "
                 f"tokens (this step: {job['m'] * self.replicas} micro-batches"
                 + (f"; the next: {meta['m_next'] * self.replicas})" if self.m_auto and "m_next" in meta else ")"), 0)

@@ -925,3 +925,61 @@ def test_polish_continues_from_the_gathered_result(tiny, tmp_path):
         moved = [k for k in after if k.endswith(("k_proj.weight", "v_proj.weight", ".scales"))
                  and not torch.equal(after[k], before[k])]
         assert moved, i
+
+
+def test_partition_back_loads_24_gpus_and_keeps_stage0_light():
+    rec = [pipeline.recomputes(s, 24, 128, "auto", 2) for s in range(24)]
+    parts = pipeline.partition(52, 24, head_cost=9.0, recompute=rec)
+    counts = [hi - lo for lo, hi in parts]
+    assert sum(counts) == 52 and len(counts) == 24
+    assert counts[0] == 2  # stage 0 holds embed_tokens + max inflight: never 3!
+    assert counts[-1] == 1  # head stage takes 1 layer (cost 9+4=13 <= 15)
+    assert min(counts[:-1]) == 2  # zero idle 1-layer GPUs
+    assert counts[22] == 2  # non-recomputed inflight=2 stage stays at 2 layers (<=15 GiB VRAM)
+    assert sum(c == 3 for c in counts) == 5  # extra layers go to recomputed back stages
+
+
+def test_choose_micro_ignores_nonpositive_noise_slope():
+    run = types.SimpleNamespace(
+        stages=24, replicas=1, m_min=8, m_max=128, cfg={},
+        meta={"noise": [-1e-4, 10.0], "m_next": 16},
+    )
+    pipeline.Run.choose_micro(run, 16, 40.0, 2.0)
+    assert run.meta["m_next"] == 16  # must NOT spike to m_max=128 on negative slope!
+    run.meta["noise"] = [1.0, 9.0]
+    pipeline.Run.choose_micro(run, 16, 40.0, 2.0)
+    assert 8 <= run.meta["m_next"] <= 24
+
+
+
+def test_auto_init_falls_back_to_external_a_until_b_has_final_norm(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        folder.mkdir()
+        (folder / "layer_000.pt").touch()
+    run = types.SimpleNamespace(
+        cfg={"paths": {"state": str(tmp_path), "e2e": str(b)},
+             "pipeline": {"init": "auto", "latent": str(a)}},
+        stage=0, stages=1, dist=types.SimpleNamespace(min_int=int),
+    )
+    assert pipeline.Run.start_dirs(run, 0, 1) == (str(a), str(a))
+    (b / "final_norm.pt").touch()
+    assert pipeline.Run.start_dirs(run, 0, 1) == (str(b), str(a))
+
+
+def test_deadline_decay_takes_priority_over_remaining_warmup():
+    f = functools.partial(pipeline.lr_factor, kind="wsd", warmup=100, floor=0.1, decay=50)
+    top = f(29, 1000)
+    assert f(29, 60, start=29, top=top) == pytest.approx(top)
+    assert top > f(45, 60, start=29, top=top) > f(60, 60, start=29, top=top) == 0.1
+    assert f(12, 15, start=4, top=0.05) == 0.05
+
+
+def test_resume_discards_only_legacy_noise_and_respects_new_bounds():
+    run = types.SimpleNamespace(meta={"noise": [0.1, 0.2], "m_next": 128, "tokens": 120},
+                                m_auto=True, m_min=24, m_max=48)
+    pipeline.Run.restore_batch_policy(run)
+    assert run.meta == {"noise_version": 2, "m_next": 48, "tokens": 120}
+    run.meta.update(noise=[2.5, 5.0], m_next=8)
+    pipeline.Run.restore_batch_policy(run)
+    assert run.meta["noise"] == [2.5, 5.0] and run.meta["m_next"] == 24

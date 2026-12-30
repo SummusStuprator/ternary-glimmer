@@ -485,6 +485,9 @@ def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
     tot = [sum(v[i] for v in sums) for i in range(3)]
     out["all"] = {"kl": tot[0] / max(tot[2], 1), "top1": tot[1] / max(tot[2], 1), "tokens": int(tot[2])}
     if get(cfg, "e2eqp.long_data"):
+        # Preserve the generated "long" category alongside the position buckets.
+        if "long" in out:
+            out["generated_long"] = out.pop("long")
         out["long"] = evaluate_long(stack, student, cfg, dist)
     if not tot[2]:
         out["all"] = {"kl": None, "top1": None, "tokens": 0}
@@ -592,6 +595,9 @@ def probe_sensitivity(stack: Stack, student: Student, cfg: dict, dist: Dist, mod
                                                  dtype=torch.float64, device=dev)
                 del s_h
             lsums = dist.all_sum(lsums).cpu().tolist()
+            # Preserve the generated "long" category alongside the position buckets.
+            if "long" in out:
+                out["generated_long"] = out.pop("long")
             out["long"] = {nm: {"kl": v[0] / max(v[2], 1), "top1": v[1] / max(v[2], 1), "tokens": int(v[2])}
                            for nm, v in zip(long_names, lsums, strict=True) if v[2]}
         return out
