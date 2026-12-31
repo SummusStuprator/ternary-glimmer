@@ -4,7 +4,7 @@ Use [the main README](../README.md) for the model, token budget, checkpoints and
 
 ## Training container
 
-Build from the repository root for a local run. The state directory must be writable and persistent. This example starts Stage A on one machine with two 24 GB GPUs.
+For a local run without a container, follow the [two-GPU example](../README.md#quick-start). For Apptainer, build from the repository root. The state directory must be writable and persistent. This example starts Stage A on one machine with two 24 GB GPUs.
 
 ```bash
 apptainer build train.sif apptainer/train.def
@@ -19,6 +19,12 @@ For Krater, use a training definition pinned to a reviewed commit. The distribut
 2. Attach generation outputs as `job:<id>/outputs/` or put the JSONL under the input directory’s `rows/` subdirectory. A specific `ROWS_GLOB` overrides discovery. Keep one complete output per shard. Preserve the same file paths on resume.
 3. Reuse the original `long/` directory and manifest. When absent, the launcher builds rows from code repositories and books. Fetch failures can change the corpus. `LONG_TEXT=0` is suitable only for a separate experiment without long text.
 4. Provide every worker with the same rendezvous address `MASTER_ADDR` and port. Krater supplies `KRATER_NODE_COUNT` and `KRATER_NODE_RANK`. Outside Krater set `NNODES`, `NODE_RANK` and a persistent `STATE_DIR` on each host. Set `NGPU=2` when needed. Use `STAGE=netprobe` to check the links.
+
+### Running the stages
+
+The settings below select one stage at a time. After setting the variables for a stage, invoke `bash scripts/cluster_job.sh` from the repository root on each participating host, or use `/opt/tg/scripts/cluster_job.sh` inside the training image. When running locally, set `PYTHON` to the interpreter in your training environment. The script starts one process per GPU unless your scheduler has already done so.
+
+For a new experiment, save the git revision, teacher revision, generated shard list, long-text manifest, `cluster-run.yaml`, exact `STAGE_ARGS` and rank layout. The launcher writes the YAML **before** the trainer applies the command-line overrides. Archive it per stage. When switching jobs, start a fresh shell or clear stage-specific values such as `END_BY`, `STAGE_ARGS` and `EXPORT_FROM`.
 
 ### Launch settings
 
@@ -57,7 +63,7 @@ export STAGE=polish OMP_NUM_THREADS=6
 export STAGE_ARGS='--set polish.tokens=50000000 --set polish.chunk_tokens=131072 --set polish.grad_accum=1'
 ```
 
-**Export.** On one machine set `STAGE=export`, unset `STAGE_ARGS` and supply the chosen checkpoint. The launcher prefers D, C, B, then A when present. To override selection, set `EXPORT_FROM` to the exact student directory. Follow [export and evaluation](../README.md#export-and-evaluation) for the HF merge and GGUF conversion.
+**Export.** On one machine set `STAGE=export`, choose a fresh output directory, unset `STAGE_ARGS` and supply the chosen checkpoint. The launcher prefers D, C, B, then A when present. To override selection, set `EXPORT_FROM` to the exact student directory. Follow [export and evaluation](../README.md#export-and-evaluation) for the HF merge and GGUF conversion.
 
 ## Generating without vLLM
 
