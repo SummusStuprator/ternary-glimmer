@@ -1762,6 +1762,8 @@ class Run:
         # layers to step_root/step-<step>/ with DONE last, and resumes from pipeline.resume_step
         # (KRATER_RESUME_STEP), the newest step that every machine has or can get.
         self.step_root = pget(cfg, "step_root") or None
+        if pget(cfg, "keep_best_eval", False) and not self.step_root:
+            raise SystemExit("pipeline.keep_best_eval requires a separate step_root for compact checkpoints")
         resume = pget(cfg, "resume_step")
         self.resume_step = int(resume) if resume not in (None, "") else None
         if self.step_root:
@@ -1943,6 +1945,9 @@ class Run:
         from .krater import RESUME_KEYS
         progress = tuple(meta.get(k) for k in RESUME_KEYS)
         ranks = self.gather(progress)
+        cursor = meta.get("last_eval_tokens", 0)
+        if type(cursor) is not int or not 0 <= cursor <= meta["tokens"]:
+            raise SystemExit("stage C checkpoint has an invalid evaluation cursor")
         if meta.get("stream_key") != self.stream_key or any(x != progress for x in ranks):
             raise SystemExit("stage C checkpoint input settings or rank cursors differ; use fresh state and checkpoint directories")
 
@@ -2177,11 +2182,16 @@ class Run:
                     with open(os.path.join(self.out_dir, KEEP), "w", encoding="utf-8"):
                         pass
                 self.mark_done()
+            # Complete publication on every machine before retiring any previous best.
+            self.dist.barrier()
+            if first_here:
+                best = (publication.get("best_eval") or {}).get("step")
                 n_keep = max(2, int(pget(self.cfg, "keep_steps", 2)))
                 older = sorted(s for s, path in step_folders(self.step_root).items()
                                if s < publication["step"] and not os.path.isfile(os.path.join(path, KEEP)))
                 for s in older[:max(0, len(older) - (n_keep - 1))]:
-                    shutil.rmtree(step_dir(self.step_root, s), ignore_errors=True)
+                    if s != best:
+                        shutil.rmtree(step_dir(self.step_root, s), ignore_errors=True)
             self.dist.barrier()
 
     def mark_done(self) -> None:
@@ -2218,9 +2228,19 @@ class Run:
     def micros_of(self, pack: dict, answer_weight: float) -> list[dict]:
         return [build_micro(r, a, answer_weight) for r, a in pack["rows"]]
 
+    def audit_batch(self, pack: dict, step: int, before: int, answer_weight: float) -> None:
+        if self.dist.rank == 0 and pget(self.cfg, "audit_batches", False):
+            # Include micro-batch boundaries, answer offsets and weighting. Overlap can read
+            # ahead, so only pair planned batches whose training steps actually completed.
+            data = json.dumps([pack["rows"], answer_weight], separators=(",", ":")).encode()
+            log(f"planned step {step} before {before} batch_sha256 {hashlib.sha256(data).hexdigest()}", 0)
+
     def evaluate(self) -> dict:
         if self._held is None:
             self._held = self.dist.broadcast_obj(eval_micros(self.dcfg) if self.dist.rank == 0 else None)
+            data = json.dumps(self._held, separators=(",", ":")).encode()
+            self.panel_sha256 = hashlib.sha256(data).hexdigest()
+            log(f"eval panel_sha256 {self.panel_sha256}", self.dist.rank)
         held = self._held
         micros = [build_micro(rows, [0] * len(rows), 1.0, kind=kind) for kind, rows in held]
         out = self.engine.eval_pass(micros) if self.replica == 0 else None
@@ -2239,7 +2259,38 @@ class Run:
             result["all"] = {"kl": None, "top1": None, "tokens": 0}
         return result
 
+    def record_eval(self, *, periodic: bool = False) -> bool:
+        """Return whether this periodic measurement needs a new compact export."""
+        res = self.evaluate()
+        if not res["all"]["tokens"]:
+            raise SystemExit("no scored positions in the stage C evaluation panel")
+        metrics = res["all"]
+        if not all(math.isfinite(metrics[k]) for k in ("kl", "top1")):
+            raise SystemExit("nonfinite Stage C evaluation")
+        self.meta["last_eval_tokens"] = self.meta["tokens"]
+        log(f"eval at {self.meta['tokens']} tokens: {json.dumps(res)}", self.dist.rank)
+        # A startup measurement may be of an imported parent. Never rewrite its shards.
+        if not (periodic and self.step_root and pget(self.cfg, "keep_best_eval", False)):
+            return False
+        best = self.meta.get("best_eval")
+        if best and best["panel"] == self.panel_sha256:
+            done = os.path.join(step_dir(self.step_root, best["step"]), "DONE")
+            # A carry to fresh machines may have only the most recent checkpoint.
+            if self.dist.min_int(int(os.path.isfile(done))) and metrics["kl"] >= best["kl"]:
+                return False
+        self.meta["best_eval"] = {
+            "step": self.meta["step"], "tokens": self.meta["tokens"], "panel": self.panel_sha256,
+            "kl": metrics["kl"], "top1": metrics["top1"],
+        }
+        log(f"new best periodic KL {metrics['kl']:.6f} at step {self.meta['step']}", self.dist.rank)
+        return True
+
     def train(self, max_steps: int = 0) -> bool:
+        # Legacy checkpoints never recorded evaluation progress. Catch up once if overdue.
+        interval = float(pget(self.cfg, "eval_every_tokens", 0) or 0)
+        elapsed = self.meta["tokens"] - self.meta.get("last_eval_tokens", 0)
+        if pget(self.cfg, "eval_on_start", False) or (interval > 0 and elapsed >= interval):
+            self.record_eval()
         if self.overlap:
             return self.train_stream(max_steps)
         cfg, meta = self.cfg, self.meta
@@ -2274,7 +2325,6 @@ class Run:
         seed = int(get(cfg, "seed", 0))
         stream = (micro_stream(self.dcfg, meta["files"], meta, seed) if self.dist.rank == 0 else None)
         last_save = last_export = time.monotonic()
-        last_eval = meta["tokens"]
         t_run, tok_run = time.monotonic(), meta["tokens"]
         reserve = 60 * float(pget(cfg, "end_reserve_minutes", 45))
         took: dict[str, float] = {}  # seconds the last save, export and evaluation took (the end needs all three)
@@ -2297,6 +2347,13 @@ class Run:
                         left=run_end(meta, budget) - meta["tokens"] if decaying else None)
             pack = self.dist.broadcast_obj(pack)
             new_end = pack.get("end_tokens")
+            # Save the updated evaluation cursor even when a checkpoint is due at the same step.
+            if (eval_every > 0 and meta["tokens"] - meta.get("last_eval_tokens", 0) >= eval_every
+                    and (new_end is None or meta["tokens"] < new_end)):
+                t1 = time.monotonic()
+                if self.record_eval(periodic=True):
+                    pack["export"] = True
+                took["eval"] = time.monotonic() - t1
             if new_end is not None and int(new_end) < run_end(meta, budget):
                 if keep_predecay and self.step_root and meta.get("decay_from") is None:
                     # the last state of the level phase, in a step folder that is never pruned: a later
@@ -2314,8 +2371,6 @@ class Run:
             end = run_end(meta, budget)
             if meta["tokens"] >= end:
                 break  # the deadline has come: the rows just read are not counted, so the cursor stays
-            # on a Krater cluster every compact step also has its exact checkpoint, so a restart of the
-            # same machines loses nothing
             if exact and (pack["save"] or (pack["export"] and self.step_root)):
                 t1 = time.monotonic()
                 self.save_full()
@@ -2326,14 +2381,9 @@ class Run:
                 self.export()
                 last_export = time.monotonic()
                 took["export"] = last_export - t1
-            if eval_every and meta["tokens"] - last_eval >= eval_every:
-                t1 = time.monotonic()
-                res = self.evaluate()
-                took["eval"] = time.monotonic() - t1
-                log(f"eval at {meta['tokens']} tokens: {json.dumps(res)}", self.dist.rank)
-                last_eval = meta["tokens"]
             if not pack["rows"]:
                 break
+            self.audit_batch(pack, meta["step"] + 1, meta["tokens"], aw)
             micros = self.micros_of(pack, aw)
             m_step = pack["m"]
             k = {"tokens": max(sum(mb["tokens"] for mb in micros), 1),
@@ -2668,7 +2718,7 @@ class Run:
         self.waits = self.t_work = 0.0
         self.last_save = self.last_export = time.monotonic()
         self.served: dict[str, int] = {}  # the step at which each action was last done
-        self.last_eval = meta["tokens"]
+        self.last_eval = meta.get("last_eval_tokens", 0)
         self.t_run, self.tok_run, self.last_done = time.monotonic(), meta["tokens"], None
         cache = self.model.cache
         self.small = [i for i, (p, m) in enumerate(zip(self.optim.params, self.optim.master, strict=True)) if m is not p]
@@ -2700,8 +2750,8 @@ class Run:
                 stopped = self.dist.min_int(0 if STOP["flag"] else 1) == 0
                 self.use_version(meta["step"])  # the newest weights: what is evaluated, exported, saved
                 if "eval" in wants:
-                    res = self.evaluate()
-                    log(f"eval at {meta['tokens']} tokens: {json.dumps(res)}", self.dist.rank)
+                    if self.record_eval(periodic=True) and "export" not in wants:
+                        wants.append("export")
                     self.last_eval = meta["tokens"]
                 if "done" in wants:
                     return True  # main saves and exports
@@ -2874,6 +2924,7 @@ class Segment:
             self.dry = True
             return False
         run, c = self.run, self.plan_cfg
+        run.audit_batch(pack, self.g0 + len(self.steps) + 1, self.tokens, c["aw"])
         allm = run.micros_of(pack, c["aw"])
         micros = allm[run.replica::run.replicas]
         k = {"tokens": max(sum(mb["tokens"] for mb in allm), 1), "weight": max(sum(mb["n_w"] for mb in allm), 1e-9)}
@@ -2931,7 +2982,7 @@ class Segment:
         flags = run.flags.get(g - 2, {})
         wants = {k for k in ("stop", "save", "export")  # a request from before the action was done is stale
                  if flags.get(k) and g - 2 >= run.served.get(k, -2) - 1}
-        if c["eval_every"] and after - run.last_eval >= c["eval_every"]:
+        if c["eval_every"] > 0 and after - run.last_eval >= c["eval_every"]:
             wants.add("eval")
         if after >= c["budget"] or (c["max_steps"] and g + 1 >= c["max_steps"]):
             wants.add("done")
@@ -2962,6 +3013,19 @@ class Segment:
         last = self.last(t) + 1 == self.count()
         self.run.step_done(self.g0 + t, self.steps[t], partial, hold=last)
 
+class ProbeRun(Run):
+    """Use a separate scratch directory. Never prune or publish a training checkpoint."""
+
+    def drop_full_after(self, mine: dict[int, str], step: int) -> None:
+        pass
+
+    def save_full(self) -> None:
+        raise RuntimeError("checkpoint write attempted in a probe")
+
+    def export(self, gather: bool = False, keep: bool = False) -> None:
+        raise RuntimeError("export attempted in a probe")
+
+
 def main(argv=None) -> int:
     import yaml
     ap = argparse.ArgumentParser(description="pipeline-parallel end-to-end training (stage C)")
@@ -2969,7 +3033,8 @@ def main(argv=None) -> int:
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--gather", action="store_true",
                     help="write the newest state of every rank's layers and gather them on rank 0's machine")
-    ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (tests)")
+    ap.add_argument("--max-steps", type=int, default=0, help="stop at this absolute step (tests)")
+    ap.add_argument("--probe-steps", type=int, help="run N additional updates in isolation, log scores, save nothing")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override a config value, e.g. pipeline.lr_weights=2e-5 (repeatable)")
     args = ap.parse_args(argv)
@@ -2977,6 +3042,22 @@ def main(argv=None) -> int:
         cfg = apply_overrides(yaml.safe_load(f), args.set)
     signal.signal(signal.SIGTERM, lambda *_: STOP.update(flag=True))
     dist = Dist()
+    if args.probe_steps is not None:
+        if args.probe_steps < 1 or args.max_steps or args.eval_only or args.gather:
+            ap.error("--probe-steps needs a positive count and no other action")
+        if pget(cfg, "end_by") is not None or os.environ.get("TG_PIPELINE_DUMP"):
+            ap.error("unset end_by and TG_PIPELINE_DUMP for paired probes")
+        cfg["pipeline"].update(save_every_minutes=math.inf, export_every_minutes=math.inf,
+                               audit_batches=True, eval_on_start=True, keep_best_eval=False)
+        run = ProbeRun(cfg, dist)
+        target = run.meta["step"] + args.probe_steps
+        if not run.train(target) or run.meta["step"] != target:
+            raise SystemExit("probe incomplete, discard the comparison")
+        if run.meta.get("last_eval_tokens") != run.meta["tokens"]:
+            run.record_eval()
+        log(f"probe complete at step {target}, no weights saved", dist.rank)
+        dist.barrier()
+        return 0
     run = Run(cfg, dist)
     if args.eval_only:
         res = run.evaluate()

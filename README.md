@@ -33,18 +33,27 @@ Each stage addresses a different source of error. The table gives the reference 
 | A · [Block-AP](tg/blockap.py) | Fit each layer to the teacher's output, using the preceding student layers as input | One machine, 1.5M calibration tokens reused for five epochs, 30% long text |
 | B · [E2E-QP](tg/e2eqp.py) | Freeze the ternary codes and tune scales and norms end to end | Four machines, 8M tokens, 16K generated and long rows, 131,072-token chunks, one accumulation step |
 | C · [Pipeline](tg/pipeline.py) | Update the latent weights, scales, norms and dense K/V projections across all 52 layers | Twelve machines, 24 pipeline ranks, 4,096 tokens per micro-batch, 24–48 micro-batches per step, 20% long text |
-| D · [Long-context polish](tg/e2eqp.py) | Freeze codes again and tune scales, norms and K/V against longer sequences | Planned comparison against C, 50M tokens, 16K rows, 75% long text |
+| D · [Long-context polish](tg/e2eqp.py) | Freeze codes again and tune scales, norms and K/V against longer sequences | First candidate from C, 16M positions, 16K windows, 75% long text |
 
-These are **run overrides**. The base YAML still specifies 3M calibration tokens and four epochs for A, 32K row limits for B and 16M tokens for D; the larger A and B settings exhausted host memory on these nodes. Check the [launch settings](apptainer/README.md#training-container) before starting a job, and monitor pinned host memory as well as VRAM.
+The **run overrides** for A and B reduce the base configuration of 3M calibration tokens and four epochs for A and 32K row limits for B. Those larger settings exhausted host memory on these nodes. Check the [launch settings](apptainer/README.md#training-container) before starting a job, and monitor pinned host memory as well as VRAM.
 
 Stage C uses warmup, a stable learning rate and a final decay (`pipeline.schedule: wsd`). The reference settings warm up over 20M positions and reserve up to 400M for decay to 10% of the peak rate. With `END_BY`, the scheduler estimates how much work will fit from observed throughput and reserves at least 45 minutes for saving, gathering and evaluation. The large value of `pipeline.tokens` in the YAML lets the deadline govern this run.
 
 For a fixed-budget experiment, leave `END_BY` unset and choose `pipeline.tokens`, `pipeline.warmup_tokens` and `pipeline.decay_tokens` together. Keep the sum of warmup and decay below the budget if you want a stable middle phase. Record actual positions and optimizer steps alongside elapsed time. Packing and automatic micro-batch counts change how many tokens each step sees.
 
+### Testing a lower latent learning rate
+
+The cluster config evaluates the starting weights and repeats the held-out check every 10 million positions. Each periodic score appears in the coordinator log. Only the final gather writes `eval.json`. Checkpoints carry the evaluation cursor across restarts. A pre-update evaluation starts a new interval. With startup scoring disabled, an older checkpoint with no cursor triggers one catch-up measurement if already overdue.
+
+The [recovery experiment](configs/stage-c-recovery.args) tests a latent weight learning rate of `1.5e-5`. The control uses `5e-5`. Both retain the same scale, norm and dense rates. Start from the same immutable parent and keep the data, partition, update count and schedule identical. The lower rate is experimental. Compare KL and top-1 agreement on the same panel and use a separate set of tasks before selecting an export.
+
+For isolated short trials, use `--probe-steps N` on both arms with fresh scratch directories and no deadline. This counts additional updates from the parent, scores the baseline and endpoint and disables trainer checkpoint writes and pruning. Use a fixed micro-batch count. Check that the logged panel digest and every completed step's planned batch digest match. A prefetched batch without a completed step does not count. A compact parent starts both arms with fresh optimizer state and the same learning-rate ramp.
+
 ### Checkpoints and continuation
 
 The reference Krater run disables exact optimizer checkpoints. The following step folders and retention rules apply when the launcher sets `pipeline.step_root`. Outside Krater the launcher normally updates `STATE_DIR/pipeline` in place. C exports compact shards approximately **hourly** at step boundaries and on a clean stop. Each machine writes `step-N/DONE` last. The local pruning policy retains the two newest ordinary steps and protects the pre-decay step with `KEEP`. Each distributed set with int8 latents takes roughly 31–32 GB in total. Budget room for the incoming set, a protected set, the final gather and other jobs, and check remote storage separately.
 
+- With a cluster step root, `pipeline.keep_best_eval=true` exports a new lowest periodic held-out KL when measured and exempts that step from local rotation. Read `best_eval.step`, `kl`, `top1`, and `panel` in the latest `pipeline_meta.json`. The starting model and final gather are separate references. This uses up to one additional compact set. It never sets the pre-decay `KEEP` marker. Check that every host has uploaded its shards before relying on remote recovery. The default exporter still selects the latest whole step. To evaluate the best step specifically, attach only that step from each host.
 - On a cluster restart, the launcher reads `KRATER_RESUME_STEP`. Compact recovery restores the row cursor and model with fresh optimizer state and a short learning-rate ramp. Exact recovery requires separately enabled full checkpoints on every rank.
 - For a new cluster, attach the same step from **every original machine**, the identical ordered generation files and long corpus. Preserve the run ID, data paths, seed, quantization and stream settings. A gathered export alone normally lacks the remote latent weights.
 - On the current source, `--set pipeline.carry_step=latest` chooses the newest complete compatible shard set among the attached step folders and preserves an ordinary step's decay state. Use `--set pipeline.carry_step=N` with a genuine pre-decay `KEEP` to extend the plateau. Never manufacture a marker on an in-decay step. Older pinned images may support only the numbered form.
@@ -192,7 +201,9 @@ Streaming saves the drain, P - 1 micro-batch times a step, but needs at least P 
 
 Stage C trains on rows of 4K tokens. Stage D then runs stage B's trainer once more from stage C's result, with the codes frozen and the `polish:` settings over stage B's: three quarters long text at up to 16K tokens, and `k_proj` and `v_proj` trained along with the scales and norms (`train_kv`). These set how the global layers' attention spreads over a long context, which a 4K window says little about. In small-model trials it took 6% of stage C's tokens, at 8K, and lowered the KL at positions 4K to 8K by 6.1% and on out-of-domain text by 3.6%, with the in-domain KL unchanged (scales and norms alone: 3.7% and 2.0%).
 
-It writes to `STATE/polish` and keeps its own checkpoint there, so it never touches stage C's folder. `STAGE=polish STAGE_ARGS=--eval-only` before it evaluates stage C's result the same way, including the KL by position up to 128K, and `STAGE=export` takes the polished student unless `EXPORT_FROM` names another folder. Each machine running it needs stage C's gathered folder, so it runs on rank 0's machine or on copies.
+Time a disposable 1M-position trial before the 16M-position comparison. Consider a separate 50M candidate from the same Stage C parent if the first trial improves long-context fidelity without hurting short tasks. See the [release checks](RELEASE.md) for runtime sizing and paired evaluation.
+
+Stage D writes to `STATE/polish` and keeps its own checkpoint there, so it never touches stage C's folder. `STAGE=polish STAGE_ARGS=--eval-only` before it evaluates stage C's result the same way, including the KL by position up to 128K, and `STAGE=export` takes the polished student unless `EXPORT_FROM` names another folder. Each machine running it needs stage C's gathered folder, so it runs on rank 0's machine or on copies.
 
 ### Long sequences and ablations
 
@@ -209,6 +220,8 @@ For a controlled A ablation, start each run in a separate `STATE_DIR` with `--la
 Three stage B options are off by default: `e2eqp.bf16_sync` averages the gradients in bf16, which halves the traffic between machines but rounds them; `e2eqp.answer_weight` weighs the positions that predict the teacher's final answer more, and `e2eqp.train_kv` also tunes the full-precision keys and values (2.8 GB more on the GPU, so with 16K long rows).
 
 ## Export and evaluation
+
+See [Stage D and release checks](RELEASE.md) for paired evaluations, a disposable throughput trial, direct HF export and functional tests.
 
 Before polishing, run `STAGE=polish STAGE_ARGS=--eval-only` on a clean evaluation state with the gathered C checkpoint. Save per-kind KL, top-1 agreement and long-text position buckets, and score D on the same held-out inputs. `--probe groups` and `--probe layers` substitute teacher BF16 tensors to screen for sensitive projections; measure any proposed mixed-precision export separately.
 

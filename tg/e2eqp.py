@@ -460,10 +460,24 @@ def load_ckpt(path: str, student: Student, opt) -> dict:
     return ck["meta"]
 
 
-def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
+def panel_identity(held, dist: Dist) -> dict:
+    """Bind the metric to ordered token IDs and kinds, including the actual truncation."""
+    digest = hashlib.sha256()
+    for row in held:
+        digest.update(json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode())
+        digest.update(b"\n")
+    identity = {"sha256": digest.hexdigest(), "rows": len(held)}
+    if not dist.min_int(int(dist.broadcast_obj(identity) == identity)):
+        raise SystemExit("evaluation rows differ between ranks")
+    return identity
+
+
+def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist, *, panels=None) -> dict:
     """KL(T=1) and top-1 agreement per kind on the held-out rows, summed over the ranks."""
     dev, micro = dist.device, int(get(cfg, "e2eqp.micro_tokens", 4096))
     held = eval_rows(cfg)
+    if panels is not None:
+        panels["generated"] = panel_identity(held, dist)
     kinds = sorted({k for k, _ in held})
     sums = torch.zeros((max(len(kinds), 1), 3), dtype=torch.float64, device=dev)
     for ki, kind in enumerate(kinds):
@@ -488,7 +502,7 @@ def evaluate(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
         # Preserve the generated "long" category alongside the position buckets.
         if "long" in out:
             out["generated_long"] = out.pop("long")
-        out["long"] = evaluate_long(stack, student, cfg, dist)
+        out["long"] = evaluate_long(stack, student, cfg, dist, panels=panels)
     if not tot[2]:
         out["all"] = {"kl": None, "top1": None, "tokens": 0}
     return out
@@ -505,14 +519,17 @@ def position_buckets(n: int, edges: list[int]) -> list[tuple[int, int]]:
     return out
 
 
-def evaluate_long(stack: Stack, student: Student, cfg: dict, dist: Dist) -> dict:
+def evaluate_long(stack: Stack, student: Student, cfg: dict, dist: Dist, *, panels=None) -> dict:
     """KL(T=1) and top-1 agreement by position on held-out long-text rows (their first
     long_eval_len tokens), forward only: whether the student still reads far back as the
     teacher does. Buckets end at 4K, 32K and 128K tokens."""
     dev = dist.device
     n = int(get(cfg, "e2eqp.long_eval_len", 131072))
     want = int(get(cfg, "e2eqp.long_eval_rows", 8))
-    held = [ids[:n] for _, ids in long_rows(get(cfg, "e2eqp.long_data"), holdout=True)][:want]
+    from itertools import islice
+    held = [ids[:n] for _, ids in islice(long_rows(get(cfg, "e2eqp.long_data"), holdout=True), want)]
+    if panels is not None:
+        panels["documents"] = panel_identity(held, dist)
     edges = [4096, 32768, 131072]
     names = [f"{a // 1024}K-{b // 1024}K" for a, b in position_buckets(max(edges) * 8, edges)]
     sums = torch.zeros((len(names), 3), dtype=torch.float64, device=dev)
@@ -653,11 +670,55 @@ def polish_config(cfg: dict, overrides: list[str] = ()) -> dict:
     return apply_overrides(cfg, [p for p in overrides if p.startswith("e2eqp.")])
 
 
+def release_digest(folder, layers):
+    """Fingerprint model files only. Excludes optimizer state and job metadata."""
+    h = hashlib.sha256()
+    for name in [*(f"layer_{i:03d}.pt" for i in range(layers)), "final_norm.pt"]:
+        h.update(name.encode())
+        with open(os.path.join(folder, name), "rb") as f:
+            while chunk := f.read(4 << 20):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+def release_scores(stack, student, cfg, dist, parent, meta, stage):
+    """Same generated families at both lengths, plus one long-document pass."""
+    reports = {}
+    for length in (4096, 16384):
+        settings = dict(cfg["e2eqp"], max_len=length, gen_max_len=length, micro_tokens=4096)
+        if length == 4096:
+            settings.pop("long_data", None)
+        panels = {}
+        scores = evaluate(stack, student, dict(cfg, e2eqp=settings), dist, panels=panels)
+        if not scores["all"]["tokens"] or (length == 16384 and not scores.get("long")):
+            raise SystemExit("empty release panel")
+        reports[str(length)] = {"panels": panels, "scores": scores}
+    result = {"schema": 1, "stage": stage, "parent_step": parent["step"],
+              "parent_stream": parent["stream_key"], "parent_weights": student.source_digest,
+              "trained_positions": meta["tokens"], "updates": meta["step"],
+              "budget": int(get(cfg, "e2eqp.tokens")) if stage == "D" else 0,
+              "reports": reports}
+    if dist.rank == 0:
+        state = get(cfg, "paths.e2e" if stage == "D" else "paths.state")
+        result["files_sha256"] = release_digest(state, stack.n_layers)
+        folder = os.environ.get("KRATER_OUTPUT_DIR") or get(cfg, "paths.e2e")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "release_eval.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(result, f, allow_nan=False, indent=2)
+        os.replace(path + ".tmp", path)
+        log(f"release evaluation written to {path}", dist.rank)
+    return reports["16384"]["scores"]
+
+
 def main(argv=None) -> int:
     import yaml
     ap = argparse.ArgumentParser(description="E2E-QP stage of the single-machine pipeline")
     ap.add_argument("--config", required=True)
     ap.add_argument("--eval-only", action="store_true")
+    ap.add_argument("--release-eval", type=int, metavar="C_STEP",
+                    help="score C (--eval-only) or D against paired panels and require this parent step")
+    ap.add_argument("--qualify", action="store_true", help="time a disposable D trial without saving weights")
     ap.add_argument("--probe", choices=["groups", "layers"], default=None,
                     help="measure KL drop when swapping each projection group or layer back to teacher BF16")
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (tests)")
@@ -668,6 +729,10 @@ def main(argv=None) -> int:
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override a config value, e.g. e2eqp.lr=2e-5 (repeatable)")
     args = ap.parse_args(argv)
+    if (args.release_eval is not None or args.qualify) and (
+            not args.polish or args.probe or args.max_steps or not args.release_eval or
+            args.release_eval < 1 or (args.qualify and args.eval_only)):
+        ap.error("release scoring and qualification require --polish --release-eval C_STEP and full budgets")
     with open(args.config, encoding="utf-8") as f:
         cfg = apply_overrides(yaml.safe_load(f), args.set)
     if args.polish:
@@ -690,7 +755,17 @@ def main(argv=None) -> int:
         raise SystemExit("stage D needs the gathered stage C final norm")
     if args.polish:
         from .stream import check_gather
-        check_gather(state_dir, required=bool(get(cfg, "e2eqp.require_gather", False)))
+        parent = check_gather(state_dir, required=bool(args.release_eval or get(cfg, "e2eqp.require_gather", False)))
+        if args.release_eval:
+            if parent["step"] != args.release_eval or not parent.get("stream_key"):
+                raise SystemExit("wrong Stage C parent step or missing stream key")
+            if not get(cfg, "e2eqp.long_data") or not get(cfg, "e2eqp.train_kv"):
+                raise SystemExit("release jobs require the long-text input and train_kv")
+            if not get(cfg, "e2eqp.require_budget"):
+                raise SystemExit("enable e2eqp.require_budget for release jobs")
+            if (args.eval_only or args.qualify) and not dist.min_int(int(not any(
+                    name.endswith(".pt") for name in os.listdir(out_dir)))):
+                raise SystemExit("use a fresh output directory for the Stage C baseline or qualification")
     # an evaluation of a finished stage B (or D) whose optimizer checkpoint is gone measures the layers
     # it exported, never stage A's in their place
     src_dir = state_dir
@@ -721,6 +796,9 @@ def main(argv=None) -> int:
                          "every machine the same files (LONG_DIR, or the first job's checkpoints as an input)")
     spec = ["family-windows-v1", cfg.get("run_id"), student.source_digest, cfg.get("seed"),
             {k: get(cfg, "e2eqp." + k) for k in settings}] + ([long_key] if long_key else [])
+    if args.release_eval:
+        spec.append([args.release_eval, parent["stream_key"], get(cfg, "e2eqp.tokens"), base_lrs,
+                     get(cfg, "e2eqp.clip"), answer_weight])
     key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     meta = {"step": 0, "cursor": 0, "chunk_done": 0, "tokens": 0, "files": None, "source": key,
             "world": dist.world}
@@ -751,7 +829,8 @@ def main(argv=None) -> int:
         del opt
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        res = evaluate(stack, student, cfg, dist)
+        res = (release_scores(stack, student, cfg, dist, parent, meta, "C") if args.release_eval
+               else evaluate(stack, student, cfg, dist))
         res["evaluated"] = (f"{ckpt_path} at step {meta['step']}" if have else
                             f"the layers in {src_dir}" + (" (no e2eqp.pt beside them)" if src_dir != state_dir else ""))
         log(json.dumps(res), dist.rank)
@@ -841,7 +920,8 @@ def main(argv=None) -> int:
             grads = [p.grad for p in params if p.grad is not None]
             dist.all_mean(grads, bf16=bf16_sync)
             torch._foreach_mul_(grads, dist.world / max(step_weight, 1e-9))
-            gnorm = torch.nn.utils.clip_grad_norm_(params, float(get(cfg, "e2eqp.clip", 1.0)))
+            gnorm = torch.nn.utils.clip_grad_norm_(params, float(get(cfg, "e2eqp.clip", 1.0)),
+                                                  error_if_nonfinite=True)
             opt.step()
             opt.zero_grad(set_to_none=False)
             meta["step"] += 1
@@ -857,7 +937,7 @@ def main(argv=None) -> int:
             if meta["tokens"] >= budget or (args.max_steps and meta["step"] >= args.max_steps) or stop_now:
                 done = not stop_now
                 break
-            if time.monotonic() - last_save > save_every and dist.rank == 0:
+            if not args.qualify and time.monotonic() - last_save > save_every and dist.rank == 0:
                 save_ckpt(ckpt_path, student, opt, meta)
                 last_save = time.monotonic()
         else:
@@ -865,6 +945,20 @@ def main(argv=None) -> int:
             meta["chunk_done"] = 0
             continue
         break
+    if args.qualify:
+        if not done or meta["tokens"] < budget:
+            raise SystemExit("qualification stopped early")
+        elapsed = time.monotonic() - t0
+        timing = {"positions": meta["tokens"], "steps": meta["step"], "seconds": elapsed,
+                  "positions_per_s": meta["tokens"] / elapsed, "world": dist.world,
+                  "parent_step": parent["step"], "parent_weights": student.source_digest,
+                  "peak_allocated_bytes_rank0": torch.cuda.max_memory_allocated(dev) if dev.type == "cuda" else 0}
+        if dist.rank == 0:
+            folder = os.environ.get("KRATER_OUTPUT_DIR") or out_dir
+            with open(os.path.join(folder, "qualification.json"), "w", encoding="utf-8") as f:
+                json.dump(timing, f, indent=2, allow_nan=False)
+            log(json.dumps(timing), dist.rank)
+        return 0
     if dist.rank == 0:
         save_ckpt(ckpt_path, student, opt, meta)
     # the signal may reach only one rank: all of them finish (with collectives) or none does
@@ -884,7 +978,8 @@ def main(argv=None) -> int:
             p.grad = None
         if dev.type == "cuda":
             torch.cuda.empty_cache()
-        res = evaluate(stack, student, cfg, dist)
+        res = (release_scores(stack, student, cfg, dist, parent, meta, "D") if args.release_eval
+               else evaluate(stack, student, cfg, dist))
         log(f"finished at step {meta['step']}: {json.dumps(res)}", dist.rank)
         if dist.rank == 0:
             with open(os.path.join(out_dir, "eval.json"), "w", encoding="utf-8") as f:

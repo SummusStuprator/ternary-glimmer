@@ -54,13 +54,19 @@ host="node-${KRATER_NODE_RANK:-${NODE_RANK:?set the node rank}}"
 export STAGE_ARGS="--set run_id=$RUN_ID --set pipeline.host=$host --set pipeline.layers=$layers --set pipeline.keep_graphs=2 --set pipeline.micro_min=24 --set pipeline.micro_max=48 --set pipeline.export_every_minutes=60"
 ```
 
+For the optional lower-rate test on this source version, append the following to the Stage C settings before starting the job. The profile assumes a cluster step root and space for one more compact checkpoint. Keep the same settings for the control and append `--set pipeline.lr_weights=5e-5` last. Older images without these evaluation and retention options require a separate validation of their capabilities.
+
+```bash
+export STAGE_ARGS="$STAGE_ARGS $(cat configs/stage-c-recovery.args)"
+```
+
 For a new cluster continuing C, use a fresh checkpoint directory and the [continuation procedure](../README.md#checkpoints-and-continuation). Limit inputs to the chosen step from each prior node when local staging space is tight. Do not mix smoke-test and training checkpoints. Validate one save, a restart and a gather before a long allocation.
 
-**D, proposed four-machine comparison.** Supply the gathered C result or a complete set of C shards, plus the same generated and long rows on every host. Evaluate C first in a fresh state with `STAGE=polish` and `STAGE_ARGS=--eval-only`. Use a separate output directory for each comparison. The following settings request 50M polish tokens.
+**D, four-machine comparison.** Supply the same gathered C result and the same generated and long rows on every host. Set `C_STEP` to the selected checkpoint step. Run the [baseline and timing jobs](../RELEASE.md#three-jobs) first. Use fresh output directories for each job and check that the container includes the release evaluator.
 
 ```bash
 export STAGE=polish OMP_NUM_THREADS=6
-export STAGE_ARGS='--set polish.tokens=50000000 --set polish.chunk_tokens=131072 --set polish.grad_accum=1'
+export STAGE_ARGS="--release-eval $C_STEP --set polish.tokens=16000000 --set polish.chunk_tokens=131072 --set polish.grad_accum=1 --set e2eqp.require_budget=true"
 ```
 
 **Export.** On one machine set `STAGE=export`, choose a fresh output directory, unset `STAGE_ARGS` and supply the chosen checkpoint. The launcher prefers D, C, B, then A when present. To override selection, set `EXPORT_FROM` to the exact student directory. Follow [export and evaluation](../README.md#export-and-evaluation) for the HF merge and GGUF conversion.

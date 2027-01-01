@@ -624,3 +624,24 @@ def test_a_score_that_cannot_be_written_leaves_the_step_finished(tmp_path, monke
     assert (tmp_path / "DONE").exists() and not (tmp_path / "eval.json").exists()
     run.write_eval({"kl": 1.0, "pipeline_step": 3})
     assert json.loads((tmp_path / "eval.json").read_text())["pipeline_step"] == 3 and (tmp_path / "DONE").exists()
+
+
+def test_periodic_best_on_separate_hosts(tiny, tmp_path):  # noqa: F811
+    base = pipe_cfg(tmp_path, tiny, exact_checkpoints=False, keep_best_eval=True, eval_on_start=True,
+                    eval_every_tokens=1, export_every_minutes=0)
+    _run(_machines(tmp_path, base), "--max-steps", "4")
+    _run(_machines(tmp_path, base, resume_step=4), "--max-steps", "6")
+    winners = []
+    for r in range(2):
+        root = tmp_path / f"ck{r}"
+        with open(root / "step-6" / "pipeline_meta.json") as f:
+            saved = json.load(f)
+        best = saved["best_eval"]
+        winners.append(best)
+        assert 1 <= best["step"] < 6
+        step = root / f"step-{best['step']}"
+        assert (step / "DONE").exists() and not (step / "KEEP").exists()
+        with open(step / "pipeline_meta.json") as f:
+            assert json.load(f)["best_eval"] == best
+        assert set(pipeline.step_folders(str(root))) == {5, 6, best["step"]}
+    assert winners[0] == winners[1]

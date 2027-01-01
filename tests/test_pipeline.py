@@ -983,3 +983,135 @@ def test_resume_discards_only_legacy_noise_and_respects_new_bounds():
     run.meta.update(noise=[2.5, 5.0], m_next=8)
     pipeline.Run.restore_batch_policy(run)
     assert run.meta["noise"] == [2.5, 5.0] and run.meta["m_next"] == 24
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_eval_cursor_survives_resume(tiny, tmp_path, capsys, exact):
+    path = pipe_cfg(tmp_path, tiny, exact_checkpoints=exact, eval_on_start=True, eval_every_tokens=1)
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    run = pipeline.Run(copy.deepcopy(cfg), pipeline.Dist())
+    run.train(2)
+    cursor = run.meta["last_eval_tokens"]
+    assert 0 < cursor < run.meta["tokens"]
+    if exact:
+        run.save_full()
+    else:
+        run.export(gather=True)
+    cfg["pipeline"].update(eval_on_start=False, eval_every_tokens=run.meta["tokens"] - cursor)
+    fresh = pipeline.Run(cfg, pipeline.Dist())
+    assert fresh.meta["last_eval_tokens"] == cursor
+    capsys.readouterr()
+    fresh.train(3)
+    assert fresh.meta["last_eval_tokens"] == run.meta["tokens"]
+    assert capsys.readouterr().out.count("eval at ") == 1
+    fresh.meta.pop("last_eval_tokens")  # simulate old metadata, already overdue
+    fresh.train(3)
+    assert fresh.meta["last_eval_tokens"] == fresh.meta["tokens"]
+    fresh.train(3)
+    assert capsys.readouterr().out.count("eval at ") == 1
+    with pytest.raises(SystemExit, match="invalid evaluation cursor"):
+        fresh.check_progress(dict(fresh.meta, last_eval_tokens=fresh.meta["tokens"] + 1))
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_paired_probe(tiny, tmp_path, capsys, monkeypatch, overlap):
+    import signal
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    path = pipe_cfg(tmp_path, tiny, **(OVERLAP if overlap else {}))
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    parent = pipeline.Run(cfg, pipeline.Dist())
+    parent.train(2)
+    parent.save_full()
+
+    def files():
+        return {f: f.stat().st_mtime_ns for f in tmp_path.rglob("*") if f.is_file()}
+
+    before = files()
+    capsys.readouterr()
+    checks = []
+    for lr in ("0.001", "0.0003"):
+        assert pipeline.main(["--config", str(path), "--probe-steps", "3",
+                              "--set", "pipeline.lr_weights=" + lr]) == 0
+        out = capsys.readouterr().out
+        assert "probe complete at step 5" in out
+        assert files() == before
+        planned = re.findall(r"planned step (\d+) before (\d+) batch_sha256 (\w{64})", out)
+        assert [x[0] for x in planned[:3]] == ["3", "4", "5"]
+        panels = re.findall(r"panel_sha256 (\w{64})", out)
+        scores = re.findall(r"eval at (\d+) tokens: (.+)", out)
+        assert len(panels) == 1 and len(scores) == 2
+        checks.append((planned[:3], panels, scores[0]))
+    assert checks[0] == checks[1]
+    with pytest.raises(SystemExit):
+        pipeline.main(["--config", str(path), "--probe-steps", "0"])
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_best_periodic_step_survives_rotation(tiny, tmp_path, overlap):
+    root = tmp_path / "steps"
+    path = pipe_cfg(tmp_path, tiny, step_root=str(root), exact_checkpoints=False,
+                    keep_best_eval=True, eval_every_tokens=1,
+                    overlap=overlap, host_weights=True, optimizer="cpu")
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    # Trigger explicit exports at known boundaries. Wall-clock requests in the
+    # overlapping trainer are serviced after the delayed gradient has drained.
+    cfg["pipeline"]["export_every_minutes"] = 1e6
+
+    def segment(start, end):
+        cfg["pipeline"]["resume_step"] = start
+        current = pipeline.Run(copy.deepcopy(cfg), pipeline.Dist())
+        current.panel_sha256 = "panel"
+        current.evaluate = lambda: {"all": {"kl": {1: .3, 5: .2}.get(current.meta["step"], .4),
+                                            "tokens": 50, "top1": .75}}
+        current.train(end)
+        current.export()
+        return current.meta["best_eval"]["step"]
+
+    assert segment(None, 3) == segment(3, 4) == 1
+    assert set(pipeline.step_folders(str(root))) == {1, 3, 4}
+    assert (root / "step-1" / "DONE").exists()
+    assert not (root / "step-1" / "KEEP").exists()
+    assert segment(4, 7) == segment(7, 8) == 5
+    assert set(pipeline.step_folders(str(root))) == {5, 7, 8}
+    with open(root / "step-5" / "pipeline_meta.json") as f:
+        saved = json.load(f)
+    assert saved["best_eval"]["tokens"] == saved["tokens"] == saved["last_eval_tokens"]
+
+
+def test_new_best_forces_export_between_saves(tiny, tmp_path):
+    root = tmp_path / "steps"
+    path = pipe_cfg(tmp_path, tiny, step_root=str(root), exact_checkpoints=False,
+                    keep_best_eval=True, eval_every_tokens=1, eval_on_start=True)
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    run = pipeline.Run(cfg, pipeline.Dist())
+    run.train(2)
+    assert set(pipeline.step_folders(str(root))) == {1}
+    assert run.meta["best_eval"]["panel"] == run.panel_sha256
+    assert (root / "step-1" / "DONE").exists()
+    prior = dict(run.meta["best_eval"])
+    run.evaluate = lambda: {"all": {"kl": float("nan"), "tokens": 1, "top1": .8}}
+    with pytest.raises(SystemExit, match="nonfinite"):
+        run.record_eval(periodic=True)
+    assert run.meta["best_eval"] == prior
+
+
+def test_stage_c_recovery_profile():
+    from pathlib import Path
+
+    from tg.blockap import apply_overrides
+
+    root = Path(__file__).resolve().parents[1] / "configs"
+    base = yaml.safe_load((root / "cluster.yaml").read_text(encoding="utf-8"))
+    args = (root / "stage-c-recovery.args").read_text(encoding="utf-8").split()
+    assert args[::2] == ["--set"] * 4
+    cfg = apply_overrides(copy.deepcopy(base), args[1::2])
+    c = cfg["pipeline"]
+    assert c["lr_weights"] == 1.5e-5
+    assert float(c["eval_every_tokens"]) == 1e7 and c["eval_on_start"] and c["keep_best_eval"]
+    assert [c[k] for k in ("lr_dense", "lr_scales", "lr_norms")] == [1e-5, 2e-5, 2e-5]
+    assert pipeline.stream_signature(cfg) == pipeline.stream_signature(base)
+    assert c["rewarm_frac"] * float(c["tokens"]) == 15e6

@@ -23,7 +23,7 @@ import sys
 
 KINDS = ("latent", "e2e", "polish", "long")  # stage A's folder, B's, D's, the long-text rows
 PROGRESS = ("stream_key", "step", "tokens", "epoch", "cursor", "chunk_done", "files", "long_epoch_base")
-RESUME_KEYS = (*PROGRESS, "end_tokens", "decay_from", "decay_top")
+RESUME_KEYS = (*PROGRESS, "end_tokens", "decay_from", "decay_top", "last_eval_tokens", "best_eval")
 LAYER = re.compile(r"layer_(\d{3})\.pt")
 
 

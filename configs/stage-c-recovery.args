@@ -1,0 +1,1 @@
+--set pipeline.lr_weights=1.5e-5 --set pipeline.eval_every_tokens=1.0e7 --set pipeline.eval_on_start=true --set pipeline.keep_best_eval=true

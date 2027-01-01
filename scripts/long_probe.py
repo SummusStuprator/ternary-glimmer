@@ -15,6 +15,7 @@ context of at least the longest length plus --max-new.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -78,12 +79,14 @@ def run(server: str, docs: list[str], lengths: list[int], depths: list[float], *
             for depth in depths:
                 fact, question, answer = needle(rng)
                 body = place(text, int(length * 0.97 * per_token), depth, fact)
-                reply, n_prompt = ask(server, f"{body}\n\n{question}", max_new, effort)
+                prompt = f"{body}\n\n{question}"
+                reply, n_prompt = ask(server, prompt, max_new, effort)
                 ok = correct(reply, answer)
                 in_range = 0.9 * length <= n_prompt <= 1.05 * length
                 if in_range:
                     results.setdefault((length, depth), []).append(ok)
                 out.write(json.dumps({"doc": os.path.basename(path), "length": length, "depth": depth,
+                                      "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                                       "prompt_tokens": n_prompt, "in_range": in_range,
                                       "pass": ok if in_range else None, "exact": answer == reply.strip(), "answer": answer,
                                       "reply_tail": reply[-300:]}) + "\n")

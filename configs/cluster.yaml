@@ -163,7 +163,9 @@ pipeline:                        # stage C (tg.pipeline): every weight end to en
   answer_weight: 1.0
   holdout_every: 200
   eval_rows: 64
-  eval_every_tokens: 5.0e7
+  eval_every_tokens: 1.0e7       # periodic progress survives both full and compact resumes
+  eval_on_start: true            # also score before the first update (including after a restart)
+  audit_batches: false           # rank 0 logs a digest per planned batch for paired trials
   save_every_minutes: 30         # exact checkpoint of every rank, on its own disk (PIPE_CKPT_DIR)
   keep_checkpoints: 2
   exact_checkpoints: false       # fp32 weights and AdamW moments take about 5.5 GB per layer: two of them and
@@ -171,6 +173,7 @@ pipeline:                        # stage C (tg.pipeline): every weight end to en
                                  #   than a job's disk. Off, a restart goes on from the newest compact step
                                  #   with a fresh optimizer (rewarm_frac)
   keep_predecay: true            # Krater cluster: the compact step just before the end_by decay is kept (KEEP)
+  keep_best_eval: false          # opt in with step_root: retain the best periodic KL step as well (~32 GB)
   keep_steps: 2                  # Krater cluster: compact step-<n>/ folders kept (about 31 GB each, all machines)
   export_every_minutes: 60       # compact layers (stage A's format) into paths.pipeline, for a moved job
   export_latent: true            # with int8 latents (0.6 instead of 0.12 GB per layer in the checkpoint store)
